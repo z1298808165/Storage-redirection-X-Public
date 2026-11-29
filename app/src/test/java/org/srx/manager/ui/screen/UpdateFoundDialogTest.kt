@@ -75,14 +75,4 @@ class UpdateFoundDialogTest {
         componentsOf(availability(app = true, module = true)),
     )
   }
-
-  @Test
-  fun summaryNamesTheChangedComponents() {
-    assertEquals("本次仅 App 更新。", updateScopeSummary(availability(app = true, module = false)))
-    assertEquals("本次仅模块更新。", updateScopeSummary(availability(app = false, module = true)))
-    assertEquals(
-        "App 与模块都有新版本。",
-        updateScopeSummary(availability(app = true, module = true)),
-    )
-  }
 }

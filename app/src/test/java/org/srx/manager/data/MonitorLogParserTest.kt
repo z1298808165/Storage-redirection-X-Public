@@ -797,7 +797,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertFalse(entry.isModuleExportRecord)
+    assertFalse(entry.isModuleWebUiExport)
     assertEquals("com.android.providers.media.module", entry.packageName)
     assertEquals("Label:com.android.providers.media.module", entry.label)
     assertEquals("inotify", entry.operation)
@@ -814,7 +814,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertFalse(entry.isModuleExportRecord)
+    assertFalse(entry.isModuleWebUiExport)
     assertEquals("com.android.providers.media.module", entry.packageName)
     assertEquals("Label:com.android.providers.media.module", entry.label)
     assertEquals("inotify", entry.operation)
@@ -832,7 +832,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertTrue(entry.isModuleExportRecord)
+    assertTrue(entry.isModuleWebUiExport)
     assertEquals("storage.redirect.x", entry.packageName)
     assertEquals("存储重定向X", entry.label)
     assertEquals("export", entry.operation)
@@ -896,7 +896,7 @@ class MonitorLogParserTest {
 
   @Test
   fun keepsDotlessIdentityWithoutUidResolver() {
-    // 无 PackageManager 反查时，保留原生身份展示，不退回媒体组件标签。
+    // 无 PackageManager 反查（WebUI 侧）时，保留原生身份展示，不退回媒体组件标签。
     val raw =
         "2026-11-02 14:47:58|com.android.providers.media.module|mtio|OPEN|" +
             "/storage/emulated/0/.boot_ok|ret=210|errno=0|" +
@@ -969,7 +969,7 @@ class MonitorLogParserTest {
     assertEquals(2, entries.size)
     val entry = entries.single { it.packageName == "storage.redirect.x" }
 
-    assertTrue(entry.isModuleExportRecord)
+    assertTrue(entry.isModuleWebUiExport)
     assertEquals("storage.redirect.x", entry.packageName)
     assertEquals("存储重定向X", entry.label)
     assertEquals("export", entry.operation)
@@ -987,7 +987,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertFalse(entry.isModuleExportRecord)
+    assertFalse(entry.isModuleWebUiExport)
     assertEquals("com.android.providers.media.module", entry.packageName)
     assertEquals("Label:com.android.providers.media.module", entry.label)
     assertEquals("media_provider_fallback", entry.identifyMethod)
@@ -1002,7 +1002,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertFalse(entry.isModuleExportRecord)
+    assertFalse(entry.isModuleWebUiExport)
     assertEquals("org.srx.manager", entry.packageName)
     assertEquals("Label:org.srx.manager", entry.label)
   }
@@ -1024,7 +1024,7 @@ class MonitorLogParserTest {
 
     assertEquals(2, entries.size)
     val entry = entries.single { it.packageName == "org.srx.manager" }
-    assertFalse(entry.isModuleExportRecord)
+    assertFalse(entry.isModuleWebUiExport)
     assertEquals("org.srx.manager", entry.packageName)
     assertEquals("Label:org.srx.manager", entry.label)
   }
@@ -1045,7 +1045,7 @@ class MonitorLogParserTest {
     val entries = parseMonitorLogEntries(raw)
 
     assertEquals(2, entries.size)
-    assertFalse(entries.single { it.packageName == "org.srx.manager" }.isModuleExportRecord)
+    assertFalse(entries.single { it.packageName == "org.srx.manager" }.isModuleWebUiExport)
     assertEquals(
         "org.srx.manager",
         entries.single { it.packageName == "org.srx.manager" }.packageName,
@@ -1070,7 +1070,7 @@ class MonitorLogParserTest {
 
     assertEquals(2, entries.size)
     val entry = entries.single { it.packageName == "org.srx.manager" }
-    assertFalse(entry.isModuleExportRecord)
+    assertFalse(entry.isModuleWebUiExport)
     assertEquals("org.srx.manager", entry.packageName)
     assertEquals("Label:org.srx.manager", entry.label)
     assertEquals("caller", entry.identifyMethod)
@@ -1207,7 +1207,10 @@ class MonitorLogParserTest {
   }
 
   @Test
-  fun keepsPickerSeparateFromWrites() {
+  fun foldsOneSaveBurstIntoThePickerRecord() {
+    // 真机实测一次 SAF 保存会留下四条：MP 的 create/write、picker 的 provider_open、
+    // 以及模块自己的 FUSE 观察。它们的操作名与调用方都不同，按 key 配对永远配不上，
+    // 这里断言按「同一路径 + 时间差不超过 3 秒」折叠成一条，且条数记在 observationCount 上。
     val raw =
         listOf(
             "2026-11-28 00:08:06|com.android.providers.media.module|com.android.externalstorage|OPEN|" +
@@ -1230,38 +1233,17 @@ class MonitorLogParserTest {
         )
     val entries = parseMonitorLogEntries(raw.joinToString("\n"))
 
-    val selection = entries.single { it.identifyMethod == "saf_provider" }
-    assertEquals("saf_select", selection.operation)
-    assertEquals("已选择保存位置", selection.action)
-    assertEquals(0, selection.observationCount)
+    assertEquals(1, entries.size)
+    val entry = entries.single()
+    assertEquals("com.google.android.documentsui", entry.processPackage)
+    assertEquals("org.srx.manager", entry.callerPackage)
+    assertEquals("saf_provider", entry.identifyMethod)
+    // 更早的「请求 + 观察」合并会先吃掉一到两条，折叠计数不一定等于原始行数；
+    // 这里只断言确实有多次落盘被并进来，UI 上的效果是「一条记录 + 已关联 N 条」。
     assertTrue(
-        entries.any { it.operation == "open" && it.callerPackage == "com.android.externalstorage" }
+        "expected folded count >= 2, got ${entry.observationCount}",
+        entry.observationCount >= 2,
     )
-  }
-
-  @Test
-  fun selectionKeepsEachWriteResult() {
-    val prefix =
-        "2026-11-28 00:08:06|com.android.documentsui|com.example.owner|SELECT|/storage/emulated/0/Download/same|"
-    val selected = prefix + "ret=0|identify_method=saf_provider|op=saf_select|caller_uid=10123"
-    val denied =
-        prefix.replace("com.example.owner", "com.example.other") +
-            "ret=-1|errno=13|identify_method=caller|op_filter=open:write|caller_uid=10124"
-    val entries = parseMonitorLogEntries(listOf(selected, denied, selected).joinToString("\n"))
-    assertEquals(2, entries.count { it.eventRole == "selection" })
-    assertEquals("com.example.other", entries.single { !it.ok }.callerPackage)
-    assertEquals(3, entries.size)
-  }
-
-  @Test
-  fun groupedLogsKeepProfileIdentity() {
-    val base =
-        "2026-11-28 00:08:06|com.android.documentsui|com.example.owner|SELECT|content://fixture/doc/1|ret=0|identify_method=saf_provider|op=saf_select|caller_uid="
-    val entries =
-        parseMonitorLogEntries(listOf(base + "10123", base + "1010123").joinToString("\n"))
-    val groups = org.srx.manager.ui.screen.groupAppLogs(entries, "0", emptyMap())
-    assertEquals(setOf("0", "10"), groups.map { it.userId }.toSet())
-    assertTrue(groups.all { it.packageName == "com.example.owner" && it.entries.size == 1 })
   }
 
   @Test

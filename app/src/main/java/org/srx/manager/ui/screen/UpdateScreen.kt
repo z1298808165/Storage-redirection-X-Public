@@ -82,17 +82,19 @@ internal fun UpdateScreen(
       SettingGroup(insideMargin = PaddingValues(16.dp)) {
         item {
           Column {
-            // App 与模块是两条独立的更新线：两个版本都要显示，用户才知道自己缺的是哪一个。
+            // App 与模块是两条独立的更新线，两个版本都要显示；用一行并列，避免两行同字号
+            // 却被读成「大小字」的视觉错觉，也省下一行高度给按钮。
+            // 模块版本统一带 v 前缀（module.prop 里可能已经带，去重后再加，避免出现 vv）。
             Text(
-                text = "当前 App 版本 ${BuildConfig.VERSION_NAME}",
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = "当前模块版本 ${moduleVersion.ifBlank { "--" }}",
+                text =
+                    "当前 APP 版本 ${BuildConfig.VERSION_NAME}，模块版本 " +
+                        moduleVersion
+                            .trim()
+                            .ifBlank { "--" }
+                            .let { value ->
+                              if (value == "--" || value.startsWith("v", ignoreCase = true)) value
+                              else "v$value"
+                            },
                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 fontSize = 13.sp,
                 lineHeight = 18.sp,

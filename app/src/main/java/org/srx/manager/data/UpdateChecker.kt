@@ -30,7 +30,6 @@ data class ComponentUpdate(
     val component: UpdateComponent,
     val fromVersion: String,
     val toVersion: String,
-    val downloadUrl: String = "",
 )
 
 /**
@@ -119,20 +118,8 @@ internal constructor(
     val appTarget = if (hasComponentFields) release.app?.version.orEmpty() else release.version
     val moduleTarget =
         if (hasComponentFields) release.module?.version.orEmpty() else release.version
-    val appUpdate =
-        componentUpdate(
-            UpdateComponent.App,
-            installed.app,
-            appTarget,
-            release.app?.url.orEmpty().ifBlank { release.downloadUrl },
-        )
-    val moduleUpdate =
-        componentUpdate(
-            UpdateComponent.Module,
-            installed.module,
-            moduleTarget,
-            release.module?.url.orEmpty().ifBlank { release.moduleUrl },
-        )
+    val appUpdate = componentUpdate(UpdateComponent.App, installed.app, appTarget)
+    val moduleUpdate = componentUpdate(UpdateComponent.Module, installed.module, moduleTarget)
     if (appUpdate == null && moduleUpdate == null) return null
 
     val releaseRepository =
@@ -167,21 +154,18 @@ internal constructor(
       component: UpdateComponent,
       installedVersion: String,
       targetVersion: String,
-      assetUrl: String,
   ): ComponentUpdate? {
     val installed = installedVersion.trim()
     val target = targetVersion.trim()
     if (installed.isBlank() || target.isBlank()) return null
     if (compareComponentVersions(installed, target) <= 0) return null
-    val url = runCatching { URI(assetUrl) }.getOrNull()
-    val downloadUrl =
-        if (url?.scheme.equals("https", ignoreCase = true) && !url?.host.isNullOrBlank()) assetUrl
-        else ""
+    // 统一去掉版本前缀再上报：module.prop 里写的是 `v2.3.2-ci.8`，清单里是 `2.3.2-ci.8`，
+    // 原样展示会出现「v2.3.2-ci.7 → 2.3.2-ci.8」这种一侧带 v、一侧不带的错位；展示层的
+    // 前缀由各自界面按组件补，比较逻辑不受影响。
     return ComponentUpdate(
         component = component,
-        fromVersion = installed,
-        toVersion = target,
-        downloadUrl = downloadUrl,
+        fromVersion = installed.removeVersionPrefix(),
+        toVersion = target.removeVersionPrefix(),
     )
   }
 
@@ -209,6 +193,8 @@ internal constructor(
   }
 
   private fun String.isDateTimeVersion(): Boolean = length == 14 && all { it.isDigit() }
+
+  private fun String.removeVersionPrefix(): String = trim().removePrefix("v").removePrefix("V")
 
   private fun ManifestEntry.matches(channel: UpdateChannel): Boolean =
       when (channel) {
@@ -324,8 +310,6 @@ internal constructor(
       val repository: String = "",
       val prerelease: Boolean = false,
       val releaseNotes: String = "",
-      val downloadUrl: String = "",
-      val moduleUrl: String = "",
       val app: ComponentDto? = null,
       val module: ComponentDto? = null,
   )

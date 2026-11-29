@@ -68,7 +68,7 @@ class LoggingArchitectureTest(unittest.TestCase):
         self.assertIn('"write"', callbacks)
         self.assertIn('"create"', callbacks)
 
-    def test_monitor_ui_recognizes_daemon_inotify_mapping_owner(self) -> None:
+    def test_monitor_ui_coalesces_exact_backend_and_keeps_mapping_owner(self) -> None:
         screen = read("app/src/main/java/org/srx/manager/ui/screen/LogsScreen.kt")
         self.assertIn('entry.source == "path_mapping" && entry.identifyMethod == "daemon_inotify"', screen)
 
@@ -110,11 +110,7 @@ class LoggingArchitectureTest(unittest.TestCase):
             "is_system_writer_package", "is_system_writer_candidate", "is_media_provider_candidate",
             "is_file_monitor_bridge_package", "is_file_monitor_ui_package",
         ))
-        constants = "\n".join(
-            line
-            for line in policy.splitlines()
-            if re.match(r"^\s*(?:(?:pub(?:\([^)]*\))?)\s+)?const\s+", line)
-        )
+        constants = "\n".join(line for line in policy.splitlines() if line.startswith("const "))
         uid_source = (ROOT / "src/platform/uid.rs").as_posix()
         fixture = f'''
 mod platform {{ include!("{uid_source}"); }}
@@ -189,16 +185,21 @@ fn main() {{
         self.assertIn('test-flow-backend-diagnostic.txt', read(".github/tests/run-storage-redirect-scenarios.sh"))
         self.assertIn('fuse/mount_state', script)
 
-    def test_diagnostic_export_uses_bounded_windows(self) -> None:
-        source = read("assets/zygisk_module/service.d/diagnostic_archive.sh")
-        self.assertIn("-t 10000", source)
-        self.assertIn("-t 20000", source)
-        self.assertIn("logcat-buffers.txt", source)
-        self.assertIn("logcat-capture.txt", source)
-        self.assertIn("tail -n 3000", source)
-        self.assertIn("fuse/cache-performance.txt", source)
-        self.assertIn("fuse/mount-state-index.txt", source)
-        self.assertIn("diagnostic-summary.json", source)
+    def test_legacy_exporters_use_the_same_bounded_windows(self) -> None:
+        # App 端 legacy 内嵌导出已删除（最低兼容模块 v1.2.55，脚本入口由模块自带）；
+        # 保证不同导出面产出的诊断包可相互对照。
+        for path in (
+            "assets/zygisk_module/service.d/diagnostic_archive.sh",
+        ):
+            source = read(path)
+            self.assertIn("-t 10000", source)
+            self.assertIn("-t 20000", source)
+            self.assertIn("logcat-buffers.txt", source)
+            self.assertIn("logcat-capture.txt", source)
+            self.assertIn("tail -n 3000", source)
+            self.assertIn("fuse/cache-performance.txt", source)
+            self.assertIn("fuse/mount-state-index.txt", source)
+            self.assertIn("diagnostic-summary.json", source)
 
     def test_fuse_cache_sampling_includes_peak_entries(self) -> None:
         source = read("src/fuse_redirect/perf.rs")
@@ -447,10 +448,13 @@ fn main() {{
         self.assertIn('is_managed_temp_path "$stage" || return 64', control)
         self.assertIn('is_managed_temp_path "$archive" || return 64', control)
 
-        source = read("app/src/main/java/org/srx/manager/data/RootFileStore.kt")
-        self.assertIn("rc=2", source)
-        self.assertIn("127", source)
-        self.assertNotIn("eq 64", source)
+        for path in (
+            "app/src/main/java/org/srx/manager/data/RootFileStore.kt",
+        ):
+            source = read(path)
+            self.assertIn("rc=2", source)
+            self.assertIn("127", source)
+            self.assertNotIn("eq 64", source)
 
     def test_retry_deadlines_do_not_restore_fixed_polling(self) -> None:
         pending = read("src/mount/own_private_pending.rs")
@@ -489,7 +493,8 @@ fn main() {{
         只监听 `wcmdn` 时两半都收不到：m 的文件名对不上 `.json` 过滤，y 压根不上报，
         于是「保存了配置但开关不生效」。A17 实测：掩码 wcmdn 下 rename 只吐
         `m <dir> stage.txt`；扩到 wcmdny 才有 `y <dir> renamed.json`，开关从
-        「40 秒无反应」变成 2 秒内生效。
+        「40 秒无反应」变成 2 秒内生效。管理端的配置还原正是
+        `mv "$stage/global.json" "$config/global.json"` 落盘。
 
         不加 `e`（IN_ATTRIB）：chmod/touch 只改元数据，不代表配置内容变化。
         """
@@ -982,8 +987,6 @@ fn main() {{
         self.assertIn('identify_reliability: "high"', events)
         self.assertIn('"public_path_package" => Some("public_path_package")', read("src/monitor/hint_file.rs"))
         self.assertIn('"public_path_package" -> "隐藏路径中的应用包名"', app_ui)
-
-
 
     def test_monitor_clear_waits_for_daemon_ack_and_archive_scans_backups(self) -> None:
         paths = read("src/platform/module_paths.rs")

@@ -50,16 +50,6 @@ pub fn is_path_in_caller_mapping_request_for_caller(
     })
 }
 
-pub fn mapped_request_target(path: &str, package: &str, uid: i32) -> Option<String> {
-    with_caller_mappings(package, uid, |rules| {
-        if !is_path_in_caller_mapping_request(path, rules) {
-            return None;
-        }
-        let mapped = map_path_by_caller_mappings(path, rules);
-        (!mapped.is_empty()).then(|| storage_to_data_media_path(&mapped))
-    })
-}
-
 pub fn get_caller_mappings(caller_package: &str, caller_uid: i32) -> Vec<PathMapping> {
     with_caller_mappings(caller_package, caller_uid, |mappings| mappings.to_vec())
 }

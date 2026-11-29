@@ -107,19 +107,19 @@ data class InstalledApp(
     val label: String,
     val isSystem: Boolean,
     val appInfo: ApplicationInfo?,
-    val profileEnabled: Boolean? = null,
+    val config: AppConfig?,
     val isInstalled: Boolean = appInfo != null,
     /** 该条目按哪个 Android 用户加载：配置状态必须按同一用户判定，否则分身用户会显示主用户的启用状态。 */
     val userId: String = "0",
 ) {
   val isConfigured: Boolean
-    get() = profileEnabled != null
+    get() = config?.users?.get(userId) != null
 
   val isMissing: Boolean
     get() = isConfigured && !isInstalled
 
   val isEnabled: Boolean
-    get() = isInstalled && profileEnabled == true
+    get() = isInstalled && config?.users?.get(userId)?.enabled == true
 
   // 搜索框每次输入都会重算过滤结果，逐项调用 lowercase() 会在大列表上产生大量临时字符串，
   // 因此在构造后一次性缓存小写形式供 UI 复用。
@@ -128,11 +128,6 @@ data class InstalledApp(
   val searchPackageName: String by
       lazy(LazyThreadSafetyMode.PUBLICATION) { packageName.lowercase() }
 }
-
-internal fun LogEntry.packageUser(packageName: String, selectedUser: String): String =
-    if (packageName == callerPackage && callerUid != null && callerUid >= 0)
-        (callerUid / 100000).toString()
-    else selectedUser
 
 data class LogEntry(
     val timestamp: String,
@@ -169,7 +164,7 @@ data class LogEntry(
     val operationIntent: String = "",
     /** 本次操作的决策结果：redirect / passthrough / deny / rule_miss（旧记录为空）。 */
     val decision: String = "",
-    val isModuleExportRecord: Boolean = false,
+    val isModuleWebUiExport: Boolean = false,
 ) {
   val hasApplicationIdentity: Boolean
     get() = identifyMethod !in setOf("shared_uid", "executor") && callerBoundary.isBlank()

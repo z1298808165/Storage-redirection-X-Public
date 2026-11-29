@@ -102,7 +102,7 @@ internal fun AppsScreen(
           onUser = onUser,
       )
       Spacer(Modifier.height(12.dp))
-      if (!state.appsLoaded && state.appsLoadError == null) {
+      if (state.apps.isEmpty() && !state.appsLoaded) {
         Box(
             modifier =
                 Modifier.fillMaxWidth()
@@ -132,7 +132,7 @@ internal fun AppsScreen(
               overscrollEffect = null,
           ) {
             if (filtered.isEmpty()) {
-              item { EmptyText(state.appsLoadError ?: "没有找到应用") }
+              item { EmptyText("没有找到应用") }
             } else {
               itemsIndexed(
                   filtered,

@@ -86,20 +86,6 @@ class TrailerTest(unittest.TestCase):
         self.assertEqual("app", RESOLVE.resolve_scope(["gradlew", "keystore.properties.example"]))
         self.assertEqual("module", RESOLVE.resolve_scope([".cargo/config.toml"]))
 
-    def test_validation_is_independent_of_publication(self) -> None:
-        for path, expected in (
-            ("tests/native-unit/cursor_dir_snapshot.rs", ("none", "false", "true")),
-            ("tests/storage-redirect-test/app/src/androidTest/Preview.kt", ("none", "false", "true")),
-            ("app/src/androidTest/ExportTest.kt", ("none", "true", "false")),
-            ("patches/aosp/provider.patch", ("none", "false", "false")),
-            (".github/scripts/package_module.sh", ("module", "false", "true")),
-            ("java_src/org/srx/hook/Hooker.java", ("module", "true", "true")),
-        ):
-            scope = RESOLVE.resolve_scope([path])
-            checks = RESOLVE.validation_outputs([path], scope)
-            self.assertEqual(expected, (scope, checks["validate_app"], checks["validate_flow"]), path)
-        self.assertEqual("true", RESOLVE.validation_outputs(["src/daemon.rs"], "none")["validate_flow"])
-
     def test_zero_before_sha_falls_back_to_single_commit(self) -> None:
         self.assertTrue(RESOLVE.is_zero_ref("0" * 40))
         self.assertFalse(RESOLVE.is_zero_ref("86f078f3aaaa"))

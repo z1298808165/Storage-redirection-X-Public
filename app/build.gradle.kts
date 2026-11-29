@@ -344,7 +344,6 @@ val hasReleaseSigning = hasReleaseSigningValues && releaseStoreFile?.isFile == t
 
 android {
   namespace = "org.srx.manager"
-  sourceSets.getByName("androidTest").java.srcDir(rootProject.file("java_src"))
 
   compileSdk {
     version =
@@ -359,7 +358,6 @@ android {
     targetSdk = appTargetSdk
     versionCode = appVersionCode
     versionName = appVersionName
-    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     buildConfigField("String", "RELEASE_REPOSITORY", buildConfigString(releaseRepository))
     buildConfigField(
         "String",
@@ -371,7 +369,6 @@ android {
   }
 
   buildFeatures {
-    aidl = true
     buildConfig = true
     compose = true
   }
@@ -451,12 +448,7 @@ dependencies {
   implementation(libs.kyant.backdrop)
   implementation(libs.markwon.core)
   implementation(libs.appiconloader)
-  implementation(libs.libsu.service)
   implementation(libs.hiddenapibypass)
-
-  androidTestImplementation(libs.androidx.junit)
-  androidTestImplementation(libs.androidx.espresso.core)
-  androidTestImplementation("androidx.test:core:1.7.0")
 
   testImplementation(libs.junit)
 

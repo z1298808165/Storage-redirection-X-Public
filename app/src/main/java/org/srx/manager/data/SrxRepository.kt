@@ -1,11 +1,13 @@
 package org.srx.manager.data
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.net.Uri
-import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -21,16 +23,17 @@ data class MonitorLogSnapshot(
     val filters: FileMonitorFilters,
 )
 
-internal class SrxRepository(
+class SrxRepository(
     private val context: Context,
     private val shell: RootShell,
-    private val appQuery: PackageInventory = RootInventoryClient(context),
 ) {
   private companion object {
     // 配置文件通过写入路径主动使缓存失效（invalidateConfiguredAppsCache），
     // TTL 仅作兜底；30 秒足够覆盖从 Dashboard 页导航到应用列表页的典型路径，
     // 避免连续两次 su 进程调用。
     const val AppDataCacheTtlNanos = 30_000_000_000L
+    /** 解析应用名称的并发分片数：loadLabel 属于 IO 密集操作，过高并发只会加剧磁盘争用。 */
+    const val LabelResolveParallelism = 4
     /** 文件监视页首屏只读取最近记录，完整日志仍保留在诊断导出中。 */
     const val LogInitialLoadLines = 1000
   }
@@ -56,11 +59,19 @@ internal class SrxRepository(
       ConfigSnapshotRestorer(context, fileStore, moduleController, json) {
         invalidateConfiguredAppsCache()
       }
+  private val appQuery = RootAppQuery(shell)
   private val storageBrowser = RootStorageBrowser(shell)
   private val configuredAppsCacheMutex = Mutex()
   private var configuredAppsCache: TimedCache<Map<String, AppConfig>>? = null
-
-  fun close() = appQuery.close()
+  /** 应用名称缓存：键为包名，值含安装包路径，应用升级或卸载重装后自动失效。 */
+  private val appLabelCache = ConcurrentHashMap<String, CachedAppLabel>()
+  /** 名称磁盘缓存：冷启动直接读出上一次的名字，省掉整机 loadLabel 的 APK 资源解析。 */
+  private val appLabelStore = AppLabelStore(context)
+  private val appLabelCacheMutex = Mutex()
+  @Volatile private var appLabelCacheLoaded = false
+  @Volatile private var appLabelCacheDirty = false
+  /** 按 APK 路径解析出的包信息：分身用户独有的应用只能从 APK 读标签与图标。 */
+  private val archiveInfoCache = ConcurrentHashMap<String, ApplicationInfo>()
 
   suspend fun checkRoot(): Boolean = shell.checkRoot()
 
@@ -147,13 +158,13 @@ internal class SrxRepository(
 
   suspend fun readAppConfig(packageName: String): AppConfig? {
     if (!isSafePackageName(packageName)) return null
-    val text = fileStore.readOptionalConfig("$AppsDir/$packageName.json") ?: return null
-    return SrxConfigNormalizer.normalizeAppConfig(json.decodeFromString<AppConfig>(text))
+    val text = readFile("$AppsDir/$packageName.json")
+    if (text.isBlank()) return null
+    return runCatching {
+          SrxConfigNormalizer.normalizeAppConfig(json.decodeFromString<AppConfig>(text))
+        }
+        .getOrNull()
   }
-
-  suspend fun readEditorConfig(app: InstalledApp): AppConfig =
-      readAppConfig(app.packageName)
-          ?: AppConfig(users = mapOf(app.userId to UserProfile(enabled = false)))
 
   suspend fun writeAppConfig(packageName: String, config: AppConfig): Boolean {
     if (!isSafePackageName(packageName)) return false
@@ -243,80 +254,93 @@ internal class SrxRepository(
     return writeAppConfigs(targets.associateWith { template.config })
   }
 
-  /** 按用户配置合并完整安装清单；完整查询成功后才保存新快照。 */
-  suspend fun loadInstalledApps(
-      userId: String,
-      force: Boolean = false,
-      identity: UserIdentity? = null,
-  ): List<InstalledApp> {
-    val requestedUserId = requireUserId(userId)
-    val user = identity ?: findUser(requestedUserId)
-    if (user.id != requestedUserId || user.serial < 0) throw IOException("用户身份已变化")
-    val configs = readConfiguredAppConfigs(force)
-    val configured = configs.filterValues { userId in it.users }.keys
-    val previouslyInstalled =
-        appListSnapshots
-            .read(userId, user.serial)
-            .orEmpty()
-            .filter { it.isInstalled }
-            .map { it.packageName }
-    val inventory = appQuery.query(user, configured + previouslyInstalled, all = true)
-    requireInventoryUser(inventory, user)
-    val apps =
-        (inventory.packages.keys + configured)
-            .filter { it != context.packageName }
-            .map { pkg -> appRow(pkg, userId, inventory.packages[pkg], configs[pkg]) }
-            .sortedWith(
-                compareBy<InstalledApp> { statusRank(it) }
-                    .thenBy { it.searchLabel }
-                    .thenBy { it.packageName }
+  suspend fun loadInstalledApps(userId: String, force: Boolean = false): List<InstalledApp> =
+      coroutineScope {
+        val t0 = PerfLog.mark()
+        val configs = async { readConfiguredAppConfigs(force) }
+        val packages = async { appQuery.listUserPackages(userId) }
+        val configMap = configs.await()
+        val afterConfig = PerfLog.sinceMs(t0)
+        val userPackages = packages.await()
+        PerfLog.log {
+          "load user=$userId config=${afterConfig}ms package_query=${PerfLog.sinceMs(t0)}ms " +
+              "(packages=${userPackages.packageNames.size} system=${userPackages.systemPackages.size})"
+        }
+        val tBuild = PerfLog.mark()
+        buildInstalledApps(
+                configMap,
+                userPackages,
+                userId,
             )
-    appListSnapshots.write(userId, user.serial, apps)
-    return apps
+            .also {
+              PerfLog.log {
+                "build user=$userId ${PerfLog.sinceMs(tBuild)}ms " +
+                    "total=${PerfLog.sinceMs(t0)}ms rows=${it.size}"
+              }
+              appListSnapshots.write(userId, it)
+            }
+      }
+
+  /**
+   * 读取上一次成功加载的应用列表快照，用于首屏秒开。
+   *
+   * 快照不含 `ApplicationInfo`，这里用 system_server 返回的 APK 路径补齐图标。
+   */
+  suspend fun readCachedAppList(userId: String): List<InstalledApp> {
+    val cached = appListSnapshots.read(userId) ?: return emptyList()
+    val packages = runCatching { appQuery.listUserPackages(userId) }.getOrNull() ?: return cached
+    return withContext(Dispatchers.IO) {
+      cached.map { app ->
+        val info =
+            inventoryAppInfo(
+                app.packageName,
+                packages.uids[app.packageName],
+                packages.apkPaths[app.packageName],
+                packages.icons[app.packageName],
+            )
+        app.copy(
+            label = packages.labels[app.packageName] ?: app.label,
+            appInfo = info,
+        )
+      }
+    }
   }
 
-  suspend fun readCachedAppList(userId: String, serial: Long): List<InstalledApp>? =
-      appListSnapshots.read(userId, serial)
-
-  /** 仅查询指定包名，不触发全量安装清单读取。 */
   suspend fun loadInstalledAppsForPackages(
       packageNames: Set<String>,
       userId: String,
       force: Boolean = false,
-  ): List<InstalledApp> {
-    val names = packageNames.filterTo(linkedSetOf(), ::isSafePackageName)
-    if (names.isEmpty()) return emptyList()
-    val user = findUser(requireUserId(userId))
-    val inventory = appQuery.query(user, names, all = false)
-    requireInventoryUser(inventory, user)
-    val packages = inventory.packages
-    val configs = readConfiguredAppConfigs(force)
-    return names.map { appRow(it, userId, packages[it], configs[it]) }
+  ): List<InstalledApp> = coroutineScope {
+    val safePackages = packageNames.asSequence().filter(::isSafePackageName).distinct().toList()
+    if (safePackages.isEmpty()) return@coroutineScope emptyList()
+
+    val configs = async { readConfiguredAppConfigs(force) }
+    val packages = async { appQuery.listUserPackages(userId) }
+    val configMap = configs.await()
+    val userPackages = packages.await()
+
+    withContext(Dispatchers.IO) {
+      ensureAppLabelCacheLoaded()
+      // 只需要少量包信息时逐个查询，避免为几个包枚举整机应用列表。
+      val built =
+          safePackages.map { pkg ->
+            val info = loadArchiveAppInfo(userPackages.apkPaths[pkg], userPackages.uids[pkg])
+            InstalledApp(
+                packageName = pkg,
+                label = userPackages.labels[pkg] ?: resolveAppLabel(pkg, info) ?: pkg,
+                isSystem = pkg in userPackages.systemPackages,
+                appInfo = info,
+                config = configMap[pkg],
+                isInstalled = pkg in userPackages.packageNames,
+                userId = userId,
+            )
+          }
+      flushAppLabelCache()
+      built
+    }
   }
 
-  private fun requireUserId(userId: String): Int =
-      userId.toIntOrNull()?.takeIf { it >= 0 && it.toString() == userId }
-          ?: throw IOException("无效的用户 ID")
-
-  private suspend fun findUser(userId: Int): UserIdentity =
-      appQuery.listUsers().firstOrNull { it.id == userId } ?: throw IOException("用户 $userId 不存在")
-
-  private fun requireInventoryUser(inventory: InventoryResult, expected: UserIdentity) {
-    if (inventory.user != expected) throw IOException("应用清单用户身份已变化")
-  }
-
-  private fun appRow(pkg: String, userId: String, entry: PackageEntry?, config: AppConfig?) =
-      InstalledApp(
-          packageName = pkg,
-          label = entry?.label ?: pkg,
-          isSystem = entry?.system == true,
-          appInfo = entry?.info,
-          profileEnabled = config?.users?.get(userId)?.enabled,
-          isInstalled = entry != null,
-          userId = userId,
-      )
-
-  suspend fun listAndroidUsers(): List<UserIdentity> = appQuery.listUsers()
+  suspend fun listUsers(): List<String> = appQuery.listUsers()
 
   suspend fun setModuleEnabled(enabled: Boolean): Boolean = moduleController.setEnabled(enabled)
 
@@ -392,11 +416,7 @@ internal class SrxRepository(
   }
 
   suspend fun restoreBackupFileBytes(bytes: ByteArray): Boolean {
-    val data =
-        withContext(Dispatchers.Default) {
-          BackupPayloadCodec.decode(json, BackupArchiveCodec.decode(bytes))
-        }
-    return snapshotRestorer.restore(data)
+    return restoreBackupFileText(BackupArchiveCodec.decode(bytes))
   }
 
   suspend fun listStorageDirectories(userId: String, dirRel: String): List<String> =
@@ -457,6 +477,145 @@ internal class SrxRepository(
       withContext(Dispatchers.Default) {
         configs.count { (_, cfg) -> cfg.users.values.any { it.enabled } }
       }
+
+  private suspend fun buildInstalledApps(
+      configMap: Map<String, AppConfig>,
+      userPackages: UserPackageList,
+      userId: String = "0",
+  ): List<InstalledApp> =
+      withContext(Dispatchers.IO) {
+        // 配置项同样按用户收敛：只在当前用户有该应用的配置档案时才纳入，
+        // 否则分身用户会把主用户「已配置但本机未安装」的应用整批列出来。
+        val configuredForUser = configMap.filterValues { it.users[userId] != null }.keys
+        val allPackages =
+            (userPackages.packageNames + configuredForUser)
+                .filter(::isSafePackageName)
+                .filter { it != context.packageName }
+                .distinct()
+
+        // 分片并发读取 APK 图标；磁盘名称缓存只补清单中缺少的标签。
+        ensureAppLabelCacheLoaded()
+        val chunkSize = ((allPackages.size + LabelResolveParallelism - 1) / LabelResolveParallelism)
+        val built =
+            if (chunkSize <= 0) {
+              emptyList()
+            } else {
+              coroutineScope {
+                    allPackages
+                        .chunked(chunkSize)
+                        .map { chunk ->
+                          async {
+                            chunk.map { pkg ->
+                              val info =
+                                  inventoryAppInfo(
+                                      pkg,
+                                      userPackages.uids[pkg],
+                                      userPackages.apkPaths[pkg],
+                                      userPackages.icons[pkg],
+                                  )
+                              InstalledApp(
+                                  packageName = pkg,
+                                  label =
+                                      userPackages.labels[pkg] ?: resolveAppLabel(pkg, info) ?: pkg,
+                                  isSystem = pkg in userPackages.systemPackages,
+                                  appInfo = info,
+                                  config = configMap[pkg],
+                                  isInstalled = pkg in userPackages.packageNames,
+                                  userId = userId,
+                              )
+                            }
+                          }
+                        }
+                        .awaitAll()
+                  }
+                  .flatten()
+            }
+
+        flushAppLabelCache()
+        built.sortedWith(
+            compareBy<InstalledApp> { statusRank(it) }
+                .thenBy { it.searchLabel }
+                .thenBy { it.packageName }
+        )
+      }
+
+  /** 按 APK 路径读取图标信息；用户归属、标签和系统标记来自 system_server 清单。 */
+  /**
+   * 用 system_server 清单里的字段直接拼出图标所需的 `ApplicationInfo`。
+   *
+   * 包名、uid、APK 路径、图标资源 ID 都由 `package-query` 一次给全，这里只做拼装： 不查 PackageManager、不解析
+   * APK，列表规模再大也只是一次内存写入。 APK 路径缺失（已卸载但仍留配置）时返回 null，UI 回落占位图。
+   */
+  private fun inventoryAppInfo(
+      packageName: String,
+      uid: Int?,
+      apkPath: String?,
+      icon: Int?,
+  ): ApplicationInfo? {
+    if (apkPath.isNullOrBlank() || !apkPath.startsWith('/')) return null
+    return ApplicationInfo().apply {
+      this.packageName = packageName
+      sourceDir = apkPath
+      publicSourceDir = apkPath
+      this.icon = icon ?: 0
+      uid?.let { this.uid = it }
+    }
+  }
+
+  private fun loadArchiveAppInfo(apkPath: String?, uid: Int?): ApplicationInfo? {
+    if (apkPath.isNullOrBlank() || !apkPath.startsWith("/")) return null
+    val info =
+        archiveInfoCache[apkPath]
+            ?: runCatching {
+                  context.packageManager.getPackageArchiveInfo(apkPath, 0)?.applicationInfo?.also {
+                    it.sourceDir = apkPath
+                    it.publicSourceDir = apkPath
+                  }
+                }
+                .getOrNull()
+                ?.also { archiveInfoCache[apkPath] = it }
+            ?: return null
+    return uid?.takeIf { it != info.uid }?.let { ApplicationInfo(info).apply { this.uid = it } }
+        ?: info
+  }
+
+  /** 按安装包路径缓存应用名称：应用升级后 sourceDir 或版本会变化，缓存自然失效。 */
+  private fun resolveAppLabel(packageName: String, info: ApplicationInfo?): String? {
+    if (info == null) return null
+    val sourceDir = info.sourceDir.orEmpty()
+    appLabelCache[packageName]
+        ?.takeIf { it.sourceDir == sourceDir }
+        ?.let {
+          return it.label
+        }
+    val label = info.loadLabel(context.packageManager).toString().takeIf { it.isNotBlank() }
+    if (label != null) {
+      appLabelCache[packageName] = CachedAppLabel(sourceDir, label)
+      appLabelCacheDirty = true
+    }
+    return label
+  }
+
+  /** 进程内第一次解析名称前读一次磁盘缓存：整机 loadLabel 是首屏最贵的一步。 */
+  private suspend fun ensureAppLabelCacheLoaded() {
+    if (appLabelCacheLoaded) return
+    appLabelCacheMutex.withLock {
+      if (appLabelCacheLoaded) return@withLock
+      val cached = appLabelStore.read()
+      cached.forEach { (pkg, entry) ->
+        // 并发解析可能已经拿到更新的名字，不覆盖已有项。
+        appLabelCache.putIfAbsent(pkg, entry)
+      }
+      appLabelCacheLoaded = true
+    }
+  }
+
+  /** 本轮新解析出的名字落盘，下次冷启动就不用再逐个打开 APK。 */
+  private suspend fun flushAppLabelCache() {
+    if (!appLabelCacheDirty) return
+    appLabelCacheDirty = false
+    appLabelStore.write(appLabelCache.toMap())
+  }
 
   private fun TimedCache<*>.isExpired(): Boolean =
       System.nanoTime() - loadedAtNanos >= AppDataCacheTtlNanos

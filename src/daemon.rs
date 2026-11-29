@@ -494,8 +494,8 @@ impl DaemonInstanceLock {
 }
 
 /// daemon 自写 pid 文件：保证 watchdog 拉起的新实例也持有准确 pid，避免
-/// srxctl 按 service.sh 遗留 pid 停止时误杀或漏杀。
-/// 写失败只告警：srxctl 仍可通过 pidof 查找 daemon。
+/// srxctl/WebUI 按 service.sh 遗留 pid 停止时误杀或漏杀。
+/// 写失败只告警：pid 文件消费方（srxctl/WebUI）都带 pidof 兜底。
 fn write_daemon_pid_file() {
     let path = std::path::Path::new(crate::platform::module_paths::DAEMON_PID_FILE);
     if let Some(parent) = path.parent() {
@@ -671,7 +671,7 @@ pub fn main_entry() -> i32 {
     if config_watch_fd < 0 {
         log::warn!("daemon config watcher unavailable, using fingerprint polling");
     }
-    // 运行开关（模块目录下的标记文件）没有 IPC 通道，唯一的事件源就是模块目录本身。
+    // 运行开关（WebUI 写的标记文件）没有 IPC 通道，唯一的事件源就是模块目录本身。
     // 加上这个 watch 之后，主循环不再需要任何固定节拍去「看一眼开关」。
     let runtime_switch_watched =
         watcher::add_wakeup_watch(crate::platform::module_paths::MODULE_DIR);

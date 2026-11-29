@@ -388,9 +388,6 @@ function Test-ModuleZip {
             }
         }
         foreach ($entryName in $names) {
-            if ($entryName -match '^webroot(?:/|$)') {
-                Fail "Zip 包含已移除的 webroot 目录"
-            }
             if ($entryName.IndexOf([char]92) -ge 0) {
                 Fail "Zip 包含带反斜杠的条目名称"
             }
@@ -453,9 +450,6 @@ function Test-ModuleZip {
 
             if ($text.IndexOf([char]13) -ge 0) {
                 Fail "Zip 条目包含 CR 换行符: $entryName"
-            }
-            if ($entryName -eq "module.prop" -and $text -match '(?m)^webui=') {
-                Fail "module.prop 包含已移除的 webui 属性"
             }
         }
     } finally {

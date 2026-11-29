@@ -9,13 +9,13 @@
 //! `pidfd_open` 并阻塞在 `poll` 上——进程退出由内核事件立即唤醒，空闲零唤醒。
 //! 退出后按序判定：
 //!
-//! 1. 已有其它存活 daemon→ 退出，新 daemon 会孵化
+//! 1. 已有其它存活 daemon（如 WebUI 恰好先拉起）→ 退出，新 daemon 会孵化
 //!    自己的守护进程，避免双守护互相拉扯。
 //! 2. 清理 daemon 遗留的 FUSE 子进程（srx_fuse_host/srx_fuse，它们 fork 未
 //!    exec，持有实例锁 fd 会阻止任何新 daemon 获取实例锁）——**无论 daemon
 //!    因何退出都要清理**，否则 stop/start 循环后模块无法再启动。
 //! 3. runtime disable 文件存在 → daemon 是被用户主动停止的，清理完遗留后
-//!    守护进程随之退出；下次由管理 App 或开机脚本重新拉起（各自路径都会孵化新
+//!    守护进程随之退出；下次由 WebUI/下次开机重新拉起（各自路径都会孵化新
 //!    守护进程）。
 //! 4. 否则按崩溃退避间隔拉起新 daemon。
 //!
@@ -160,7 +160,7 @@ pub fn entry(target_pid: Option<c_int>) -> i32 {
         let death_ticks = boot_ticks_now();
         kill_dead_daemon_children(death_ticks);
         if live_daemon_exists(death_ticks) {
-            // 其它路径已拉起新 daemon，它孵化自己的守护进程。
+            // 其它路径（WebUI 等）已拉起新 daemon，它孵化自己的守护进程。
             log::info!("watchdog exit reason=daemon_restarted_elsewhere");
             return 0;
         }

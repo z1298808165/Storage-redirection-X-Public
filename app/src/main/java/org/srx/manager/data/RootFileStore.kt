@@ -17,19 +17,6 @@ class RootFileStore(
 ) {
   suspend fun read(path: String): String = shell.exec("cat ${shellQuote(path)} 2>/dev/null").stdout
 
-  suspend fun readOptionalConfig(path: String): String? {
-    val dir = shellQuote(path.substringBeforeLast('/'))
-    val file = shellQuote(path)
-    val result =
-        shell.exec(
-            "[ -d $dir ] && [ -x $dir ] || exit 1; [ -e $file ] || exit 44; [ -f $file ] && [ -r $file ] || exit 1; cat $file"
-        )
-    if (result.code == 44) return null
-    if (!result.isSuccess)
-        throw java.io.IOException("读取 $path 失败 (${result.code}) ${result.stderr}")
-    return result.stdout
-  }
-
   suspend fun readTail(path: String, lines: Int): String {
     val safeLines = lines.coerceIn(1, MaxTailLines)
     return shell.exec("tail -n $safeLines ${shellQuote(path)} 2>/dev/null").stdout
@@ -70,21 +57,14 @@ class RootFileStore(
    * 早先的实现对每个配置文件各起一次 `cat`：56 个应用就是 56 次 fork，在这台设备上实测要 1.9～2.0s， 与配置体积无关（输出只有 18KB）。改成单个 awk
    * 进程顺带打印文件边界标记后，同一份数据降到 0.2s 量级， 标记格式与逐文件 `cat` 完全一致，解析端无需改动。
    */
-  suspend fun readConfiguredAppConfigDump(): String {
-    val result =
-        shell.exec(
-            "[ -d ${shellQuote(ModuleDir)} ] && [ -r ${shellQuote(ModuleDir)} ] || exit 1; " +
-                "[ -d ${shellQuote(ConfigDir)} ] || exit 44; [ -r ${shellQuote(ConfigDir)} ] || exit 1; " +
-                "[ -d ${shellQuote(AppsDir)} ] || exit 44; cd ${shellQuote(AppsDir)} || exit 1; " +
-                "[ -r . ] && [ -x . ] || exit 1; set -- ./*.json; " +
-                "[ -e \"\$1\" ] || exit 0; " +
-                "for file do [ -s \"\$file\" ] || { echo \"empty config: \$file\" >&2; exit 1; }; done; " +
-                "awk 'FNR == 1 { n = FILENAME; sub(/.*\\//, \"\", n); sub(/\\.json$/, \"\", n); " +
-                "printf \"\\n$ConfiguredAppConfigMarker%s\\n\", n } { print }' \"\$@\""
-        )
-    if (!result.isSuccess) throw java.io.IOException("读取应用配置失败 (${result.code}) ${result.stderr}")
-    return result.stdout
-  }
+  suspend fun readConfiguredAppConfigDump(): String =
+      shell
+          .exec(
+              "awk 'FILENAME != prev { prev = FILENAME; n = FILENAME; sub(/.*\\//, \"\", n); " +
+                  "sub(/\\.json$/, \"\", n); printf \"\\n$ConfiguredAppConfigMarker%s\\n\", n } { print }' " +
+                  "${shellQuote(AppsDir)}/*.json 2>/dev/null"
+          )
+          .stdout
 
   suspend fun write(path: String, content: String, touchAfter: Boolean = false): Boolean {
     if (!isManagedWritePath(path)) return false

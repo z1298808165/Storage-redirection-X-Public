@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -46,7 +47,6 @@ import org.srx.manager.data.UpdateAvailability
 import org.srx.manager.data.UpdateChannel
 import org.srx.manager.data.UpdateChecker
 import org.srx.manager.data.UserProfile
-import org.srx.manager.data.packageUser
 import org.srx.manager.root.RootShell
 import org.srx.manager.root.isSafePackageName
 
@@ -60,13 +60,11 @@ data class AppUiState(
     val appsRefreshing: Boolean = false,
     val logsRefreshing: Boolean = false,
     val appsLoaded: Boolean = false,
-    val appsLoadError: String? = null,
     val error: String? = null,
     val dashboard: DashboardState = DashboardState(),
     val apps: List<InstalledApp> = emptyList(),
     val users: List<String> = listOf("0"),
     val selectedUser: String = "0",
-    val selectedUserSerial: Long? = null,
     val filter: AppFilter = AppFilter.User,
     val search: String = "",
     val currentApp: InstalledApp? = null,
@@ -81,6 +79,7 @@ data class AppUiState(
     val snackbar: String? = null,
 )
 
+// 概览刷新节流间隔；切换页面与回到前台都走这一处，避免连续动作反复发起 root 调用。
 private const val DashboardCountsThrottleMs = 1200L
 
 /**
@@ -91,16 +90,14 @@ private const val DashboardCountsThrottleMs = 1200L
  */
 private object AppListMemoryCache {
   private const val MaxCachedUsers = 4
-  private val cached = LinkedHashMap<Pair<String, Long>, List<InstalledApp>>()
+  private val cached = LinkedHashMap<String, List<InstalledApp>>()
+
+  @Synchronized fun get(userId: String): List<InstalledApp> = cached[userId].orEmpty()
 
   @Synchronized
-  fun get(userId: String, serial: Long): List<InstalledApp>? = cached[userId to serial]
-
-  @Synchronized
-  fun put(userId: String, serial: Long, apps: List<InstalledApp>) {
-    val key = userId to serial
-    cached.remove(key)
-    cached[key] = apps
+  fun put(userId: String, apps: List<InstalledApp>) {
+    cached.remove(userId)
+    cached[userId] = apps
     while (cached.size > MaxCachedUsers) {
       cached.remove(cached.keys.first())
     }
@@ -127,7 +124,7 @@ class SrxViewModel(
   val state: StateFlow<AppUiState> = _state.asStateFlow()
   private var appsJob: Job? = null
   private var openAppJob: Job? = null
-  private val configWrites = AppConfigWrites(viewModelScope)
+  private var configSaveJob: Job? = null
   private var logAppsJob: Job? = null
   private var dashboardCountsJob: Job? = null
   private var dashboardCountsRefreshedAt = 0L
@@ -185,6 +182,7 @@ class SrxViewModel(
           ?.let { _state.value = _state.value.copy(dashboard = it, error = null) }
       _state.value = _state.value.copy(loading = false)
       refreshDashboardCounts(force = true)
+      refreshUsers()
       refreshTemplates()
       refreshFileMonitorFilters()
       // 初始化阶段提前加载应用列表：与 Dashboard 计数刷新并发，config TTL 缓存由互斥锁
@@ -205,7 +203,7 @@ class SrxViewModel(
   /**
    * 刷新概览页的统计计数。
    *
-   * 该刷新会 dump 全部应用配置并解析，[force] 为 false 时按最小间隔节流：切换页面与回到前台都会触发刷新，连续操作会反复发起 root 调用。
+   * 该刷新会 dump 全部应用配置并解析，[force] 为 false 时按最小间隔节流：切换页面与 每次回到前台都会触发，若不节流则连续动作会反复发起 root 调用。
    */
   fun refreshDashboardCounts(force: Boolean = false) {
     if (!_state.value.rootGranted || dashboardCountsJob?.isActive == true) return
@@ -252,59 +250,54 @@ class SrxViewModel(
     }
   }
 
-  /** 先用匹配用户 ID 与 serial 的缓存预热，再加载清单；用户切换后丢弃过期结果。 */
+  fun refreshUsers() {
+    viewModelScope.launch {
+      loadOrReport("加载用户列表", "加载用户列表失败") { repository.listUsers() }
+          ?.let { users ->
+            val selected =
+                _state.value.selectedUser.takeIf { it in users } ?: users.firstOrNull() ?: "0"
+            _state.value = _state.value.copy(users = users, selectedUser = selected)
+          }
+    }
+  }
+
   fun refreshApps(force: Boolean = false) {
     appsJob?.cancel()
     appsJob =
         viewModelScope.launch {
-          _state.value = _state.value.copy(appsRefreshing = true, appsLoadError = null)
-          try {
-            val identities = repository.listAndroidUsers()
-            val users = identities.map { it.id.toString() }
-            _state.value = _state.value.copy(users = users)
-            if (_state.value.selectedUser !in users)
-                switchUser(users.first(), cancelRefresh = false)
-            val userId = _state.value.selectedUser
-            val identity = identities.first { it.id.toString() == userId }
-            _state.value = _state.value.copy(selectedUserSerial = identity.serial)
-            if (!_state.value.appsLoaded) {
-              val seed =
-                  AppListMemoryCache.get(userId, identity.serial)
-                      ?: repository.readCachedAppList(userId, identity.serial)
-              if (seed != null && _state.value.selectedUser == userId) {
-                publishApps(userId, identity.serial, seed, refreshing = true)
-              }
+          _state.value = _state.value.copy(appsRefreshing = true)
+          val userId = _state.value.selectedUser
+          // 两段式：手上有旧数据（进程缓存或上一次的磁盘快照）就先上屏，再等真实查询替换。
+          // 冷启动和非主用户首次切换都要等一次 root 查询，先出内容才不会出现「空列表 + 转圈」。
+          if (_state.value.apps.isEmpty()) {
+            val seed =
+                AppListMemoryCache.get(userId).ifEmpty { repository.readCachedAppList(userId) }
+            if (seed.isNotEmpty() && _state.value.selectedUser == userId) {
+              publishApps(userId, seed, refreshing = true)
             }
-            val apps = repository.loadInstalledApps(userId, force, identity)
+          }
+          try {
+            val apps = repository.loadInstalledApps(userId, force)
             if (_state.value.selectedUser != userId) return@launch
-            publishApps(userId, identity.serial, apps, refreshing = false)
+            publishApps(userId, apps, refreshing = false)
           } catch (canceled: CancellationException) {
             throw canceled
           } catch (error: Throwable) {
-            val message = "加载应用列表失败：${error.message ?: "未知错误"}"
-            _state.value =
-                _state.value.copy(
-                    appsRefreshing = false,
-                    appsLoadError = message,
-                    snackbar = message,
-                )
+            _state.value = _state.value.copy(appsRefreshing = false, appsLoaded = true)
+            showMessage("加载应用列表失败：${error.message ?: "未知错误"}")
           }
         }
   }
 
-  private fun publishApps(
-      userId: String,
-      serial: Long,
-      apps: List<InstalledApp>,
-      refreshing: Boolean,
-  ) {
-    AppListMemoryCache.put(userId, serial, apps)
+  private fun publishApps(userId: String, apps: List<InstalledApp>, refreshing: Boolean) {
+    AppListMemoryCache.put(userId, apps)
     _state.value =
         _state.value.copy(
             apps = apps,
             appsRefreshing = refreshing,
             appsLoaded = true,
             error = null,
+            dashboard = _state.value.dashboard.copy(enabledApps = apps.count { it.isEnabled }),
         )
   }
 
@@ -320,23 +313,17 @@ class SrxViewModel(
 
   fun selectUser(userId: String) {
     if (userId == _state.value.selectedUser) return
-    switchUser(userId)
-    refreshApps()
-  }
-
-  private fun switchUser(userId: String, cancelRefresh: Boolean = true) {
-    if (cancelRefresh) appsJob?.cancel()
-    closeAppConfig()
     logAppsJob?.cancel()
     _state.value =
         _state.value.copy(
             selectedUser = userId,
-            selectedUserSerial = null,
             apps = emptyList(),
             appsLoaded = false,
-            appsLoadError = null,
             logApps = emptyList(),
         )
+    // force=false：切换用户不会改变已安装内容，配置与应用包清单的 TTL 缓存可以复用，
+    // 否则每次切换都要重新拉起 su 读配置，切换多用户会明显变慢。
+    refreshApps(force = false)
   }
 
   fun setFilter(filter: AppFilter) {
@@ -353,17 +340,9 @@ class SrxViewModel(
     refreshTemplates()
     openAppJob =
         viewModelScope.launch {
-          val config =
-              loadOrReport("读取应用配置", "读取应用配置失败") {
-                configWrites.await(app.packageName)
-                repository.readEditorConfig(app)
-              } ?: return@launch
-          if (
-              _state.value.currentApp?.let {
-                it.userId == app.userId && it.packageName == app.packageName
-              } == true
-          ) {
-            _state.value = _state.value.copy(currentConfig = config)
+          val config = app.config ?: repository.readAppConfig(app.packageName) ?: defaultAppConfig()
+          if (_state.value.currentApp?.packageName == app.packageName) {
+            _state.value = _state.value.copy(currentApp = app, currentConfig = config)
           }
         }
   }
@@ -378,7 +357,7 @@ class SrxViewModel(
     val state = _state.value
     val app = state.currentApp ?: return
     val current = state.currentConfig ?: return
-    val user = app.userId
+    val user = state.selectedUser
     val profile = current.users[user] ?: disabledDefaultProfile
     val updated = current.copy(users = current.users + (user to transform(profile)))
     _state.value = state.copy(currentConfig = updated)
@@ -497,16 +476,11 @@ class SrxViewModel(
     val app = _state.value.currentApp ?: return
     val config = _state.value.currentConfig ?: return
     if (!isSafePackageName(app.packageName)) return
+    configSaveJob?.cancel()
     viewModelScope.launch {
       if (!silent) updateBusy(BusyStateChange.Started())
-      val result =
-          loadOrReport("保存应用配置", "保存配置失败") {
-            configWrites.replace(app.packageName) {
-              repository.writeAppConfig(app.packageName, config)
-            }
-          }
+      val ok = repository.writeAppConfig(app.packageName, config)
       if (!silent) updateBusy(BusyStateChange.Finished)
-      val ok = result ?: return@launch
       if (ok) {
         applyConfigToState(app.packageName, config)
         if (!silent) showMessage("配置已保存")
@@ -519,14 +493,11 @@ class SrxViewModel(
   fun deleteCurrentConfig() {
     val app = _state.value.currentApp ?: return
     if (!isSafePackageName(app.packageName)) return
+    configSaveJob?.cancel()
     viewModelScope.launch {
       updateBusy(BusyStateChange.Started())
-      val result =
-          loadOrReport("删除应用配置", "删除失败") {
-            configWrites.replace(app.packageName) { repository.deleteAppConfig(app.packageName) }
-          }
+      val ok = repository.deleteAppConfig(app.packageName)
       updateBusy(BusyStateChange.Finished)
-      val ok = result ?: return@launch
       if (ok) {
         applyConfigToState(app.packageName, null)
         showMessage("配置已删除")
@@ -865,34 +836,32 @@ class SrxViewModel(
   }
 
   private fun refreshLogAppInfo(logs: List<LogEntry>) {
-    val selectedUser = _state.value.selectedUser
-    val requested =
+    val packages =
         logs
-            .flatMap { entry ->
-              listOf(
-                      entry.packageName,
-                      entry.callerPackage,
-                      entry.processPackage,
-                      entry.watchPackage,
-                  )
-                  .filter(::isSafePackageName)
-                  .map { entry.packageUser(it, selectedUser) to it }
+            .flatMap {
+              listOf(it.packageName, it.callerPackage, it.processPackage, it.watchPackage)
             }
+            .filter(::isSafePackageName)
             .toSet()
+    if (packages.isEmpty()) {
+      updateLogs(LogStateChange.AppsResolved(emptyList()))
+      return
+    }
+
     logAppsJob?.cancel()
     logAppsJob =
         viewModelScope.launch {
-          val rows = _state.value.apps.associateBy { it.userId to it.packageName }.toMutableMap()
-          for ((user, keys) in (requested - rows.keys).groupBy { it.first }) {
-            val missing = keys.mapTo(linkedSetOf()) { it.second }
-            val apps =
-                loadOrReport("读取日志应用", "读取日志应用失败") {
-                  repository.loadInstalledAppsForPackages(missing, user)
-                } ?: return@launch
-            for (app in apps) rows[user to app.packageName] = app
-          }
-          if (_state.value.selectedUser == selectedUser)
-              updateLogs(LogStateChange.AppsResolved(requested.mapNotNull(rows::get)))
+          runCatching {
+                repository.loadInstalledAppsForPackages(packages, _state.value.selectedUser)
+              }
+              .onSuccess { logApps ->
+                val knownApps = _state.value.apps.associateBy { it.packageName }
+                val merged =
+                    (logApps.associateBy { it.packageName } + knownApps).values.sortedBy {
+                      it.packageName
+                    }
+                updateLogs(LogStateChange.AppsResolved(merged))
+              }
         }
   }
 
@@ -946,36 +915,27 @@ class SrxViewModel(
   fun exportDiagnosticArchiveToDirectory(uri: Uri) {
     viewModelScope.launch {
       updateBusy(BusyStateChange.Started("正在启动日志导出", 0.01f))
-      try {
-        runCatching {
-              repository.exportDiagnosticArchiveToDirectory(
-                  uri,
-                  diagnosticArchiveFileName(),
-                  ::updateDiagnosticArchiveProgress,
-              )
-            }
-            .onSuccess { result -> showMessage(describeDiagnosticExport(result)) }
-            .onFailure {
-              if (it is CancellationException) throw it
-              showMessage(it.message ?: "日志导出失败")
-            }
-      } finally {
-        updateBusy(BusyStateChange.Finished)
-      }
+      runCatching {
+            repository.exportDiagnosticArchiveToDirectory(
+                uri,
+                diagnosticArchiveFileName(),
+                ::updateDiagnosticArchiveProgress,
+            )
+          }
+          .onSuccess { result -> showMessage(describeDiagnosticExport(result)) }
+          .onFailure { showMessage(it.message ?: "日志导出失败") }
+      updateBusy(BusyStateChange.Finished)
     }
   }
 
   /** 目标存储不可写时降级到模块目录的导出结果，需提示用户手动拷贝。 */
-  private fun describeDiagnosticExport(result: DiagnosticExportResult): String {
-    val message =
-        when {
-          !result.saved -> "日志导出失败"
-          result.fallbackPath != null ->
-              "目标存储不可写，日志包已保存到模块目录（请用 root 文件管理器或 adb 手动拷贝）：${result.fallbackPath}"
-          else -> result.savedName?.let { "日志包已保存：$it" } ?: "日志包已保存"
-        }
-    return result.remainingDocument?.let { "$message；目标文件状态未确认：$it" } ?: message
-  }
+  private fun describeDiagnosticExport(result: DiagnosticExportResult): String =
+      when {
+        !result.saved -> "日志导出失败"
+        result.fallbackPath != null ->
+            "目标存储不可写，日志包已保存到模块目录（请用 root 文件管理器或 adb 手动拷贝）：${result.fallbackPath}"
+        else -> "日志包已保存"
+      }
 
   private fun updateDiagnosticArchiveProgress(progress: DiagnosticArchiveProgress) {
     updateBusy(BusyStateChange.Progress(progress))
@@ -984,43 +944,32 @@ class SrxViewModel(
   fun exportBackupToUri(uri: Uri) {
     viewModelScope.launch {
       updateBusy(BusyStateChange.Started())
-      try {
-        runCatching { writeBytesToUri(uri, repository.buildBackupZipBytes()) }
-            .onSuccess { showMessage("备份已保存") }
-            .onFailure {
-              if (it is CancellationException) throw it
-              showMessage(it.message ?: "备份失败")
-            }
-      } finally {
-        updateBusy(BusyStateChange.Finished)
-      }
+      runCatching { writeBytesToUri(uri, repository.buildBackupZipBytes()) }
+          .onSuccess { showMessage("备份已保存") }
+          .onFailure { showMessage(it.message ?: "备份失败") }
+      updateBusy(BusyStateChange.Finished)
     }
   }
 
   fun restoreBackupFromUri(uri: Uri) {
     viewModelScope.launch {
       updateBusy(BusyStateChange.Started())
-      try {
-        runCatching { repository.restoreBackupFileBytes(readBytesFromUri(uri)) }
-            .onSuccess { ok ->
-              if (ok) {
-                showMessage("配置已还原")
-                refreshDashboard()
-                refreshTemplates()
-                refreshApps(force = true)
-                refreshFileMonitorFilters()
-                refreshLogs()
-              } else {
-                showMessage("写入配置失败")
-              }
+      runCatching { repository.restoreBackupFileBytes(readBytesFromUri(uri)) }
+          .onSuccess { ok ->
+            if (ok) {
+              showMessage("配置已还原")
+              refreshDashboard()
+              refreshUsers()
+              refreshTemplates()
+              refreshApps(force = true)
+              refreshFileMonitorFilters()
+              refreshLogs()
+            } else {
+              showMessage("写入配置失败")
             }
-            .onFailure {
-              if (it is CancellationException) throw it
-              showMessage(it.message ?: "还原失败")
-            }
-      } finally {
-        updateBusy(BusyStateChange.Finished)
-      }
+          }
+          .onFailure { showMessage(it.message ?: "还原失败") }
+      updateBusy(BusyStateChange.Finished)
     }
   }
 
@@ -1044,21 +993,27 @@ class SrxViewModel(
     _state.value = _state.value.copy(snackbar = null)
   }
 
+  private fun defaultAppConfig(): AppConfig =
+      AppConfig(
+          users = mapOf(_state.value.selectedUser to disabledDefaultProfile),
+      )
+
   private fun scheduleConfigSave(
       packageName: String,
       config: AppConfig,
   ) {
     if (!isSafePackageName(packageName)) return
-    configWrites.schedule(packageName) {
-      val result =
-          loadOrReport("自动保存应用配置", "自动保存失败") { repository.writeAppConfig(packageName, config) }
-      val ok = result ?: return@schedule
-      if (ok) {
-        applyConfigToState(packageName, config)
-      } else {
-        showMessage("自动保存失败")
-      }
-    }
+    configSaveJob?.cancel()
+    configSaveJob =
+        viewModelScope.launch {
+          delay(350)
+          val ok = repository.writeAppConfig(packageName, config)
+          if (ok) {
+            applyConfigToState(packageName, config)
+          } else {
+            showMessage("自动保存失败")
+          }
+        }
   }
 
   private fun applyConfigToState(
@@ -1073,22 +1028,19 @@ class SrxViewModel(
           } else if (config == null && app.isMissing) {
             null
           } else {
-            app.copy(profileEnabled = config?.users?.get(app.userId)?.enabled)
+            app.copy(config = config)
           }
         }
     val currentApp =
         state.currentApp?.let { app ->
-          if (app.packageName == packageName)
-              app.copy(profileEnabled = config?.users?.get(app.userId)?.enabled)
-          else app
+          if (app.packageName == packageName) app.copy(config = config) else app
         }
     _state.value =
         state.copy(
             apps = apps,
             currentApp = currentApp,
+            dashboard = state.dashboard.copy(enabledApps = apps.count { it.isEnabled }),
         )
-    state.selectedUserSerial?.let { AppListMemoryCache.put(state.selectedUser, it, apps) }
-    refreshDashboardCounts(force = true)
   }
 
   private fun updateListPath(
@@ -1153,7 +1105,7 @@ class SrxViewModel(
   ) =
       withContext(Dispatchers.IO) {
         val resolver = getApplication<Application>().contentResolver
-        BackupArchiveCodec.writeTo(resolver, uri, bytes)
+        resolver.openOutputStream(uri, "w")?.use { it.write(bytes) } ?: error("无法写入所选文件")
       }
 
   private suspend fun readBytesFromUri(uri: Uri): ByteArray =
@@ -1164,7 +1116,6 @@ class SrxViewModel(
       }
 
   override fun onCleared() {
-    repository.close()
     shell.close()
   }
 }

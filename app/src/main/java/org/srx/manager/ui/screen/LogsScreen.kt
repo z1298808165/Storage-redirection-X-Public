@@ -52,7 +52,6 @@ import org.srx.manager.SrxProgressivePage
 import org.srx.manager.data.FileMonitorFilters
 import org.srx.manager.data.InstalledApp
 import org.srx.manager.data.LogEntry
-import org.srx.manager.data.packageUser
 import org.srx.manager.glassSurfaceColor
 import org.srx.manager.root.isSafePackageName
 import org.srx.manager.ui.AppUiState
@@ -92,18 +91,14 @@ internal fun LogsScreen(
   var confirmClear by remember { mutableStateOf(false) }
   var showFilters by remember { mutableStateOf(false) }
   var showFullTime by rememberSaveable { mutableStateOf(false) }
-  val appsByPackage = remember(apps) { apps.associateBy { it.userId to it.packageName } }
+  val appsByPackage = remember(apps) { apps.associateBy { it.packageName } }
   val filtered =
-      remember(logs, query, appsByPackage, state.selectedUser) {
+      remember(logs, query, appsByPackage) {
         val q = query.trim().lowercase()
         if (q.isBlank()) logs
         else
             logs.filter {
-              val resolvedLabel =
-                  appsByPackage[
-                          it.packageUser(it.packageName, state.selectedUser) to it.packageName]
-                      ?.label
-                      .orEmpty()
+              val resolvedLabel = appsByPackage[it.packageName]?.label.orEmpty()
               listOf(
                       it.label,
                       resolvedLabel,
@@ -127,28 +122,29 @@ internal fun LogsScreen(
                   .any { value -> value.lowercase().contains(q) }
             }
       }
+  // 按应用聚合视图：分组键必须是应用包名，不能拿落盘进程名当键（见 aggregateGroupPackage）。
+  // 聚合视图的主搜索只按应用名/包名过滤分组；路径搜索放在详情弹窗里。
   val appLogGroups =
-      remember(logs, appsByPackage, state.selectedUser) {
-        groupAppLogs(logs, state.selectedUser, appsByPackage)
+      remember(filtered, appsByPackage, query) {
+        val q = query.trim().lowercase()
+        filtered
+            .groupBy { entry -> entry.aggregateGroupPackage(appsByPackage) }
+            .map { (pkg, entries) -> AppLogGroup(pkg, entries) }
+            .filter { group ->
+              q.isBlank() ||
+                  group.packageName.lowercase().contains(q) ||
+                  (appsByPackage[group.packageName]?.label.orEmpty().lowercase().contains(q))
+            }
+            .sortedByDescending { group -> group.entries.firstOrNull()?.timestamp.orEmpty() }
       }
-  val visibleGroups =
-      remember(appLogGroups, appsByPackage, query) {
-        val q = query.trim()
-        appLogGroups.filter { group ->
-          group.packageName.contains(q, ignoreCase = true) ||
-              appsByPackage[group.userId to group.packageName]
-                  ?.label
-                  ?.contains(q, ignoreCase = true) == true
-        }
-      }
-  var detailKey by remember { mutableStateOf<Pair<String, String>?>(null) }
-  val detailGroup = appLogGroups.firstOrNull { (it.userId to it.packageName) == detailKey }
+  var detailGroup by remember { mutableStateOf<AppLogGroup?>(null) }
   var detailQuery by remember { mutableStateOf("") }
   // 只在页面首次出现时回到顶部。停留期间的自动刷新绝不能滚回去——用户可能正
   // 在看下面的记录，滚回顶部等于把阅读位置抢走。下拉刷新本身就发生在顶部，无需处理。
   LaunchedEffect(Unit) { listState.scrollToItem(0) }
-  // 同一批日志里可能存在内容完全相同的条目，按出现次数补一个序号使 key 唯一。
-  // 该序号只取决于条目自身内容，插入新日志不会改变已有条目的 key。
+  // 同一批日志里可能存在「内容指纹相同」的条目（同一秒内同一应用对同一路径开两个 fd，
+  // 占位符之外只有 callerPid 不同），按出现次数补一个序号使 key 唯一。该序号只取决于条目
+  // 自身内容与相对顺序，插入新日志不会改变已有条目的 key。
   val logEntryKeys = remember(filtered) { buildLogEntryKeys(filtered) }
   val pullToRefreshState = rememberPullToRefreshState()
   val refreshTexts = listOf("下拉刷新", "释放刷新", "正在刷新", "刷新完成")
@@ -210,16 +206,16 @@ internal fun LogsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             overscrollEffect = null,
         ) {
-          if (if (groupedByApp) visibleGroups.isEmpty() else filtered.isEmpty()) {
+          if (filtered.isEmpty()) {
             item { EmptyText(if (query.isBlank()) "暂无文件操作记录" else "没有匹配的日志") }
           } else if (groupedByApp) {
-            items(visibleGroups, key = { "${it.userId}:${it.packageName}" }) { group ->
+            items(appLogGroups, key = { it.packageName }) { group ->
               GroupedAppCard(
                   group = group,
                   appsByPackage = appsByPackage,
                   onOpen = {
                     detailQuery = ""
-                    detailKey = group.userId to group.packageName
+                    detailGroup = group
                   },
               )
             }
@@ -234,20 +230,13 @@ internal fun LogsScreen(
                 contentType = { _, entry -> if (entry.ok) "success" else "error" },
             ) { _, entry ->
               val app =
-                  if (entry.isModuleExportRecord) null
+                  if (entry.isModuleWebUiExport) null
                   else
-                      appsByPackage[
-                          entry.packageUser(entry.packageName, state.selectedUser) to
-                              entry.packageName]
-                          ?: appsByPackage[
-                              entry.packageUser(entry.callerPackage, state.selectedUser) to
-                                  entry.callerPackage]
-                          ?: appsByPackage[
-                              entry.packageUser(entry.watchPackage, state.selectedUser) to
-                                  entry.watchPackage]
+                      appsByPackage[entry.packageName]
+                          ?: appsByPackage[entry.callerPackage]
+                          ?: appsByPackage[entry.watchPackage]
               LogCard(
                   entry = entry,
-                  userId = entry.packageUser(entry.packageName, state.selectedUser),
                   app = app,
                   showFullTime = showFullTime,
                   onToggleTime = { showFullTime = !showFullTime },
@@ -285,7 +274,7 @@ internal fun LogsScreen(
         showFullTime = showFullTime,
         onToggleTime = { showFullTime = !showFullTime },
         onOpenApp = onOpenApp,
-        onDismiss = { detailKey = null },
+        onDismiss = { detailGroup = null },
     )
     FileMonitorFilterDialog(
         show = showFilters,
@@ -302,7 +291,6 @@ internal fun LogsScreen(
 
 @Composable
 private fun LogCard(
-    userId: String,
     entry: LogEntry,
     app: InstalledApp?,
     showFullTime: Boolean,
@@ -319,7 +307,7 @@ private fun LogCard(
   val hasAttributedCaller = isAttributedFilesystemObservation(entry)
   val displayName =
       when {
-        entry.isModuleExportRecord -> entry.label.ifBlank { "存储重定向X" }
+        entry.isModuleWebUiExport -> entry.label.ifBlank { "存储重定向X" }
         hasAttributedCaller -> app?.label ?: entry.packageName
         isFilesystemObservation -> "文件系统观察"
         else ->
@@ -329,13 +317,13 @@ private fun LogCard(
       }
   val openTarget =
       if (
-          entry.isModuleExportRecord ||
+          entry.isModuleWebUiExport ||
               (isFilesystemObservation && !hasAttributedCaller) ||
               isMediaProviderFallback
       ) {
         null
       } else {
-        app ?: entry.toInstalledAppOrNull(displayName, userId)
+        app ?: entry.toInstalledAppOrNull(displayName)
       }
   val summary = logEntrySummary(entry)
   val primaryPath = logEntryPrimaryPath(entry)
@@ -481,14 +469,14 @@ private fun LogAppIdentityAction(
   }
 }
 
-internal fun LogEntry.toInstalledAppOrNull(displayName: String, userId: String): InstalledApp? {
+internal fun LogEntry.toInstalledAppOrNull(displayName: String): InstalledApp? {
   val targetPackage = packageName.takeIf(::isSafePackageName) ?: return null
   return InstalledApp(
       packageName = targetPackage,
-      userId = userId,
       label = displayName.ifBlank { targetPackage },
       isSystem = false,
       appInfo = null,
+      config = null,
       isInstalled = false,
   )
 }
@@ -558,7 +546,7 @@ internal fun isAttributedFilesystemObservation(entry: LogEntry): Boolean =
         !entry.packageName.isIntermediateLogPackage()
 
 internal fun logEntrySummary(entry: LogEntry): String {
-  if (entry.isModuleExportRecord) return "存储重定向X · ${entry.action.ifBlank { "模块导出" }}"
+  if (entry.isModuleWebUiExport) return "存储重定向X · ${entry.action.ifBlank { "模块导出" }}"
   val parts = mutableListOf<String>()
   if (entry.operationIntent.isNotBlank()) parts += monitorIntentLabel(entry.operationIntent)
   // passthrough 是大多数，不显示以免淹没真正走了规则的记录。
@@ -682,18 +670,11 @@ internal fun buildLogEntryKeys(entries: List<LogEntry>): List<String> {
  * - 这里与明细卡片的身份解析同序（显示包名 → 调用方 → 监视包名），再补「落盘进程去 `:子进程`」。
  * - 都查不到时退回记录自己的显示包名，「未知来源」这类非应用身份仍能成组、不与他组合并。
  */
-internal fun LogEntry.aggregateGroupKey(
-    appsByPackage: Map<Pair<String, String>, InstalledApp>,
-    selectedUser: String,
-): Pair<String, String> {
-  val writer = processPackage.substringBefore(':')
-  for (pkg in listOf(packageName, callerPackage, watchPackage, writer)) {
-    if (pkg.isBlank() || pkg == "-") continue
-    val key = packageUser(pkg, selectedUser) to pkg
-    if (key in appsByPackage) return key
-  }
-  val pkg = packageName.ifBlank { writer }
-  return packageUser(pkg, selectedUser) to pkg
+internal fun LogEntry.aggregateGroupPackage(appsByPackage: Map<String, InstalledApp>): String {
+  val candidates =
+      listOf(packageName, callerPackage, watchPackage, processPackage.substringBefore(':'))
+  return candidates.firstOrNull { it.isNotBlank() && it != "-" && appsByPackage.containsKey(it) }
+      ?: packageName.ifBlank { processPackage.substringBefore(':') }
 }
 
 private fun String.isIntermediateLogPackage(): Boolean =
@@ -817,33 +798,19 @@ private fun LogOperationBadge(
 }
 
 /** 聚合视图里的一个应用分组。 */
-internal data class AppLogGroup(
-    val userId: String,
-    val packageName: String,
-    val entries: List<LogEntry>,
-) {
+internal data class AppLogGroup(val packageName: String, val entries: List<LogEntry>) {
   val latestTimestamp: String
     get() = entries.firstOrNull()?.timestamp.orEmpty()
 }
-
-internal fun groupAppLogs(
-    entries: List<LogEntry>,
-    selectedUser: String,
-    appsByPackage: Map<Pair<String, String>, InstalledApp>,
-): List<AppLogGroup> =
-    entries
-        .groupBy { it.aggregateGroupKey(appsByPackage, selectedUser) }
-        .map { (key, logs) -> AppLogGroup(key.first, key.second, logs) }
-        .sortedByDescending { it.latestTimestamp }
 
 /** 聚合视图里的应用卡片：图标 + 应用名 + 包名 + 记录数与最近时间，点击打开详情弹窗。 */
 @Composable
 private fun GroupedAppCard(
     group: AppLogGroup,
-    appsByPackage: Map<Pair<String, String>, InstalledApp>,
+    appsByPackage: Map<String, InstalledApp>,
     onOpen: () -> Unit,
 ) {
-  val app = appsByPackage[group.userId to group.packageName]
+  val app = appsByPackage[group.packageName]
   val label = app?.label ?: group.packageName.ifBlank { "未知应用" }
   val latest = group.latestTimestamp
   GlassCard(insideMargin = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
@@ -863,7 +830,7 @@ private fun GroupedAppCard(
             overflow = TextOverflow.Ellipsis,
         )
         Text(
-            text = "${group.packageName} · 用户 ${group.userId}",
+            text = group.packageName,
             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
             fontSize = 11.sp,
             maxLines = 1,
@@ -891,7 +858,7 @@ private fun GroupedAppCard(
 @Composable
 private fun AppLogsDialog(
     group: AppLogGroup?,
-    appsByPackage: Map<Pair<String, String>, InstalledApp>,
+    appsByPackage: Map<String, InstalledApp>,
     query: String,
     onQueryChange: (String) -> Unit,
     showFullTime: Boolean,
@@ -900,7 +867,7 @@ private fun AppLogsDialog(
     onDismiss: () -> Unit,
 ) {
   if (group == null) return
-  val app = appsByPackage[group.userId to group.packageName]
+  val app = appsByPackage[group.packageName]
   val label = app?.label ?: group.packageName.ifBlank { "未知应用" }
   val q = query.trim().lowercase()
   val entries =
@@ -913,7 +880,9 @@ private fun AppLogsDialog(
               }
             }
       }
-  val rowKeys = remember(entries) { buildLogEntryKeys(entries) }
+  // 弹窗里的记录同样可能出现内容指纹相同的条目（同秒同路径两个 fd），key 必须按位置补
+  // 序号，否则 LazyColumn 会因 key 重复抛 IllegalArgumentException 把整个应用带崩。
+  val entryKeys = remember(entries) { buildLogEntryKeys(entries) }
   CenteredDialog(show = true, onDismiss = onDismiss) {
     Column(
         modifier = Modifier.fillMaxWidth().height(560.dp),
@@ -956,9 +925,8 @@ private fun AppLogsDialog(
         if (entries.isEmpty()) {
           item { EmptyText("没有匹配的记录") }
         } else {
-          itemsIndexed(entries, key = { index, _ -> rowKeys[index] }) { _, entry ->
+          itemsIndexed(entries, key = { index, _ -> entryKeys[index] }) { _, entry ->
             LogCard(
-                userId = group.userId,
                 entry = entry,
                 app = app,
                 showFullTime = showFullTime,

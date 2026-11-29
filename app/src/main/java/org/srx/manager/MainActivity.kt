@@ -810,7 +810,13 @@ private fun SrxManagerApp(
             LogsScreen(
                 state = state,
                 logs = state.logs,
-                apps = remember(state.apps, state.logApps) { state.logApps + state.apps },
+                apps =
+                    remember(state.apps, state.logApps) {
+                      (state.logApps.associateBy { it.packageName } +
+                              state.apps.associateBy { it.packageName })
+                          .values
+                          .toList()
+                    },
                 listState = logsListState,
                 bottomPadding = padding.calculateBottomPadding(),
                 groupedByApp = prefs.logsGroupedByApp,
@@ -1176,10 +1182,10 @@ private fun SrxManagerApp(
             UpdateFoundDialog(
                 update = update,
                 onDismiss = viewModel::clearPendingUpdate,
-                onOpen = { url ->
-                  val opened = openExternalUrl(context, url)
+                onOpen = {
+                  val opened = openExternalUrl(context, update.release.htmlUrl)
                   if (!opened) toast = "未找到可用浏览器"
-                  else if (url == update.release.htmlUrl) viewModel.clearPendingUpdate()
+                  viewModel.clearPendingUpdate()
                 },
             )
           }

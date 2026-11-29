@@ -219,10 +219,6 @@ impl AuditTrail {
         state.caller_package_updated_ms = monotonic_ms();
     }
 
-    pub fn accepts_query_hint(&self, caller_uid: i32) -> bool {
-        self.is_enabled() && caller_uid >= 10_000 && !crate::hook::is_caller_attribution_stopped()
-    }
-
     pub fn record_query_access_path(&self, path: &str, caller_uid: i32) {
         self.record_recent_path_caller(path, caller_uid, "", "query_access", "medium");
     }
@@ -430,7 +426,8 @@ impl AuditTrail {
         source: &'static str,
         confidence: &'static str,
     ) -> Option<(String, String)> {
-        if !self.accepts_query_hint(caller_uid) {
+        if !self.is_enabled() || caller_uid < 10_000 || crate::hook::is_caller_attribution_stopped()
+        {
             return None;
         }
         let normalized = normalize_storage_path_locked(path);
@@ -1315,6 +1312,38 @@ fn resolve_caller_info_for_path(
                 || task.package == state.package_name
                 || policy::is_system_writer_package(&task.package))
     });
+    // MediaProvider 作为代写进程时，它自己的 uid/进程名证明不了发起方；SAF 保存
+    // 在 provider 转发给它之前已按目标路径写入 hint，优先采用。查不到时仍走下面
+    // 的原有回退，行为与改动前一致。
+    if policy::is_media_provider_package(&state.package_name) {
+        let user_id = paths::extract_user_id_from_storage_path(normalized_path);
+        let hint = source_hint::infer_recent_path_caller_identity(normalized_path, user_id);
+        log::debug!(
+            "writer hint lookup path={} user_id={} cached={} hit={:?}",
+            normalized_path,
+            user_id,
+            hint_file::read_path_hint_file().len(),
+            hint.as_ref().map(|hint| hint.package_name.as_str())
+        );
+        if let Some(saf_identity) = hint {
+            return SourceIdentity::new(
+                saf_identity.package_name,
+                saf_identity.source,
+                saf_identity.confidence,
+            );
+        }
+    }
+    log::debug!(
+        "writer-self check pkg={} caller_uid={} task_uid={} task_pkg={} self={}",
+        state.package_name,
+        caller_uid,
+        caller_identity.task.map(|task| task.uid).unwrap_or(-1),
+        caller_identity
+            .task
+            .map(|task| task.package.as_str())
+            .unwrap_or(""),
+        task_is_writer_self,
+    );
     if !task_is_writer_self
         && (crate::hook::is_current_caller_scope_active()
             || caller_identity.task.is_some()

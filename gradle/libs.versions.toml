@@ -1,5 +1,4 @@
 [versions]
-libsu = "6.0.0"
 agp = "9.2.1"
 kotlin = "2.3.21"
 compose-bom = "2026.05.01"
@@ -30,7 +29,6 @@ kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", versi
 spotless = { id = "com.diffplug.spotless", version.ref = "spotless" }
 
 [libraries]
-libsu-service = { module = "com.github.topjohnwu.libsu:service", version.ref = "libsu" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity-compose" }
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "core-ktx" }
 androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = "compose-bom" }

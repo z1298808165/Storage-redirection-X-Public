@@ -8,7 +8,7 @@
 
 详细日志关闭时 `running.log` 只保留告警与错误、文件监视记录、概览计数和低频状态事件（挂载完成、热重载回执），逐请求的诊断轨迹（挂载视图、别名绑定、资源根展开、扫描未命中命名空间等）只在开启详细日志后写入。
 
-也可以在 管理 App 的设置页右上角点击文件图标导出日志包。导出的 `storage-redirect-x-logs-*.tar.gz` 会包含模块日志、轮转历史、关键配置、运行状态快照、最近相关 logcat 和 dmesg tail，适合在 Issue 或排障沟通中直接提供。公共存储视图不可写时（存储异常的典型现场），导出会自动降级把日志包写到模块目录 `logs/` 下，此时需要用 root 文件管理器或 `adb` 手动取出。导出在采集挂载与路径快照时会为可能被存储停摆拖住的命令加硬超时，超时只丢弃该段证据，不会让整包导出失败。
+也可以在管理 App 的设置页右上角点击文件图标导出日志包。导出的 `storage-redirect-x-logs-*.tar.gz` 会包含模块日志、轮转历史、关键配置、运行状态快照、最近相关 logcat 和 dmesg tail，适合在 Issue 或排障沟通中直接提供。公共存储视图不可写时（存储异常的典型现场），导出会自动降级把日志包写到模块目录 `logs/` 下，此时需要用 root 文件管理器或 `adb` 手动取出。导出在采集挂载与路径快照时会为可能被存储停摆拖住的命令加硬超时，超时只丢弃该段证据，不会让整包导出失败。
 
 设备侧日志目录：
 
@@ -48,7 +48,7 @@
 | `identify_method=shared_uid` | 无法区分具体成员时显示 PackageManager 的真实共享用户标签，可靠性为 `fallback`；组名仅供监视，不参与应用配置或重定向来源选择 |
 | `identify_method=unknown` 或 `identify_reliability=none`，且落盘方是系统代写进程 | 应用名显示"未知来源"，详情行保留代写进程与已有请求字段；任务不可核验时带 `caller_boundary=unverified`，不按 UID 补成应用 |
 | 文件系统观察类记录（inotify 侧） | 显示"文件系统观察"，观察器与实际落盘进程分开列出 |
-| `identify_method=saf_provider` | SAF 来源记录。`op=saf_select` 表示系统选择器已返回保存目标，调用应用后续的打开、写入与失败分别记录。旧选择器记录带 `save_group`，管理 App 同样按选择目标显示。 |
+| `identify_method=saf_provider` | 通过系统文件选择器保存的文件：调用方是选择器的发起应用（A17 取 `getLaunchedFromUid`，A16/A15 回退到 `getCallingPackage`/`getReferrer` + PackageManager 反查），可靠性为 `high` |
 
 原请求任务的 UID 快照优先于应用 fsuid：任一 UID 为 root 时停止向应用追溯；任一 UID 为 shell，或 SELinux 域为 `shell`、`su`、`magisk`、`ksu`、`kernelsu` 时按对应执行者边界处理。代码不按 Shizuku、Sui 或 rish 的产品名称分类；这类工具的结果取决于任务实际 UID 与 SELinux 域。普通非特权域变化不会触发特权边界；任务不可核验时标为 `unverified`。停止追溯不删除请求记录，也不改变自有 FUSE 按挂载命名空间选择重定向规则的行为。
 

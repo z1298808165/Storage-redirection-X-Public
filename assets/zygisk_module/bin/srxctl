@@ -19,9 +19,11 @@ log_ctl() {
   log -p i -t SRXCTL "$*" 2>/dev/null
 }
 
-# 重挂失败时，管理 App 可从命令输出读取原因令牌。
+# 重挂/热重载失败原因的机器可读输出：stdout 供管理器 APP 解析，
+# stderr 供 WebUI exec 在非零退出码的拒绝错误信息里携带同一令牌。
 remount_fail_reason() {
   printf 'remount_reason=%s\n' "$1"
+  printf 'remount_reason=%s\n' "$1" >&2
 }
 
 stop_pid_file() {
@@ -83,8 +85,56 @@ stop_collectors() {
   done
 }
 
+configured_packages() {
+  [ -d "$APPS_DIR" ] || return 0
+  for config_file in "$APPS_DIR"/*.json; do
+    [ -f "$config_file" ] || continue
+    basename "$config_file" .json
+  done
+}
+
+media_provider_packages() {
+  pm list packages 2>/dev/null | sed -n 's/^package://p' | grep -E '^(com\.android\.providers\.media|com\.android\.providers\.media\.module|com\.google\.android\.providers\.media\.module)$'
+}
+
+protected_package() {
+  case "$1" in
+    com.storage.redirect.x|com.topjohnwu.magisk|io.github.huskydg.magisk|io.github.vvb2060.magisk|me.weishu.kernelsu|me.weishu.kernelsu.next|io.github.rifsxd.ksunext|com.sukisu.ultra|me.bmax.apatch|me.garfieldhan.apatch.next|io.github.a13e300.ksuwebui|com.dergoogler.mmrl)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 media_provider_pids() {
   pidof com.android.providers.media.module com.google.android.providers.media.module com.android.providers.media 2>/dev/null
+}
+
+wake_media_provider() {
+  run_bounded 1 content query --uri content://media/external/file --projection _id --limit 1 &
+  run_bounded 1 content query --uri content://media/internal/file --projection _id --limit 1 &
+}
+
+wait_for_media_provider_start() {
+  attempts="${1:-50}"
+  delay_us="${2:-100000}"
+  previous_pids="$3"
+  i=0
+  while [ "$i" -lt "$attempts" ]; do
+    current_pids=$(media_provider_pids)
+    for pid in $current_pids; do
+      case " $previous_pids " in
+        *" $pid "*) ;;
+        *) return 0 ;;
+      esac
+    done
+    if [ "$i" -eq 0 ] || [ $((i % 10)) -eq 0 ]; then
+      wake_media_provider
+    fi
+    usleep "$delay_us" 2>/dev/null || sleep 0.1
+    i=$((i + 1))
+  done
+  return 1
 }
 
 write_media_provider_hot_reload_request() {
@@ -167,6 +217,34 @@ request_running_app_remount() {
   done
   log_ctl "running app remount timed out request=$request_id"
   remount_fail_reason remount-timeout
+  return 1
+}
+
+media_provider_hook_ready() {
+  pid="$1"
+  boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+  process_start_ticks=$(sed 's/^.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $20}')
+  [ -n "$pid" ] && [ -n "$boot_id" ] && [ -n "$process_start_ticks" ] || return 1
+  install_state=$(cat "$LOGS_DIR/.media_hook_install_state.$pid" 2>/dev/null || cat "$LOGS_DIR/.media_hook_install_state" 2>/dev/null)
+  printf '%s\n' "$install_state" | grep -Fq "stage=init_ok pid=$pid boot_id=$boot_id start_ticks=$process_start_ticks "
+}
+
+wait_for_media_provider_hook_ready() {
+  attempts="${1:-100}"
+  delay_us="${2:-100000}"
+  i=0
+  while [ "$i" -lt "$attempts" ]; do
+    for pid in $(media_provider_pids); do
+      if media_provider_hook_ready "$pid"; then
+        return 0
+      fi
+    done
+    if [ "$i" -eq 0 ] || [ $((i % 10)) -eq 0 ]; then
+      wake_media_provider
+    fi
+    usleep "$delay_us" 2>/dev/null || sleep 0.1
+    i=$((i + 1))
+  done
   return 1
 }
 

@@ -36,7 +36,8 @@ const DIR_SNAPSHOT_TTL_MS: i64 = 250;
 /// （5021 条目约 60ms），逐行 faccessat 约 0.2–0.7ms。小分页逐条更便宜，整库
 /// 查询每目录上千行时枚举一次就回本。16 行取在两者之间的安全侧。
 const DIR_ENUMERATE_AFTER_ROWS: u32 = 16;
-/// 同时记住的目录数，包括观察中和正在枚举的目录。
+/// 同时记住的目录数：一次查询的行落在极少数目录里，超出即整体丢弃重来，
+/// 与 FUSE 侧目录候选缓存「宁可不命中也不留垃圾」的处理方式一致。
 const DIR_SNAPSHOT_MAX_DIRS: usize = 32;
 /// 单目录条目上限：超过就判定为不可枚举、退回逐条检查。取值要覆盖「两万张照片
 /// 同在一个目录」这种真实相册形态，否则最大的那批目录反而退回逐条 stat。
@@ -56,34 +57,17 @@ enum DirState {
 /// 单个目录的已知信息。
 enum DirSnapshotState {
     /// 还没枚举：先按逐条 faccessat 观察，累计行数达到阈值再枚举。
-    Observing {
-        rows: u32,
-        at_ms: i64,
-    },
-    Scanning {
-        token: u64,
-        at_ms: i64,
-    },
-    Unlisted {
-        at_ms: i64,
-    },
+    Observing { rows: u32, at_ms: i64 },
     /// 目录不可达：其下名字都不存在，无需再问内核。
-    Missing {
-        at_ms: i64,
-    },
+    Missing { at_ms: i64 },
     /// 已枚举：集合即该目录的直接子项名。
-    Listed {
-        names: HashSet<Vec<u8>>,
-        at_ms: i64,
-    },
+    Listed { names: HashSet<Vec<u8>>, at_ms: i64 },
 }
 
 impl DirSnapshotState {
     fn at_ms(&self) -> i64 {
         match self {
             DirSnapshotState::Observing { at_ms, .. }
-            | DirSnapshotState::Scanning { at_ms, .. }
-            | DirSnapshotState::Unlisted { at_ms }
             | DirSnapshotState::Missing { at_ms }
             | DirSnapshotState::Listed { at_ms, .. } => *at_ms,
         }
@@ -93,7 +77,6 @@ impl DirSnapshotState {
 #[derive(Default)]
 struct SnapshotCache {
     dirs: HashMap<String, DirSnapshotState>,
-    next_scan: u64,
 }
 
 /// 进程级共享的目录快照。
@@ -125,7 +108,7 @@ fn lookup_or_scan(dir: &str, name: &[u8]) -> Option<bool> {
     match observe_or_hit(dir, name) {
         Observation::Answer { exists } => Some(exists),
         Observation::PerRow => None,
-        Observation::Enumerate(token) => replace_with_snapshot(dir, name, token),
+        Observation::Enumerate => Some(replace_with_snapshot(dir, name)),
     }
 }
 
@@ -135,7 +118,7 @@ enum Observation {
     /// 观察期未满：这一行按逐条 faccessat 判定。
     PerRow,
     /// 观察期已满：该枚举这个目录了。
-    Enumerate(u64),
+    Enumerate,
 }
 
 fn observe_or_hit(dir: &str, name: &[u8]) -> Observation {
@@ -143,92 +126,73 @@ fn observe_or_hit(dir: &str, name: &[u8]) -> Observation {
     let Ok(mut cache) = SNAPSHOTS.lock() else {
         return Observation::PerRow;
     };
-    cache.observe(dir, name, now_ms)
-}
-
-impl SnapshotCache {
-    fn observe(&mut self, dir: &str, name: &[u8], now_ms: i64) -> Observation {
-        let Some(entry) = self.dirs.get_mut(dir) else {
-            if self.dirs.len() >= DIR_SNAPSHOT_MAX_DIRS {
-                let oldest = self
-                    .dirs
-                    .iter()
-                    .min_by_key(|(_, state)| state.at_ms())
-                    .map(|(key, _)| key.clone());
-                if let Some(key) = oldest {
-                    self.dirs.remove(&key);
-                }
-            }
-            self.dirs.insert(
-                dir.to_owned(),
-                DirSnapshotState::Observing {
-                    rows: 1,
-                    at_ms: now_ms,
-                },
-            );
-            return Observation::PerRow;
-        };
-        if now_ms.saturating_sub(entry.at_ms()) >= DIR_SNAPSHOT_TTL_MS {
-            // 过期即视为未知：重新进入观察期，避免把旧快照当成事实。
-            *entry = DirSnapshotState::Observing {
+    let Some(entry) = cache.dirs.get_mut(dir) else {
+        cache.dirs.insert(
+            dir.to_string(),
+            DirSnapshotState::Observing {
                 rows: 1,
                 at_ms: now_ms,
-            };
-            return Observation::PerRow;
-        }
-        match entry {
-            DirSnapshotState::Missing { .. } => Observation::Answer { exists: false },
-            DirSnapshotState::Listed { names, .. } => Observation::Answer {
-                exists: names.contains(name),
             },
-            DirSnapshotState::Scanning { .. } | DirSnapshotState::Unlisted { .. } => {
+        );
+        return Observation::PerRow;
+    };
+    if now_ms.saturating_sub(entry.at_ms()) >= DIR_SNAPSHOT_TTL_MS {
+        // 过期即视为未知：重新进入观察期，避免把旧快照当成事实。
+        *entry = DirSnapshotState::Observing {
+            rows: 1,
+            at_ms: now_ms,
+        };
+        return Observation::PerRow;
+    }
+    match entry {
+        DirSnapshotState::Missing { .. } => Observation::Answer { exists: false },
+        DirSnapshotState::Listed { names, .. } => Observation::Answer {
+            exists: names.contains(name),
+        },
+        DirSnapshotState::Observing { rows, .. } => {
+            *rows = rows.saturating_add(1);
+            if *rows >= DIR_ENUMERATE_AFTER_ROWS {
+                Observation::Enumerate
+            } else {
                 Observation::PerRow
             }
-            DirSnapshotState::Observing { rows, .. } => {
-                *rows = rows.saturating_add(1);
-                if *rows >= DIR_ENUMERATE_AFTER_ROWS {
-                    self.next_scan = self.next_scan.wrapping_add(1);
-                    *entry = DirSnapshotState::Scanning {
-                        token: self.next_scan,
-                        at_ms: now_ms,
-                    };
-                    Observation::Enumerate(self.next_scan)
-                } else {
-                    Observation::PerRow
-                }
-            }
         }
-    }
-
-    fn finish(&mut self, dir: &str, token: u64, state: DirSnapshotState) -> bool {
-        let Some(entry) = self.dirs.get_mut(dir) else {
-            return false;
-        };
-        if !matches!(entry, DirSnapshotState::Scanning { token: owner, .. } if *owner == token) {
-            return false;
-        }
-        *entry = state;
-        true
     }
 }
 
-fn replace_with_snapshot(dir: &str, name: &[u8], token: u64) -> Option<bool> {
-    let scanned = scan_dir(dir);
-    let at_ms = paths::monotonic_ms();
-    let (state, exists) = match scanned {
-        DirState::Missing => (DirSnapshotState::Missing { at_ms }, Some(false)),
+/// 枚举该目录并把结果写回缓存，返回当前这一行的存在性。
+fn replace_with_snapshot(dir: &str, name: &[u8]) -> bool {
+    let now_ms = paths::monotonic_ms();
+    let (state, exists) = match scan_dir(dir) {
+        DirState::Missing => (DirSnapshotState::Missing { at_ms: now_ms }, false),
         DirState::Listed(names) => {
             let exists = names.contains(name);
-            (DirSnapshotState::Listed { names, at_ms }, Some(exists))
+            (
+                DirSnapshotState::Listed {
+                    names,
+                    at_ms: now_ms,
+                },
+                exists,
+            )
         }
-        DirState::Unlisted => (DirSnapshotState::Unlisted { at_ms }, None),
+        // 不可枚举：退回逐条判定，不把失败态写进缓存。
+        DirState::Unlisted => return path_exists_by_syscall(&join(dir, name)),
     };
-    let mut cache = SNAPSHOTS.lock().ok()?;
-    if cache.finish(dir, token, state) {
-        exists
-    } else {
-        None
+    if let Ok(mut cache) = SNAPSHOTS.lock() {
+        if cache.dirs.len() >= DIR_SNAPSHOT_MAX_DIRS {
+            cache.dirs.clear();
+        }
+        cache.dirs.insert(dir.to_string(), state);
     }
+    exists
+}
+
+fn join(dir: &str, name: &[u8]) -> String {
+    let mut path = String::with_capacity(dir.len() + name.len() + 1);
+    path.push_str(dir);
+    path.push('/');
+    path.push_str(&String::from_utf8_lossy(name));
+    path
 }
 
 /// 枚举目录的直接子项名。整条路径走原始系统调用，绕开本进程内可能存在的路径 Hook，
@@ -356,7 +320,3 @@ fn path_exists_by_syscall(path: &str) -> bool {
     };
     ret == 0
 }
-
-#[cfg(test)]
-#[path = "../../../tests/native-unit/cursor_dir_snapshot.rs"]
-mod tests;

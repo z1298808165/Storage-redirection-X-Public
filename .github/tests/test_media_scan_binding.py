@@ -29,7 +29,6 @@ class MediaScanBindingTest(unittest.TestCase):
         methods = [
             method(hooker, "public Object mediaScanCallback("),
             method(hooker, "private static Object[] replaceArgument("),
-            method(hooker, "private static Object[] hookSlots("),
             method(records, "static String backing("),
             method(records, "private String identity("),
             method(records, "private String verifiedBacking("),

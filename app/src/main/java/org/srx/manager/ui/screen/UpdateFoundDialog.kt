@@ -37,18 +37,24 @@ import org.srx.manager.data.ReleaseNoteComponent
 import org.srx.manager.data.ReleaseNoteSection
 import org.srx.manager.data.UpdateAvailability
 import org.srx.manager.data.UpdateChannel
+import org.srx.manager.data.UpdateComponent
 import org.srx.manager.data.parseReleaseNoteSections
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+/**
+ * 更新弹窗：一次检查只产出一个 [UpdateAvailability]，所以这里天然只有一个弹窗。
+ *
+ * 只列出「确实有新版本」的组件（另一组件直接不显示），底部只有一个主按钮跳到发布资产页 —— App 与模块同时更新时两个构件在同一页，不需要两个链接。
+ */
 @Composable
 internal fun UpdateFoundDialog(
     update: UpdateAvailability,
     onDismiss: () -> Unit,
-    onOpen: (String) -> Unit,
+    onOpen: () -> Unit,
 ) {
   val noteSections =
-      remember(update) {
+      remember(update.release.releaseNotes) {
         visibleNoteSections(update, parseReleaseNoteSections(update.release.releaseNotes))
       }
   val notesMaxHeight =
@@ -63,13 +69,6 @@ internal fun UpdateFoundDialog(
           modifier = Modifier.fillMaxWidth(),
           fontWeight = FontWeight.Black,
           fontSize = 17.sp,
-          lineHeight = 21.sp,
-      )
-      Text(
-          updateScopeSummary(update),
-          modifier = Modifier.fillMaxWidth(),
-          color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-          fontSize = 14.sp,
           lineHeight = 21.sp,
       )
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -109,27 +108,12 @@ internal fun UpdateFoundDialog(
           }
         }
       }
-      FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        update.appUpdate
-            ?.downloadUrl
-            ?.takeIf { it.isNotBlank() }
-            ?.let { url -> GlassTextButton("下载 App", { onOpen(url) }) }
-        update.moduleUpdate
-            ?.downloadUrl
-            ?.takeIf { it.isNotBlank() }
-            ?.let { url -> GlassTextButton("下载模块", { onOpen(url) }) }
-      }
       Row(
           modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
           horizontalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         GlassTextButton("稍后", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton(
-            "查看发布页",
-            { onOpen(update.release.htmlUrl) },
-            modifier = Modifier.weight(1f),
-            primary = true,
-        )
+        GlassTextButton("查看更新", onOpen, modifier = Modifier.weight(1f), primary = true)
       }
     }
   }
@@ -148,14 +132,6 @@ internal fun visibleNoteSections(
       }
     }
 
-internal fun updateScopeSummary(update: UpdateAvailability): String =
-    when {
-      update.appUpdate != null && update.moduleUpdate != null -> "App 与模块都有新版本。"
-      update.appUpdate != null -> "本次仅 App 更新。"
-      update.moduleUpdate != null -> "本次仅模块更新。"
-      else -> "已是最新版本。"
-    }
-
 @Composable
 private fun UpdateComponentRow(name: String, update: ComponentUpdate) {
   Row(
@@ -172,7 +148,7 @@ private fun UpdateComponentRow(name: String, update: ComponentUpdate) {
         fontWeight = FontWeight.Black,
     )
     Text(
-        text = update.fromVersion,
+        text = update.fromVersion.displayVersion(update.component),
         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         fontSize = 13.sp,
         lineHeight = 18.sp,
@@ -186,7 +162,7 @@ private fun UpdateComponentRow(name: String, update: ComponentUpdate) {
         lineHeight = 18.sp,
     )
     Text(
-        text = update.toVersion,
+        text = update.toVersion.displayVersion(update.component),
         color = MiuixTheme.colorScheme.primary,
         fontSize = 13.sp,
         lineHeight = 18.sp,
@@ -237,3 +213,7 @@ private fun UpdateMetaBadge(text: String, modifier: Modifier = Modifier) {
       overflow = TextOverflow.Ellipsis,
   )
 }
+
+/** 模块版本统一带 v 前缀展示，与「模块版本 v2.3.2-ci.8」保持一致；App 版本是纯日期时间。 */
+private fun String.displayVersion(component: UpdateComponent): String =
+    if (component == UpdateComponent.Module) "v$this" else this

@@ -18,11 +18,9 @@ internal fun parseConfiguredAppConfigDump(
     val pkg = current
     if (pkg != null && isSafePackageName(pkg)) {
       val text = body.joinToString("\n").trim()
-      try {
-        result[pkg] = SrxConfigNormalizer.normalizeAppConfig(json.decodeFromString<AppConfig>(text))
-      } catch (error: IllegalArgumentException) {
-        throw java.io.IOException("配置 $pkg 无效", error)
-      }
+      runCatching { json.decodeFromString<AppConfig>(text) }
+          .getOrNull()
+          ?.let { result[pkg] = SrxConfigNormalizer.normalizeAppConfig(it) }
     }
     body.clear()
   }

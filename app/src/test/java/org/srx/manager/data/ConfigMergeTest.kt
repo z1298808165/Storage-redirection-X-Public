@@ -7,7 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 验证保存配置时保留模块新增的未知字段，而不是静默清空。 */
+/** 验证保存配置时保留模块或 WebUI 新增的未知字段，而不是静默清空。 */
 class ConfigMergeTest {
   private val json = Json
 

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// LSPlant Java hook 目标与回调：承接存储路径、MediaProvider 行和 SAF 文档结果处理。
+// SRX Hooker 类：LSPlant Java method hook 的 Java 侧上下文。
 
 package org.srx.hook;
 
-import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.res.AssetFileDescriptor;
 import android.database.AbstractCursor;
@@ -200,7 +199,7 @@ public class Hooker {
       Object result;
       enterProviderInternalCall();
       try {
-        result = callBackup(args);
+        result = onMediaProviderQuery(this, args);
       } finally {
         exitProviderInternalCall();
       }
@@ -912,7 +911,7 @@ public class Hooker {
     boolean isStatic = isStaticTarget();
     int parameterCount =
         target instanceof Method
-            ? ((Method) target).getParameterCount()
+            ? ((Method) target).getParameterTypes().length
             : Math.max(0, args.length - 1);
     boolean hasReceiverSlot = args.length > parameterCount;
     Object receiver = !isStatic && hasReceiverSlot ? args[0] : null;
@@ -971,133 +970,53 @@ public class Hooker {
     return depth != null && depth.intValue() > 0;
   }
 
-  public static boolean installExternalStorageHook() throws ReflectiveOperationException {
-    return installInternalMethod(
-        android.content.ContentProvider.class.getDeclaredMethod(
-            "attachInfo", android.content.Context.class, android.content.pm.ProviderInfo.class),
-        "safAttachCallback");
-  }
+  // SAF 保存的发起方：选择器进程里 Activity 的 launchedFromUid 就是发起应用。
+  // 只保留两个 hook：onCreate 取发起方、saveDocument 取文件名；其余候选入口
+  // （createDocument/insert/call/DocumentsAccess/finishPicking）在 A17 上实测
+  // 全部零触发，已删除。
+  private static volatile int safLaunchedFromUid = -1;
+  private static volatile String safLaunchedFromPackage = "";
+  // setResult 与 finish 可能对同一次保存各触发一次：按 activity 实例去重。
+  private static volatile java.lang.ref.WeakReference<Object> safLastEmittedActivity =
+      new java.lang.ref.WeakReference<>(null);
+  private static final java.util.concurrent.atomic.AtomicBoolean SAF_SAVEDOC_HOOKED =
+      new java.util.concurrent.atomic.AtomicBoolean(false);
+  private static final java.util.concurrent.atomic.AtomicBoolean SAF_OPENREC_HOOKED =
+      new java.util.concurrent.atomic.AtomicBoolean(false);
 
-  private static volatile Class<?> safRowProvider;
-  private static volatile SafDocumentRows.IdResolver safIds;
-
-  public Object safAttachCallback(Object[] args) throws Throwable {
-    Object[] slots = hookSlots(args);
-    Class<?> provider = slots[0].getClass();
-    if (provider.getName().equals(SafDocumentRows.PROVIDER)
-        && provider.getSuperclass().getName().equals(SafDocumentRows.BASE)) {
-      installSafRows(provider);
-    }
-    return callBackup(args);
-  }
-
-  private static synchronized void installSafRows(Class<?> provider) {
-    if (safRowProvider == provider && safIds != null) return;
-    if (safIds == null) {
-      try {
-        SafDocumentRows.IdResolver resolver =
-            new SafDocumentRows.IdResolver(
-                provider,
-                Class.forName(provider.getName() + "$RootInfo", false, provider.getClassLoader()));
-        if (installInternalMethod(
-            SafDocumentRows.instanceMethod(
-                provider, "getDocIdForFileMaybeCreate", String.class, File.class, boolean.class),
-            "safIdCallback")) safIds = resolver;
-      } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-        logWarn("SAF document ID hook unavailable", e);
-      }
-    }
-    if (safRowProvider != provider) {
-      try {
-        Class<?> base = provider.getSuperclass();
-        Method row =
-            SafDocumentRows.instanceMethod(
-                base,
-                "includeFile",
-                MatrixCursor.RowBuilder.class,
-                MatrixCursor.class,
-                String.class,
-                File.class);
-        Method type =
-            SafDocumentRows.instanceMethod(
-                base, "getDocumentType", String.class, String.class, File.class);
-        Method file =
-            SafDocumentRows.instanceMethod(base, "getFileForDocId", File.class, String.class);
-        if (installInternalMethod(type, "safTypeCallback")
-            && installInternalMethod(file, "safFileCallback")
-            && installInternalMethod(row, "safRowCallback")) safRowProvider = provider;
-      } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-        logWarn("SAF document row hook unavailable", e);
-      }
-    }
-    android.util.Log.i(
-        "SRX",
-        "SAF document hooks ids=" + (safIds != null) + " rows=" + (safRowProvider == provider));
-  }
-
-  private static Object[] hookSlots(Object[] args) {
-    return args.length == 1 && args[0] instanceof Object[] ? (Object[]) args[0] : args;
-  }
-
-  public Object safIdCallback(Object[] args) throws Throwable {
-    Object[] slots = hookSlots(args);
-    SafDocumentRows.IdResolver ids = safIds;
-    if (ids != null && Boolean.FALSE.equals(slots[2])) {
-      String id = ids.documentId(slots[0], (File) slots[1]);
-      if (id != null) return id;
-    }
-    return callBackup(args);
-  }
-
-  public Object safRowCallback(Object[] args) throws Throwable {
-    Object[] slots = hookSlots(args);
-    if (slots[0].getClass() != safRowProvider) return callBackup(args);
-    SafDocumentRows.Projection p =
-        SafDocumentRows.Projection.forColumns(((MatrixCursor) slots[1]).getColumnNames());
-    SafDocumentRows.PendingFile previous = SafDocumentRows.pending.get();
-    if (slots[2] == null || p == SafDocumentRows.Projection.ORIGINAL) {
-      if (slots[2] == null) slots[3] = p.wrap((File) slots[3]);
-      if (previous == null) return callBackup(args);
-      // 嵌套行即使没有自己的快照，也不能消费外层尚未解析的同名文档。
-      SafDocumentRows.pending.remove();
-    } else {
-      SafDocumentRows.pending.set(new SafDocumentRows.PendingFile(slots[0], (String) slots[2], p));
-    }
-    try {
-      return callBackup(args);
-    } finally {
-      if (previous == null) SafDocumentRows.pending.remove();
-      else SafDocumentRows.pending.set(previous);
-    }
-  }
-
-  public Object safFileCallback(Object[] args) throws Throwable {
-    Object[] slots = hookSlots(args);
-    SafDocumentRows.PendingFile row = SafDocumentRows.pending.get();
-    if (row == null || row.provider != slots[0] || !row.id.equals(slots[1]))
-      return callBackup(args);
-    SafDocumentRows.pending.remove();
-    return row.projection.wrap((File) callBackup(args));
-  }
-
-  public Object safTypeCallback(Object[] args) throws Throwable {
-    Object[] slots = hookSlots(args);
-    if (slots[2] instanceof SafDocumentRows.RowFile
-        && ((SafDocumentRows.RowFile) slots[2]).skipMime) return null;
-    return callBackup(args);
-  }
-
-  // 在选择器结束时读取最终结果；同一进程内可以同时存在多个调用方的 Activity。
+  // 注入入口：所有异常自吞，失败不影响选择器本身。
   public static boolean installDocumentsUiHook() {
+    boolean activityHook = false;
+    try {
+      activityHook = installSafPickerOnCreateHook();
+    } catch (Throwable t) {
+      logWarn("java hook saf picker activity failed", t);
+    }
+    boolean resultHook = false;
+    try {
+      resultHook = installSafPickerSetResultHook();
+    } catch (Throwable t) {
+      logWarn("java hook saf picker set result failed", t);
+    }
     boolean finishHook = false;
     try {
       finishHook = installSafPickerFinishHook();
     } catch (Throwable t) {
       logWarn("java hook saf picker finish failed", t);
     }
-    return finishHook;
+    logInfo(
+        "java hook documents ui activity="
+            + activityHook
+            + " result="
+            + resultHook
+            + " finish="
+            + finishHook);
+    return activityHook || resultHook || finishHook;
   }
 
+  // 定制 ROM（MIUI/HyperOS 等）可能在自己的 Activity 子类里覆写 setResult 且不调
+  // super，基类的 setResult hook 因此收不到；finish 是保存流程收尾的必经点，
+  // 结果 uri 仍留在 Activity.mResultData 里，这里作为兜底。
   private static boolean installSafPickerFinishHook() throws Throwable {
     Class<?> activity = Class.forName("android.app.Activity");
     Method callback = Hooker.class.getDeclaredMethod("safPickerFinishCallback", Object[].class);
@@ -1118,24 +1037,11 @@ public class Hooker {
 
   public Object safPickerFinishCallback(Object[] args) throws Throwable {
     try {
-      if (args != null && args.length > 0 && args[0] instanceof android.app.Activity) {
-        android.app.Activity activity = (android.app.Activity) args[0];
-        if (activity.getClass().getName().contains("documentsui")
-            && !activity.isFinishing()
-            && activity.getIntent() != null
-            && android.content.Intent.ACTION_CREATE_DOCUMENT.equals(
-                activity.getIntent().getAction())) {
-          java.lang.reflect.Field code = android.app.Activity.class.getDeclaredField("mResultCode");
-          code.setAccessible(true);
-          if (code.getInt(activity) == android.app.Activity.RESULT_OK) {
-            java.lang.reflect.Field field =
-                android.app.Activity.class.getDeclaredField("mResultData");
-            field.setAccessible(true);
-            android.content.Intent result = (android.content.Intent) field.get(activity);
-            if (result != null && result.getData() != null)
-              recordSafSelection(activity, result.getData());
-          }
-        }
+      Object activity = args != null && args.length > 0 ? args[0] : null;
+      if (activity != null
+          && activity.getClass().getName().contains("documentsui")
+          && safLastEmittedActivity.get() != activity) {
+        emitSafResultFromActivity(activity, safActivityResultData(activity));
       }
     } catch (Throwable t) {
       logWarn("java hook saf picker finish failed", t);
@@ -1143,64 +1049,270 @@ public class Hooker {
     return callBackup(args);
   }
 
-  private static void recordSafSelection(android.app.Activity activity, android.net.Uri uri)
-      throws Exception {
-    String pkg = null;
-    int uid = -1;
+  // Activity.mResultData 是私有字段；同进程反射读取不受 hidden API 限制影响，
+  // 读不到时返回 null（此时只能依赖 setResult hook）。
+  private static android.content.Intent safActivityResultData(Object activity) {
     try {
-      Class<?> type = android.app.Activity.class;
-      uid = (Integer) type.getMethod("getLaunchedFromUid").invoke(activity);
-      pkg = (String) type.getMethod("getLaunchedFromPackage").invoke(activity);
-    } catch (ReflectiveOperationException ignored) {
-      // 旧版本通过系统维护的调用包名取得同一用户的 UID。
+      java.lang.reflect.Field field = android.app.Activity.class.getDeclaredField("mResultData");
+      field.setAccessible(true);
+      Object value = field.get(activity);
+      return value instanceof android.content.Intent ? (android.content.Intent) value : null;
+    } catch (Throwable t) {
+      logWarn("saf read mResultData failed", t);
+      return null;
     }
-    if (pkg == null || pkg.isEmpty() || uid < ANDROID_APP_UID_START) {
-      pkg = activity.getCallingPackage();
-      if (pkg == null || pkg.isEmpty()) return;
-      uid = activity.getPackageManager().getApplicationInfo(pkg, 0).uid;
-    }
-    if (uid % ANDROID_USER_ID_OFFSET < ANDROID_APP_UID_START) return;
-    String target = safSelectionTarget(uri, uid / ANDROID_USER_ID_OFFSET);
-    if (target == null) return;
-    String timestamp =
-        new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-            .format(new java.util.Date());
-    emitMonitorRecord(
-        timestamp
-            + "|"
-            + activity.getPackageName()
-            + "|"
-            + pkg
-            + "|SELECT|"
-            + target
-                .replace("%", "%25")
-                .replace("|", "%7C")
-                .replace("\r", "%0D")
-                .replace("\n", "%0A")
-            + "|field_encoding=percent|ret=0|errno=0|identify_method=saf_provider"
-            + "|identify_reliability=high|event_role=request|op=saf_select|op_filter=saf_select"
-            + "|source=saf_provider|caller_uid="
-            + uid);
   }
 
-  private static String safSelectionTarget(android.net.Uri uri, int userId) {
-    if (uri == null || !"content".equals(uri.getScheme())) return null;
-    if ("com.android.externalstorage.documents".equals(uri.getAuthority())
-        && uri.getPathSegments().size() == 2
-        && "document".equals(uri.getPathSegments().get(0))) {
-      String id = android.provider.DocumentsContract.getDocumentId(uri);
-      if (id.startsWith("primary:")) {
-        String relative = id.substring("primary:".length());
-        boolean valid = relative.indexOf('\0') < 0;
-        for (String part : relative.split("/", -1)) {
-          if (part.isEmpty() || part.equals(".") || part.equals("..")) valid = false;
+  // setResult 与 finish 共用的收尾：解析 uri、归因、写记录、标记去重。
+  private static void emitSafResultFromActivity(Object activity, android.content.Intent data) {
+    if (data == null) return;
+    int uid = safLaunchedFromUid;
+    String pkg = safLaunchedFromPackage;
+    if (uid < ANDROID_APP_UID_START && safResolveLauncher(activity)) {
+      uid = safLaunchedFromUid;
+      pkg = safLaunchedFromPackage;
+    }
+    android.net.Uri uri = data.getData();
+    if (uri == null && data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+      uri = data.getClipData().getItemAt(0).getUri();
+    }
+    if (uri == null) return;
+    String path =
+        uid < ANDROID_APP_UID_START ? null : safVolumePath(uri, uid / ANDROID_USER_ID_OFFSET);
+    if (path == null) {
+      // DownloadsProvider 的 documentId 是数字 id，路径要按 MediaStore 反查。
+      try {
+        Object resolver = activity.getClass().getMethod("getContentResolver").invoke(activity);
+        if (resolver instanceof android.content.ContentResolver) {
+          path = safPathFromUri((android.content.ContentResolver) resolver, uri);
         }
-        if (valid) return "/storage/emulated/" + userId + "/" + relative;
+      } catch (Throwable ignored) {
+        // 解析失败按未命中处理
       }
     }
-    // 不为监视打开文档；其它 Provider 的 ID 由其自身解释。
-    return uri.toString();
+    if (path == null) return;
+    safLastEmittedActivity = new java.lang.ref.WeakReference<>(activity);
+    emitSafProviderRecord(path, uid, pkg, safProcessName(activity));
+    logInfo("saf set result path=" + path + " uid=" + uid + " pkg=" + pkg);
   }
+
+  // 选择器把结果 uri 交给调用方时，uri 与 launchedFromUid 属于同一会话：
+  // 这是唯一不需要时间窗口的严格关联点。
+  private static boolean installSafPickerSetResultHook() throws Throwable {
+    Class<?> activity = Class.forName("android.app.Activity");
+    Method callback = Hooker.class.getDeclaredMethod("safPickerSetResultCallback", Object[].class);
+    callback.setAccessible(true);
+    for (Method method : activity.getDeclaredMethods()) {
+      if (!"setResult".equals(method.getName()) || method.getParameterCount() != 2) continue;
+      Class<?>[] types = method.getParameterTypes();
+      if (types[0] != int.class || !types[1].getName().equals("android.content.Intent")) continue;
+      Hooker hooker = new Hooker();
+      Method backup = hooker.doHook(method, callback);
+      if (backup == null) continue;
+      backup.setAccessible(true);
+      hooker.backup = backup;
+      hooker.target = method;
+      HOOKS.add(hooker);
+      return true;
+    }
+    return false;
+  }
+
+  public Object safPickerSetResultCallback(Object[] args) throws Throwable {
+    try {
+      Object[] actual = unwrapArgs(args);
+      Object activity = args != null && args.length > 0 ? args[0] : null;
+      if (activity != null && activity.getClass().getName().contains("documentsui")) {
+        android.content.Intent data =
+            actual.length >= 2 && actual[1] instanceof android.content.Intent
+                ? (android.content.Intent) actual[1]
+                : null;
+        // 解析、归因、去重、写记录都在同一个收尾函数里，finish 兜底复用同一逻辑。
+        emitSafResultFromActivity(activity, data);
+      }
+    } catch (Throwable t) {
+      logWarn("java hook saf picker set result failed", t);
+    }
+    return callBackup(args);
+  }
+
+  private static boolean installSafPickerOnCreateHook() throws Throwable {
+    Class<?> activity = Class.forName("android.app.Activity");
+    Method callback = Hooker.class.getDeclaredMethod("safPickerOnCreateCallback", Object[].class);
+    callback.setAccessible(true);
+    for (Method method : activity.getDeclaredMethods()) {
+      if (!"onCreate".equals(method.getName()) || method.getParameterCount() != 1) continue;
+      Hooker hooker = new Hooker();
+      Method backup = hooker.doHook(method, callback);
+      if (backup == null) continue;
+      backup.setAccessible(true);
+      hooker.backup = backup;
+      hooker.target = method;
+      HOOKS.add(hooker);
+      return true;
+    }
+    return false;
+  }
+
+  // 解析发起方：A17 用 getLaunchedFromUid/Package；A16 上这两个返回 -1/null，
+  // 但 getCallingPackage / getReferrer 有值，uid 再用 PackageManager 反查。
+  private static boolean safResolveLauncher(Object activity) {
+    if (activity == null) return false;
+    try {
+      Class<?> type = activity.getClass();
+      int uid = -1;
+      String pkg = null;
+      try {
+        Object value = type.getMethod("getLaunchedFromUid").invoke(activity);
+        if (value instanceof Integer) uid = (Integer) value;
+        Object name = type.getMethod("getLaunchedFromPackage").invoke(activity);
+        if (name instanceof String) pkg = (String) name;
+      } catch (Throwable ignored) {
+        // 部分版本这两个 getter 不可用
+      }
+      if (uid < ANDROID_APP_UID_START || pkg == null || pkg.isEmpty()) {
+        String calling = null;
+        try {
+          Object value = type.getMethod("getCallingPackage").invoke(activity);
+          if (value instanceof String) calling = (String) value;
+        } catch (Throwable ignored) {
+          // 同上
+        }
+        if (calling == null || calling.isEmpty()) {
+          try {
+            Object referrer = type.getMethod("getReferrer").invoke(activity);
+            if (referrer instanceof android.net.Uri) {
+              String host = ((android.net.Uri) referrer).getHost();
+              if (host != null && !host.isEmpty()) calling = host;
+            }
+          } catch (Throwable ignored) {
+            // 同上
+          }
+        }
+        if (calling != null && !calling.isEmpty()) {
+          pkg = calling;
+          try {
+            Object manager = type.getMethod("getPackageManager").invoke(activity);
+            if (manager instanceof android.content.pm.PackageManager) {
+              uid =
+                  ((android.content.pm.PackageManager) manager).getApplicationInfo(calling, 0).uid;
+            }
+          } catch (Throwable ignored) {
+            // 查不到 uid 时保留 -1，记录层会拒绝写入
+          }
+        }
+      }
+      if (uid >= ANDROID_APP_UID_START && pkg != null && !pkg.isEmpty()) {
+        safLaunchedFromUid = uid;
+        safLaunchedFromPackage = pkg;
+        logInfo("saf picker resolved uid=" + uid + " pkg=" + pkg);
+        return true;
+      }
+    } catch (Throwable t) {
+      logWarn("saf picker resolve failed", t);
+    }
+    return false;
+  }
+
+  public Object safPickerOnCreateCallback(Object[] args) throws Throwable {
+    try {
+      Object activity = args != null && args.length > 0 ? args[0] : null;
+      if (activity != null && activity.getClass().getName().contains("documentsui")) {
+        Class<?> type = activity.getClass();
+        safResolveLauncher(activity);
+        // PickActivity 在 specialize 之后才加载，只能在这里补装保存回调。
+      }
+    } catch (Throwable t) {
+      logWarn("java hook saf picker identity failed", t);
+    }
+    return callBackup(args);
+  }
+
+  // 通过 logd 发一条 provider_open 记录：daemon 收到后按同一格式落盘。
+  // 记录第二列是「落盘进程」，必须按实际包名写：AOSP 与 Google 版选择器的包名不同。
+  private static String safProcessName(Object activity) {
+    try {
+      Object name = activity.getClass().getMethod("getPackageName").invoke(activity);
+      if (name instanceof String && !((String) name).isEmpty()) return (String) name;
+    } catch (Throwable ignored) {
+      // 取不到时退回 Google 版包名（A15/A16/A17 的默认实现）
+    }
+    return "com.google.android.documentsui";
+  }
+
+  private static void emitSafProviderRecord(String path, int uid, String pkg, String process) {
+    try {
+      String timestamp =
+          new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+              .format(new java.util.Date());
+      String line =
+          timestamp
+              + "|"
+              + process
+              + "|"
+              + pkg
+              + "|OPEN|"
+              + path
+              + "|field_encoding=percent|ret=0|errno=0|identify_method=saf_provider"
+              + "|identify_reliability=high|event_role=request|op=provider_open"
+              + "|op_filter=provider_open:create|source=saf_provider"
+              // 一次保存会同时产生 MP 的 create/write 两条记录，它们先落盘、本条后到。
+              // 用这个标记 + 自身时间戳声明「本次保存的时间窗」，UI 据此折叠前置记录。
+              + "|save_group=1|caller_uid="
+              + uid;
+      emitMonitorRecord(line);
+    } catch (Throwable t) {
+      logWarn("saf provider record failed", t);
+    }
+  }
+
+  // 用 fd 反查真实路径：对任何 DocumentsProvider 都成立，不依赖表结构。
+  // picker 进程没有沙箱视图，openFileDescriptor 走系统 FUSE，拿到的是公共路径。
+  private static String safPathFromUri(
+      android.content.ContentResolver resolver, android.net.Uri uri) {
+    if (resolver == null || uri == null) return null;
+    android.os.ParcelFileDescriptor descriptor = null;
+    try {
+      descriptor = resolver.openFileDescriptor(uri, "r");
+      if (descriptor == null) return null;
+      String link = android.system.Os.readlink("/proc/self/fd/" + descriptor.getFd());
+      if (link != null && link.startsWith("/storage/")) return link;
+      return null;
+    } catch (Throwable t) {
+      // 路径反查失败会让这条保存没有记录，必须留痕（详细日志开启时可见）。
+      logWarn("saf path from uri failed", t);
+      return null;
+    } finally {
+      if (descriptor != null) {
+        try {
+          descriptor.close();
+        } catch (Throwable ignored) {
+          // 关闭失败不影响结果
+        }
+      }
+    }
+  }
+
+  // document uri 的 documentId：primary:Download → /storage/emulated/0/Download。
+  private static String safVolumePath(android.net.Uri documentUri, int userId) {
+    try {
+      String id = android.provider.DocumentsContract.getDocumentId(documentUri);
+      if (id == null) return null;
+      int colon = id.indexOf(':');
+      if (colon <= 0 || !"primary".equals(id.substring(0, colon))) return null;
+      String relative = id.substring(colon + 1);
+      // 多用户（工作资料 / 访客）的存储根是 /storage/emulated/<userId>，
+      // 不能写死 0：userId 由发起方 uid 推出（uid / 100000）。
+      String base = "/storage/emulated/" + userId;
+      if (!relative.isEmpty()) base = base + "/" + relative;
+      return base;
+    } catch (Throwable t) {
+      return null;
+    }
+  }
+
+  // 选择器创建文档时写一条 provider_open 记录：路径来自父 DocumentInfo，
+  // 发起方来自 launchedFromUid，两者都是确定的。
 
   // 注入入口：直接查找已知 Provider 类并 hook，同时保留 attachInfo 兜底。
   public static boolean installMediaProviderHook() {
@@ -1463,9 +1575,9 @@ public class Hooker {
       Method upgrade =
           helper.getDeclaredMethod(
               "onUpgrade", android.database.sqlite.SQLiteDatabase.class, int.class, int.class);
-      if (installInternalMethod(upgrade, "bindingSchemaCallback")
-          && installInternalMethod(update, "bindingMoveCallback")
-          && installInternalMethod(insert, "bindingInsertCallback")) {
+      if (installMediaMethod(upgrade, "bindingSchemaCallback")
+          && installMediaMethod(update, "bindingMoveCallback")
+          && installMediaMethod(insert, "bindingInsertCallback")) {
         BINDING_LOADERS.add(loader);
         logInfo("private media binding writer ready");
       }
@@ -1475,7 +1587,7 @@ public class Hooker {
   }
 
   public Object bindingSchemaCallback(Object[] args) throws Throwable {
-    Object[] slots = hookSlots(args);
+    Object[] slots = args.length == 1 && args[0] instanceof Object[] ? (Object[]) args[0] : args;
     return MediaBindings.upgrade(
         (android.database.sqlite.SQLiteDatabase) slots[1], () -> callBackup(args));
   }
@@ -1485,7 +1597,7 @@ public class Hooker {
     if (uid == null
         || !"update".equals(MEDIA_PROVIDER_MUTATION_METHOD.get())
         || !isRedirectEnabledForCallerUid(uid)) return callBackup(args);
-    Object[] slots = hookSlots(args);
+    Object[] slots = args.length == 1 && args[0] instanceof Object[] ? (Object[]) args[0] : args;
     ContentValues values = (ContentValues) slots[2];
     String next = values.getAsString("_data");
     if (next == null || !"files".equals(fieldValue(slots[0], "mTables"))) return callBackup(args);
@@ -1507,7 +1619,7 @@ public class Hooker {
   public Object bindingInsertCallback(Object[] args) throws Throwable {
     Integer uid = MEDIA_PROVIDER_CALLER_UID.get();
     String method = MEDIA_PROVIDER_MUTATION_METHOD.get();
-    Object[] slots = hookSlots(args);
+    Object[] slots = args.length == 1 && args[0] instanceof Object[] ? (Object[]) args[0] : args;
     if (slots.length != 3) throw new IllegalStateException("媒体写入回调的参数不符合预期");
     android.database.sqlite.SQLiteDatabase db = (android.database.sqlite.SQLiteDatabase) slots[1];
     ContentValues values = (ContentValues) slots[2];
@@ -1561,36 +1673,35 @@ public class Hooker {
   }
 
   private static void installScannerMethod(Method method) throws ReflectiveOperationException {
-    installInternalMethod(method, "mediaScanCallback");
+    installMediaMethod(method, "mediaScanCallback");
   }
 
-  private static final HashSet<Method> INTERNAL_METHODS = new HashSet<>();
+  private static final HashSet<Method> MEDIA_INTERNAL_METHODS = new HashSet<>();
 
-  private static boolean installInternalMethod(Method method, String name)
+  private static boolean installMediaMethod(Method method, String name)
       throws ReflectiveOperationException {
-    if (INTERNAL_METHODS.contains(method)) return true;
+    if (MEDIA_INTERNAL_METHODS.contains(method)) return true;
     Method callback = Hooker.class.getDeclaredMethod(name, Object[].class);
     method.setAccessible(true);
     callback.setAccessible(true);
     Hooker hooker = new Hooker();
     Method backup = hooker.doHook(method, callback);
     if (backup == null) {
-      logWarn("hook rejected " + method, null);
+      logWarn("media hook rejected " + method, null);
       return false;
     }
     backup.setAccessible(true);
     hooker.backup = backup;
     hooker.target = method;
-    INTERNAL_METHODS.add(method);
+    MEDIA_INTERNAL_METHODS.add(method);
     HOOKS.add(hooker);
     return true;
   }
 
-  /** 将媒体扫描请求路由到对应文件，并在批量扫描时补入清单记录。 */
   public Object mediaScanCallback(Object[] args) throws Throwable {
     MediaScanFiles files = mediaScanFiles;
     if (files == null) return callBackup(args);
-    Object[] slots = hookSlots(args);
+    Object[] slots = args.length == 1 && args[0] instanceof Object[] ? (Object[]) args[0] : args;
     if (slots.length != 3) return callBackup(args);
     boolean directoryEntry =
         slots[1] instanceof java.nio.file.Path
@@ -2453,6 +2564,8 @@ public class Hooker {
     return sb.toString();
   }
 
+  private static native Object onMediaProviderQuery(Hooker hooker, Object[] args) throws Throwable;
+
   private static native String filterPath(String path, int callerUid);
 
   private static native boolean shouldHideCursorPath(String path, int callerUid);
@@ -3149,7 +3262,6 @@ public class Hooker {
         logOpenDelegate("collection_uri_passthrough", String.valueOf(request.uri), "");
         return null;
       }
-      if ("openTypedAssetFile".equals(method.getName()) && !isRawTypedOpen(args)) return null;
       path = queryDataPath(receiver, request.uri);
       if (path == null || path.length() == 0) {
         logOpenDelegate("mapped_query_miss", String.valueOf(request.uri), "");
@@ -3176,31 +3288,38 @@ public class Hooker {
       return null;
     }
 
-    return openMappedFile(method, new File(mappedPath), request.mode);
-  }
-
-  private static Object openMappedFile(Method method, File file, String openMode)
-      throws FileNotFoundException {
-    int mode = ParcelFileDescriptor.parseMode(openMode);
-    File parent = file.getParentFile();
-    if ((mode & ParcelFileDescriptor.MODE_CREATE) != 0 && parent != null) parent.mkdirs();
-    ParcelFileDescriptor pfd = ParcelFileDescriptor.open(file, mode);
     try {
+      File file = new File(mappedPath);
+      File parent = file.getParentFile();
+      if (parent != null) parent.mkdirs();
+      ParcelFileDescriptor pfd =
+          ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(request.mode));
       return wrapOpenResult(method, pfd);
-    } catch (Throwable failure) {
-      closeQuietly(pfd);
-      throw failure;
+    } catch (Throwable t) {
+      logWarn("mapped open failed from=" + path + " to=" + mappedPath, t);
+      if (request != null && isWriteMode(request.mode)) {
+        // ParcelFileDescriptor.open 在 bind mount 上可能因 EXDEV 失败。
+        // 回退方案：通过 FileOutputStream 直接创建文件（只执行 open，不重命名）。
+        try {
+          File file = new File(mappedPath);
+          File parent = file.getParentFile();
+          if (parent != null && !parent.exists()) parent.mkdirs();
+          java.io.FileOutputStream fos = new java.io.FileOutputStream(file);
+          try {
+            ParcelFileDescriptor pfd = ParcelFileDescriptor.dup(fos.getFD());
+            return wrapOpenResult(method, pfd);
+          } finally {
+            fos.close();
+          }
+        } catch (Throwable t2) {
+          logWarn("fallback write also failed from=" + path + " to=" + mappedPath, t2);
+          return null;
+        }
+      }
+      if (request != null && !isWriteMode(request.mode))
+        throw new FileNotFoundException(mappedPath);
+      return null;
     }
-  }
-
-  private static boolean isRawTypedOpen(Object[] args) {
-    if (args.length < 2 || !"*/*".equals(args[1])) return false;
-    // 限定 MIME、额外参数及可取消请求均由 Provider 保留原有协商语义。
-    for (int i = 2; i < args.length; i++) {
-      if (args[i] instanceof android.os.Bundle && ((android.os.Bundle) args[i]).isEmpty()) continue;
-      if (args[i] != null) return false;
-    }
-    return true;
   }
 
   private static OpenRequest parseOpenRequest(String methodName, Object[] args) {
@@ -3267,11 +3386,6 @@ public class Hooker {
 
   private static String queryDataPath(
       android.content.ContentProvider provider, android.net.Uri uri) {
-    return queryDataPath(provider, uri, false);
-  }
-
-  private static String queryDataPath(
-      android.content.ContentProvider provider, android.net.Uri uri, boolean requireSingleRow) {
     Cursor cursor = null;
     try {
       if (provider != null) {
@@ -3297,7 +3411,6 @@ public class Hooker {
         return null;
       }
       String value = cursor.getString(0);
-      if (requireSingleRow && cursor.moveToNext()) return null;
       if (value == null || value.length() == 0) {
         // 行存在但 _data 为空：调用方拿不到 fd，而原始 open 也会因为同一个原因失败。
         // 这条与 no_row 必须分开，否则无法区分「没有这条记录」与「有记录但没有物理路径」。
@@ -3347,11 +3460,7 @@ public class Hooker {
       if (!uriText.startsWith("content://media/")) return;
       android.content.ContentProvider receiver = providerReceiver(rawArgs);
       if (receiver == null) return;
-      String path =
-          queryDataPath(
-              receiver,
-              request.uri,
-              !isWriteMode(request.mode) && !isSingleItemMediaUri(request.uri));
+      String path = queryDataPath(receiver, request.uri);
       rememberProviderOpenPath(path, callerUid, callerPid, packageNameForUid(callerUid));
       String mappedPath = null;
       try {
@@ -6341,11 +6450,10 @@ public class Hooker {
     private final int relativePathColumn;
     private final int bucketIdColumn;
     private final String[] visibleColumns;
-    private final int baseRowCount;
+    private final int baseColumnCount;
 
     private FilteringCursor(
         Cursor base,
-        int baseRowCount,
         int[] rows,
         String[] rewrites,
         int pathColumn,
@@ -6363,7 +6471,7 @@ public class Hooker {
       this.relativePathColumn = relativePathColumn;
       this.bucketIdColumn = bucketIdColumn;
       this.visibleColumns = visibleColumns;
-      this.baseRowCount = baseRowCount;
+      this.baseColumnCount = safeColumnCount(base);
     }
 
     static Cursor wrap(
@@ -6373,12 +6481,10 @@ public class Hooker {
         boolean allowMissingMappedTarget,
         Object[] queryArgs) {
       if (base == null || base.isClosed()) return base;
-      String[] names = base.getColumnNames();
-      int pathColumn = findPathColumn(names);
-      int idColumn = names == null ? -1 : Arrays.asList(names).indexOf("_id");
-      int relativePathColumn = findColumnIgnoreCase(names, "relative_path");
-      int bucketIdColumn = findColumnIgnoreCase(names, "bucket_id");
-      int bucketNameColumn = findColumnIgnoreCase(names, "bucket_display_name");
+      int pathColumn = findPathColumn(base);
+      int idColumn = findIdColumn(base);
+      int relativePathColumn = findRelativePathColumn(base);
+      int bucketIdColumn = findColumnIgnoreCase(base, "bucket_id");
       int count;
       try {
         count = base.getCount();
@@ -6390,8 +6496,7 @@ public class Hooker {
       logCursor("wrap", base, pathColumn, count, count, callerUid);
       if (count <= 0) {
         if (visibleColumns == null) return base;
-        return new FilteringCursor(
-            base, count, new int[0], null, -1, null, -1, null, -1, visibleColumns);
+        return new FilteringCursor(base, new int[0], null, -1, null, -1, null, -1, visibleColumns);
       }
       // issue #7：TIM 冷启动选图空屏 3-4 秒——需要把「一次 MediaStore 查询的逐行
       // 过滤总耗时」直接记进日志，与 native 侧 filter_path 的单行均值互相印证。
@@ -6402,11 +6507,10 @@ public class Hooker {
         return wrapOpaqueAggregateIfHidden(base, callerUid, count, visibleColumns);
       }
 
-      int[] visibleRows = null;
-      int kept = 0;
-      String[] rewrites = null;
-      String[] relativeRewrites = null;
-      String[] bucketIdRewrites = null;
+      ArrayList<Integer> visibleRows = new ArrayList<>();
+      String[] rewrites = new String[count];
+      String[] relativeRewrites = new String[count];
+      String[] bucketIdRewrites = new String[count];
       boolean hideOpaqueRows =
           pathColumn < 0
               && relativePathColumn < 0
@@ -6436,19 +6540,14 @@ public class Hooker {
             if (rewritten != null && !rewritten.equals(path)) {
               logFilter("rewrite", id, callerUid);
               logKeptRow("rewrite", id, callerUid, path, rewritten, base, bucketIdColumn);
-              if (rewrites == null) rewrites = new String[count];
               rewrites[row] = rewritten;
               if (relativePathColumn >= 0) {
                 String relative = relativePathFromStoragePath(rewritten, callerUid);
-                if (relative != null) {
-                  if (relativeRewrites == null) relativeRewrites = new String[count];
-                  relativeRewrites[row] = relative;
-                }
+                if (relative != null) relativeRewrites[row] = relative;
               }
               if (bucketIdColumn >= 0) {
                 String bucketId = bucketIdFromStoragePath(rewritten, callerUid);
                 if (bucketId != null) {
-                  if (bucketIdRewrites == null) bucketIdRewrites = new String[count];
                   bucketIdRewrites[row] = bucketId;
                   rememberBucketIdRewrite(callerUid, bucketId, readString(base, bucketIdColumn));
                 }
@@ -6457,7 +6556,7 @@ public class Hooker {
             logKeptRow("plain", id, callerUid, path, rewritten, base, bucketIdColumn);
             recordedQueryPaths =
                 recordQueryAccessPaths(path, rewritten, callerUid, recordedQueryPaths);
-            visibleRows = appendVisibleRow(visibleRows, count, kept++, row);
+            visibleRows.add(row);
             continue;
           }
           if (relativePathColumn >= 0) {
@@ -6472,12 +6571,10 @@ public class Hooker {
               if (rewrittenProbe != null && !rewrittenProbe.equals(probePath)) {
                 String relative = relativePathFromStoragePath(rewrittenProbe, callerUid);
                 if (relative != null) {
-                  if (relativeRewrites == null) relativeRewrites = new String[count];
                   relativeRewrites[row] = relative;
                   if (bucketIdColumn >= 0) {
                     String bucketId = bucketIdFromRelativePath(relative, callerUid);
                     if (bucketId != null) {
-                      if (bucketIdRewrites == null) bucketIdRewrites = new String[count];
                       bucketIdRewrites[row] = bucketId;
                       rememberBucketIdRewrite(
                           callerUid, bucketId, readString(base, bucketIdColumn));
@@ -6486,11 +6583,10 @@ public class Hooker {
                 }
               }
             }
-            visibleRows = appendVisibleRow(visibleRows, count, kept++, row);
+            visibleRows.add(row);
             continue;
           }
-          String aggregateRootPath =
-              aggregateProbePath(base, callerUid, bucketIdColumn, bucketNameColumn);
+          String aggregateRootPath = aggregateProbePath(base, callerUid);
           if ((aggregateRootPath != null && isHiddenPath(aggregateRootPath, callerUid))
               || (aggregateRootPath == null && hideOpaqueRows)) {
             logFilter("filter_opaque", id, callerUid);
@@ -6501,13 +6597,12 @@ public class Hooker {
             if (rewrittenProbe != null && !rewrittenProbe.equals(aggregateRootPath)) {
               String bucketId = bucketIdFromStoragePath(rewrittenProbe, callerUid);
               if (bucketId != null) {
-                if (bucketIdRewrites == null) bucketIdRewrites = new String[count];
                 bucketIdRewrites[row] = bucketId;
                 rememberBucketIdRewrite(callerUid, bucketId, readString(base, bucketIdColumn));
               }
             }
           }
-          visibleRows = appendVisibleRow(visibleRows, count, kept++, row);
+          visibleRows.add(row);
         }
       } catch (Throwable failure) {
         if (visibleColumns != null) {
@@ -6540,42 +6635,35 @@ public class Hooker {
                   + " rows="
                   + count
                   + " visible="
-                  + kept
+                  + visibleRows.size()
                   + " cost_ms="
                   + filterCostMs);
         }
       }
 
-      logCursor("scan", base, pathColumn, count, kept, callerUid);
+      logCursor("scan", base, pathColumn, count, visibleRows.size(), callerUid);
       logQueryKeep(
           queryArgs,
           base,
           callerUid,
           count,
-          kept,
+          visibleRows.size(),
           pathColumn,
           relativePathColumn,
           bucketIdColumn,
           idColumn,
           allowMissingMappedTarget);
-      if (kept == count
-          && rewrites == null
-          && relativeRewrites == null
-          && bucketIdRewrites == null
+      if (visibleRows.size() == count
+          && !hasAnyRewrite(rewrites)
+          && !hasAnyRewrite(relativeRewrites)
+          && !hasAnyRewrite(bucketIdRewrites)
           && visibleColumns == null) {
         return base;
       }
-      int[] rows = null;
-      if (kept != count) {
-        if (visibleRows != null) rows = Arrays.copyOf(visibleRows, kept);
-        else {
-          rows = new int[kept];
-          for (int i = 0; i < kept; i++) rows[i] = i;
-        }
-      }
+      int[] rows = new int[visibleRows.size()];
+      for (int i = 0; i < rows.length; i++) rows[i] = visibleRows.get(i);
       return new FilteringCursor(
           base,
-          count,
           rows,
           rewrites,
           pathColumn,
@@ -6584,15 +6672,6 @@ public class Hooker {
           bucketIdRewrites,
           bucketIdColumn,
           visibleColumns);
-    }
-
-    private static int[] appendVisibleRow(int[] rows, int count, int kept, int row) {
-      if (rows == null && kept != row) {
-        rows = new int[count];
-        for (int i = 0; i < kept; i++) rows[i] = i;
-      }
-      if (rows != null) rows[kept] = row;
-      return rows;
     }
 
     private static int recordQueryAccessPaths(
@@ -6693,7 +6772,16 @@ public class Hooker {
       }
     }
 
-    private static int findPathColumn(String[] names) {
+    private static int safeColumnCount(Cursor cursor) {
+      try {
+        return cursor.getColumnCount();
+      } catch (Throwable ignored) {
+        return 0;
+      }
+    }
+
+    private static int findPathColumn(Cursor cursor) {
+      String[] names = cursor.getColumnNames();
       if (names == null) return -1;
       int fallback = -1;
       for (int i = 0; i < names.length; i++) {
@@ -6704,7 +6792,12 @@ public class Hooker {
       return fallback;
     }
 
-    private static int findColumnIgnoreCase(String[] names, String target) {
+    private static int findRelativePathColumn(Cursor cursor) {
+      return findColumnIgnoreCase(cursor, "relative_path");
+    }
+
+    private static int findColumnIgnoreCase(Cursor cursor, String target) {
+      String[] names = cursor.getColumnNames();
       if (names == null || target == null) return -1;
       for (int i = 0; i < names.length; i++) {
         if (target.equalsIgnoreCase(names[i])) return i;
@@ -6717,11 +6810,20 @@ public class Hooker {
       if (visibleColumns == null && !isAnyPublicMediaRootHidden(callerUid)) return base;
       logFilter("filter_opaque_all", -1, callerUid);
       return new FilteringCursor(
-          base, count, new int[0], null, -1, null, -1, null, -1, visibleColumns);
+          base,
+          new int[0],
+          new String[count],
+          -1,
+          new String[count],
+          -1,
+          new String[count],
+          -1,
+          visibleColumns);
     }
 
-    private static String aggregateProbePath(
-        Cursor cursor, int callerUid, int bucketIdColumn, int bucketNameColumn) {
+    private static String aggregateProbePath(Cursor cursor, int callerUid) {
+      int bucketIdColumn = findColumnIgnoreCase(cursor, "bucket_id");
+      int bucketNameColumn = findColumnIgnoreCase(cursor, "bucket_display_name");
       if (bucketIdColumn < 0) return null;
       long bucketId = readLong(cursor, bucketIdColumn, Long.MIN_VALUE);
       String bucketName = readString(cursor, bucketNameColumn);
@@ -6966,6 +7068,15 @@ public class Hooker {
       }
     }
 
+    private static int findIdColumn(Cursor cursor) {
+      String[] names = cursor.getColumnNames();
+      if (names == null) return -1;
+      for (int i = 0; i < names.length; i++) {
+        if ("_id".equals(names[i])) return i;
+      }
+      return -1;
+    }
+
     private static long readId(Cursor cursor, int idColumn) {
       if (idColumn < 0) return -1;
       try {
@@ -6975,9 +7086,16 @@ public class Hooker {
       }
     }
 
+    private static boolean hasAnyRewrite(String[] rewrites) {
+      for (String rewrite : rewrites) {
+        if (rewrite != null) return true;
+      }
+      return false;
+    }
+
     @Override
     public int getCount() {
-      return rows == null ? baseRowCount : rows.length;
+      return rows.length;
     }
 
     @Override
@@ -6985,137 +7103,87 @@ public class Hooker {
       return visibleColumns != null ? visibleColumns : base.getColumnNames();
     }
 
-    private String rewrittenValue(int column) {
-      if (column < 0 || (visibleColumns != null && column >= visibleColumns.length)) {
-        throw new android.database.CursorIndexOutOfBoundsException(column, getColumnCount());
-      }
-      int row = currentBaseRow();
-      if (row < 0) return null;
-      if (column == pathColumn && rewrites != null) return rewrites[row];
-      if (column == relativePathColumn && relativeRewrites != null) return relativeRewrites[row];
-      if (column == bucketIdColumn && bucketIdRewrites != null) return bucketIdRewrites[row];
-      return null;
-    }
-
     @Override
     public short getShort(int column) {
-      String value = rewrittenValue(column);
-      return value == null ? base.getShort(column) : (short) Long.parseLong(value);
+      return base.getShort(column);
     }
 
     @Override
     public int getInt(int column) {
-      String value = rewrittenValue(column);
-      return value == null ? base.getInt(column) : Integer.parseInt(value);
+      if (column == bucketIdColumn) {
+        int row = currentBaseRow();
+        String rewritten = row >= 0 ? bucketIdRewrites[row] : null;
+        if (rewritten != null) {
+          try {
+            return Integer.parseInt(rewritten);
+          } catch (Throwable ignored) {
+          }
+        }
+      }
+      return base.getInt(column);
     }
 
     @Override
     public long getLong(int column) {
-      String value = rewrittenValue(column);
-      return value == null ? base.getLong(column) : Long.parseLong(value);
+      if (column == bucketIdColumn) {
+        int row = currentBaseRow();
+        String rewritten = row >= 0 ? bucketIdRewrites[row] : null;
+        if (rewritten != null) {
+          try {
+            return Long.parseLong(rewritten);
+          } catch (Throwable ignored) {
+          }
+        }
+      }
+      return base.getLong(column);
     }
 
     @Override
     public float getFloat(int column) {
-      String value = rewrittenValue(column);
-      return value == null ? base.getFloat(column) : Float.parseFloat(value);
+      return base.getFloat(column);
     }
 
     @Override
     public double getDouble(int column) {
-      String value = rewrittenValue(column);
-      return value == null ? base.getDouble(column) : Double.parseDouble(value);
+      return base.getDouble(column);
     }
 
     @Override
     public String getString(int column) {
-      String value = rewrittenValue(column);
-      return value == null ? base.getString(column) : value;
+      int row = currentBaseRow();
+      if (column == pathColumn) {
+        String rewritten = row >= 0 ? rewrites[row] : null;
+        if (rewritten != null) return rewritten;
+      }
+      if (column == relativePathColumn) {
+        String rewritten = row >= 0 ? relativeRewrites[row] : null;
+        if (rewritten != null) return rewritten;
+      }
+      if (column == bucketIdColumn) {
+        String rewritten = row >= 0 ? bucketIdRewrites[row] : null;
+        if (rewritten != null) return rewritten;
+      }
+      return base.getString(column);
     }
 
     @Override
     public boolean isNull(int column) {
-      return rewrittenValue(column) == null && base.isNull(column);
+      return base.isNull(column);
     }
 
     @Override
     public byte[] getBlob(int column) {
-      if (rewrittenValue(column) != null)
-        throw new android.database.sqlite.SQLiteException(
-            "Cannot convert rewritten column to blob");
       return base.getBlob(column);
     }
 
     @Override
     public int getType(int column) {
-      if (rewrittenValue(column) == null) return base.getType(column);
-      if (column == bucketIdColumn && base.getType(column) == Cursor.FIELD_TYPE_INTEGER)
-        return Cursor.FIELD_TYPE_INTEGER;
-      return Cursor.FIELD_TYPE_STRING;
-    }
-
-    @Override
-    public android.os.Bundle getExtras() {
-      android.os.Bundle extras = new android.os.Bundle(base.getExtras());
-      boolean filtered = rows != null && rows.length != baseRowCount;
-      if (filtered && extras.containsKey(ContentResolver.EXTRA_TOTAL_COUNT)) {
-        extras.putInt(ContentResolver.EXTRA_TOTAL_COUNT, -1);
-      }
-      String[] honored = extras.getStringArray(ContentResolver.EXTRA_HONORED_ARGS);
-      if (honored != null
-          && (filtered
-              || rewrites != null
-              || relativeRewrites != null
-              || bucketIdRewrites != null)) {
-        ArrayList<String> retained = new ArrayList<>();
-        for (String arg : honored) {
-          if (filtered
-              && (ContentResolver.QUERY_ARG_LIMIT.equals(arg)
-                  || ContentResolver.QUERY_ARG_OFFSET.equals(arg)
-                  || ContentResolver.QUERY_ARG_SQL_LIMIT.equals(arg))) continue;
-          if (rewrites != null || relativeRewrites != null || bucketIdRewrites != null) {
-            if (ContentResolver.QUERY_ARG_SORT_COLUMNS.equals(arg)
-                || ContentResolver.QUERY_ARG_SORT_DIRECTION.equals(arg)
-                || ContentResolver.QUERY_ARG_SORT_COLLATION.equals(arg)
-                || ContentResolver.QUERY_ARG_SQL_SORT_ORDER.equals(arg)
-                || ContentResolver.QUERY_ARG_GROUP_COLUMNS.equals(arg)
-                || ContentResolver.QUERY_ARG_SQL_GROUP_BY.equals(arg)) continue;
-          }
-          retained.add(arg);
-        }
-        extras.putStringArray(ContentResolver.EXTRA_HONORED_ARGS, retained.toArray(new String[0]));
-      }
-      return extras;
-    }
-
-    @Override
-    public void registerContentObserver(android.database.ContentObserver observer) {
-      base.registerContentObserver(observer);
-    }
-
-    @Override
-    public void unregisterContentObserver(android.database.ContentObserver observer) {
-      base.unregisterContentObserver(observer);
-    }
-
-    @Override
-    public android.net.Uri getNotificationUri() {
-      return base.getNotificationUri();
-    }
-
-    @Override
-    public java.util.List<android.net.Uri> getNotificationUris() {
-      return base.getNotificationUris();
-    }
-
-    @Override
-    public boolean requery() {
-      return false;
+      return base.getType(column);
     }
 
     @Override
     public boolean onMove(int oldPosition, int newPosition) {
-      return base.moveToPosition(rows == null ? newPosition : rows[newPosition]);
+      return base.moveToPosition(rows[newPosition]);
     }
 
     @Override
@@ -7125,8 +7193,8 @@ public class Hooker {
     }
 
     private int currentBaseRow() {
-      if (mPos < 0 || mPos >= getCount()) return -1;
-      return rows == null ? mPos : rows[mPos];
+      if (mPos < 0 || mPos >= rows.length) return -1;
+      return rows[mPos];
     }
   }
 }

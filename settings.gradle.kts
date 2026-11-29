@@ -18,10 +18,6 @@ dependencyResolutionManagement {
   repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
   repositories {
     exclusiveContent {
-      forRepository { maven("https://jitpack.io") }
-      filter { includeGroup("com.github.topjohnwu.libsu") }
-    }
-    exclusiveContent {
       forRepository { mavenCentral() }
       filter { includeGroup("top.yukonga.miuix.kmp") }
     }

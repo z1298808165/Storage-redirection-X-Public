@@ -290,9 +290,6 @@ pub(super) fn register_request_path_hint(message: &str) {
         return;
     };
     let (source, hint_op_filter) = match op_filter {
-        "saf_select" if monitor_field(message, "identify_method") == Some("saf_provider") => {
-            ("provider_open", "saf_select")
-        }
         "mkdir" => ("provider_mkdir", "mkdir"),
         "provider_open" | "provider_open:create" | "provider_open:write" => {
             ("provider_open", op_filter)

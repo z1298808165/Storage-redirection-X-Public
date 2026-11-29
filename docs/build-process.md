@@ -55,19 +55,16 @@ Kotlin、R8 和 Lint 可能需要数分钟；缓存命中后通常会显著缩�
 
 ### 发布范围
 
-CI 通过 `.github/scripts/resolve_release_scope.py` 比较基线与当前提交，分别决定发布构件和要运行的验证。
+CI 用 `.github/scripts/resolve_release_scope.py` 与基线 ref 做 `git diff --name-only`，决定这一轮到底要编哪一侧：
 
-| 改动路径 | 发布构件 | 验证 |
+| 改动路径 | 归属 | CI 行为 |
 |---|---|---|
-| 管理器产品代码、Gradle 配置 | App | 管理器单测、测试 APK 和发布 APK |
-| `src/`、`native/`、`vendor/`、`assets/zygisk_module/`、Cargo 配置、`.github/scripts/package_module.sh` | 模块 | 模块打包与设备场景 |
-| `java_src/` | 模块 | 设备场景与引用 Hook 代码的管理器测试 APK |
-| `app/src/test/`、`app/src/androidTest/` | 无 | 管理器单测与测试 APK |
-| `tests/`、`.github/tests/`、原生测试及场景构建脚本 | 无 | 设备测试流 |
-| 文档、`patches/aosp/`、普通维护脚本 | 无 | 质量检查 |
-| 无法归类的路径 | App 与模块 | 两侧验证 |
+| `app/`、`gradle/`、根 `build.gradle.kts` 等 | App | 只编 APK，不编模块、不跑场景 |
+| `src/`、`native/`、`vendor/`、`java_src/`、`assets/zygisk_module/`、`.cargo/`、`Cargo.*` | 模块 | 只编模块 zip 并跑场景矩阵 |
+| `.github/`、`.githooks/`、`docs/`、`scripts/`、`tests/`、README、隐藏工具目录等 | 其它 | 只跑质量检查，不建发布 |
+| 判不出来的路径 | both | 两侧都跑（宁可多花几分钟，也不发与改动不一致的构件） |
 
-提交正文中的 `Release-Scope: app|module|both|none` 可覆盖发布构件范围，涉及的测试仍按路径执行。手动触发的场景使用指定范围，留空时跑全量。单组件发布在 `update.json` 中保留另一组件最近同版本的下载地址，缺少地址时仍可从弹窗查看发布页。
+需要人工覆盖时，在提交正文写 `Release-Scope: app|module|both|none`，优先级高于路径推断；取值非法会被 `scripts/validate-commit.ps1` 在提交时拒绝。发布资产也只挂实际构建的一侧，弹窗与 `update.json` 都按同一份范围写入。
 
 ### 集成测试流构建
 
@@ -152,7 +149,7 @@ py .github\scripts\resolve_build_version.py --include-dirty --format json
 
 管理 App 的“检查更新”不再直接请求 GitHub Releases API，而是读取仓库分支上的静态 `update.json`，避免未认证 GitHub API 的每出口 IP 频率限制导致 `HTTP 403`。
 
-CI 与 Release 发布完成后会从对应 GitHub Release 回读最终 Markdown 正文，移除 `提交列表` 和完整变更对比，再写入 `update.json` 的 `releaseNotes` 字段。管理 App 读取该正文，按 `模块更新`、`App 更新`、`其它更新` 分区展示；旧清单没有该字段时仍可正常检查更新，只是不显示更新日志。
+CI 与 Release 发布完成后会从对应 GitHub Release 回读最终 Markdown 正文，移除 `提交列表` 和完整变更对比，再写入 `update.json` 的 `releaseNotes` 字段。管理 App 使用同一份正文，并按 `模块更新`、`App 更新`、`其它更新` 分区展示；旧清单没有该字段时仍可正常检查更新，只是不显示更新日志。
 
 默认清单地址由构建时的仓库和分支生成：
 

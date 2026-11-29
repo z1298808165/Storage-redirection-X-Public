@@ -13,7 +13,7 @@ class AppListSnapshotCodecTest {
               label = "已启用",
               isSystem = false,
               appInfo = null,
-              profileEnabled = true,
+              config = AppConfig(users = mapOf("999" to UserProfile(enabled = true))),
               isInstalled = true,
               userId = "999",
           ),
@@ -22,7 +22,7 @@ class AppListSnapshotCodecTest {
               label = "已配置未启用",
               isSystem = false,
               appInfo = null,
-              profileEnabled = false,
+              config = AppConfig(users = mapOf("999" to UserProfile(enabled = false))),
               isInstalled = true,
               userId = "999",
           ),
@@ -31,6 +31,7 @@ class AppListSnapshotCodecTest {
               label = "未配置",
               isSystem = true,
               appInfo = null,
+              config = null,
               isInstalled = true,
               userId = "999",
           ),
@@ -38,8 +39,8 @@ class AppListSnapshotCodecTest {
 
   @Test
   fun roundTripKeepsRenderStateWithoutConfigContent() {
-    val encoded = AppListSnapshotCodec.encode("999", 999L, sampleApps(), 1_700_000_000_000L)
-    val decoded = AppListSnapshotCodec.decode("999", 999L, encoded) ?: error("decode failed")
+    val encoded = AppListSnapshotCodec.encode("999", sampleApps(), 1_700_000_000_000L)
+    val decoded = AppListSnapshotCodec.decode("999", encoded) ?: error("decode failed")
 
     assertEquals(3, decoded.size)
     val enabled = decoded.first { it.packageName == "com.example.enabled" }
@@ -49,25 +50,24 @@ class AppListSnapshotCodecTest {
     val plain = decoded.first { it.packageName == "com.example.plain" }
     assertTrue(plain.isSystem)
     assertTrue(!plain.isConfigured)
-    assertEquals(true, enabled.profileEnabled)
-    assertNull(enabled.javaClass.declaredFields.firstOrNull { it.name == "config" })
+    // 快照不承载配置内容：重建出来的档案只有该用户的启用位。
+    assertEquals(setOf("999"), enabled.config?.users?.keys)
   }
 
   @Test
   fun decodeRejectsOtherUser() {
-    val encoded = AppListSnapshotCodec.encode("999", 999L, sampleApps(), 0L)
+    val encoded = AppListSnapshotCodec.encode("999", sampleApps(), 0L)
 
-    assertNull(AppListSnapshotCodec.decode("0", 0L, encoded))
-    assertNull(AppListSnapshotCodec.decode("999", 998L, encoded))
+    assertNull(AppListSnapshotCodec.decode("0", encoded))
   }
 
   @Test
-  fun decodeRejectsUnconfirmedInventory() {
-    val fields =
-        """"user":"0","serial":0,"apps":[{"packageName":"com.example.app","label":"App","configured":true,"installed":false}]"""
-    for (version in listOf("", "\"version\":1,", "\"version\":2,", "\"version\":9,")) {
-      assertNull(AppListSnapshotCodec.decode("0", 0L, "{$version$fields}"))
-    }
+  fun decodeRejectsUnknownVersion() {
+    val encoded =
+        AppListSnapshotCodec.encode("0", sampleApps(), 0L)
+            .replace(Regex("\"version\"\\s*:\\s*1"), "\"version\":9")
+
+    assertNull(AppListSnapshotCodec.decode("0", encoded))
   }
 
   @Test
@@ -75,26 +75,26 @@ class AppListSnapshotCodecTest {
     val encoded =
         AppListSnapshotCodec.encode(
             "0",
-            0L,
             listOf(
                 InstalledApp(
                     packageName = "com.example.ok",
                     label = "ok",
                     isSystem = false,
                     appInfo = null,
+                    config = null,
                     userId = "0",
                 )
             ),
             0L,
         )
 
-    val decoded = AppListSnapshotCodec.decode("0", 0L, encoded) ?: error("decode failed")
+    val decoded = AppListSnapshotCodec.decode("0", encoded) ?: error("decode failed")
     assertEquals(listOf("com.example.ok"), decoded.map { it.packageName })
-    assertNull(AppListSnapshotCodec.decode("0;rm", 0L, encoded))
+    assertNull(AppListSnapshotCodec.decode("0;rm", encoded))
   }
 
   @Test
   fun decodeToleratesCorruptedPayload() {
-    assertNull(AppListSnapshotCodec.decode("0", 0L, "not-json"))
+    assertNull(AppListSnapshotCodec.decode("0", "not-json"))
   }
 }

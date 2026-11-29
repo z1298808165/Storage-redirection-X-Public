@@ -1678,8 +1678,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn("libc::SYS_getdents64", snapshot)
         self.assertIn("libc::X_OK", snapshot)
         # 不可枚举必须退回逐条判定，不能把失败态当成「不存在」。
-        self.assertIn("DirState::Unlisted => (DirSnapshotState::Unlisted { at_ms }, None)", snapshot)
-        self.assertIn("unwrap_or_else(|| path_exists_by_syscall(path))", snapshot)
+        self.assertIn("DirState::Unlisted => return path_exists_by_syscall", snapshot)
         self.assertIn("names.contains(name)", snapshot)
         # 按代价切换：小分页逐条查、整库查询才枚举，避免枚举大目录反噬小分页。
         self.assertIn("DIR_ENUMERATE_AFTER_ROWS", snapshot)

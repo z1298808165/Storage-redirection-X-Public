@@ -276,10 +276,6 @@ impl RuntimeFlow {
             );
             return;
         }
-        let saf_rows = self.package_name == policy::EXTERNAL_STORAGE_PROVIDER
-            && process.nice_name == policy::EXTERNAL_STORAGE_PROVIDER
-            && java_hook::init_external_storage(self.env);
-        self.should_keep_module_loaded |= saf_rows;
         let has_effective_config =
             has_effective_app_config_for_uid(&self.package_name, self.app_uid);
         if should_fast_bypass_app_config(
@@ -396,8 +392,8 @@ impl RuntimeFlow {
 
         let is_monitor_only = self.should_monitor && !self.should_redirect;
         if !self.should_redirect && !is_monitor_only && !should_install_media_provider_java_hook {
-            if saf_rows || !self.should_keep_module_loaded {
-                // 仅保留 SAF 行回调或即将卸载时，post 阶段都无需保留配置 FD。
+            if !self.should_keep_module_loaded {
+                // 模块即将 dlclose，post 阶段不再做任何事，避免在转译进程里触碰匿名段
                 self.should_skip_post_work = true;
                 self.close_module_dir_fd();
             } else {

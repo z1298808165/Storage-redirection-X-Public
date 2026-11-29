@@ -318,21 +318,14 @@ pub(crate) fn remember_public_path_caller_hint_with_op_filter(
     // 只登记调用方实际访问过的完整路径。
     // 不把 `.gs/<包名>/...` 的证据向上投射到同级 `.gs` 或 `.gs_fs0`：
     // 同一父目录下可能同时存在多个应用的隐藏子目录，向上投射会制造错误归因。
-    publish_path_hint(hint);
-    correlation_id
-}
-
-fn publish_path_hint(hint: PathCallerHint) {
-    static PUBLISH: Mutex<()> = Mutex::new(());
-    let _writer = PUBLISH.lock().unwrap_or_else(|err| err.into_inner());
-    let snapshot = {
-        let mut hints = RECENT_PATH_CALLER_HINT
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+    let hints_to_write = if let Ok(mut hints) = RECENT_PATH_CALLER_HINT.lock() {
         remember_path_hint_locked(&mut hints, hint);
         hints.iter().cloned().collect::<Vec<_>>()
+    } else {
+        vec![hint]
     };
-    write_path_hint_file(&snapshot);
+    write_path_hint_file(&hints_to_write);
+    correlation_id
 }
 
 pub(crate) fn new_path_correlation_id() -> String {
@@ -378,7 +371,13 @@ pub(crate) fn remember_saf_path_caller_hint(
         correlation_id: correlation_id.clone(),
     };
 
-    publish_path_hint(hint);
+    let hints_to_write = if let Ok(mut hints) = RECENT_PATH_CALLER_HINT.lock() {
+        remember_path_hint_locked(&mut hints, hint.clone());
+        hints.iter().cloned().collect::<Vec<_>>()
+    } else {
+        vec![hint.clone()]
+    };
+    write_path_hint_file(&hints_to_write);
     correlation_id
 }
 

@@ -1,7 +1,5 @@
 package org.srx.manager.data
 
-import android.content.ContentResolver
-import android.net.Uri
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.zip.ZipEntry
@@ -10,10 +8,6 @@ import java.util.zip.ZipOutputStream
 
 internal object BackupArchiveCodec {
   private const val BackupZipEntryName = "backup.json"
-
-  fun writeTo(resolver: ContentResolver, uri: Uri, bytes: ByteArray) {
-    resolver.openOutputStream(uri, "wt")?.use { it.write(bytes) } ?: error("无法写入所选文件")
-  }
 
   fun encodeZip(text: String): ByteArray {
     val rawBytes = text.toByteArray(Charsets.UTF_8)

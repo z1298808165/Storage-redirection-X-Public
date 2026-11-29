@@ -118,11 +118,7 @@ def previous_component_version(previous: dict | None, component: str) -> str:
     return ""
 
 
-def build_component(version: str, url: str, previous: dict | None, name: str) -> dict:
-    if not url and previous and version and version == previous_component_version(previous, name):
-        prior = previous.get(name) or {}
-        legacy_key = "downloadUrl" if name == "app" else "moduleUrl"
-        url = prior.get("url") or previous.get(legacy_key, "")
+def build_component(version: str, url: str) -> dict:
     component = {"version": version}
     if url:
         component["url"] = url
@@ -204,8 +200,8 @@ def build_entry(args: argparse.Namespace, previous: dict | None) -> dict:
         "url": args.release_url or release_url(args.repository, args.tag),
         "repository": args.repository,
         "prerelease": args.channel == "beta",
-        "app": build_component(app_version, apk_url, previous, "app"),
-        "module": build_component(module_version, module_url, previous, "module"),
+        "app": build_component(app_version, apk_url),
+        "module": build_component(module_version, module_url),
         # 兼容字段：旧客户端只认 downloadUrl/moduleUrl，且只描述本次发布自带的构件。
         "downloadUrl": apk_url,
         "moduleUrl": module_url,
