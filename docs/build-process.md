@@ -64,6 +64,8 @@ CI 用 `.github/scripts/resolve_release_scope.py` 与基线 ref 做 `git diff --
 | `.github/`、`.githooks/`、`docs/`、`scripts/`、`tests/`、README、隐藏工具目录等 | 其它 | 只跑质量检查，不建发布 |
 | 判不出来的路径 | both | 两侧都跑（宁可多花几分钟，也不发与改动不一致的构件） |
 
+单侧发布只会生成被改动那一侧的构件。为了让发布页始终能一次拿全，发布前会把上一版发布里未重编那一侧的构件复制到本轮发布（`.github/scripts/release_assets.py`）；清单里该侧仍沿用上一版的版本号，只是下载地址指向本轮发布的这份拷贝。复制失败时该侧地址回退到上一版（仍可下载），下一轮会从那里重新接上；首次发布没有可复制的构件时留空，不伪造资产。
+
 需要人工覆盖时，在提交正文写 `Release-Scope: app|module|both|none`，优先级高于路径推断；取值非法会被 `scripts/validate-commit.ps1` 在提交时拒绝。发布资产也只挂实际构建的一侧，弹窗与 `update.json` 都按同一份范围写入。
 
 ### 集成测试流构建

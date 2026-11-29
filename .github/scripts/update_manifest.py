@@ -147,6 +147,16 @@ def _is_legacy_entry(previous: dict | None) -> bool:
     return previous.get("app") is None and previous.get("module") is None
 
 
+def previous_component_url(previous: dict | None, component: str) -> str:
+    """上一版清单里该组件的下载地址；没有就返回空串。"""
+    if not isinstance(previous, dict):
+        return ""
+    nested = previous.get(component)
+    if not isinstance(nested, dict):
+        return ""
+    return str(nested.get("url", "")).strip()
+
+
 def build_entry(args: argparse.Namespace, previous: dict | None) -> dict:
     app_version = (args.app_version or "").strip() or previous_component_version(previous, "app")
     module_version = (args.module_version or "").strip() or previous_component_version(previous, "module")
@@ -190,8 +200,16 @@ def build_entry(args: argparse.Namespace, previous: dict | None) -> dict:
                 "第二次发布不会被任何旧客户端发现。"
             )
 
-    apk_url = asset_url(args.repository, args.tag, args.apk_asset) if args.apk_asset else ""
-    module_url = asset_url(args.repository, args.tag, args.module_asset) if args.module_asset else ""
+    # 本轮自带的构件地址：没有就是没有，兼容镜像字段必须保持为空（旧客户端只认这两个
+    # 字段，给它一个「版本没变」的包会让它以为更新成功了）。
+    apk_asset_url = asset_url(args.repository, args.tag, args.apk_asset) if args.apk_asset else ""
+    module_asset_url = (
+        asset_url(args.repository, args.tag, args.module_asset) if args.module_asset else ""
+    )
+    # 组件地址则允许沿用上一版：发布环节可能没能把旧构件复制进来，或首次发布本就没有，
+    # 这时指向更早的发布仍然可用，比清空更能保证「点进去还有东西可下」。
+    apk_url = apk_asset_url or previous_component_url(previous, "app")
+    module_url = module_asset_url or previous_component_url(previous, "module")
 
     entry = {
         "version": args.version,
@@ -202,9 +220,9 @@ def build_entry(args: argparse.Namespace, previous: dict | None) -> dict:
         "prerelease": args.channel == "beta",
         "app": build_component(app_version, apk_url),
         "module": build_component(module_version, module_url),
-        # 兼容字段：旧客户端只认 downloadUrl/moduleUrl，且只描述本次发布自带的构件。
-        "downloadUrl": apk_url,
-        "moduleUrl": module_url,
+        # 兼容字段：旧客户端只认 downloadUrl/moduleUrl，只描述本次发布自带的构件。
+        "downloadUrl": apk_asset_url,
+        "moduleUrl": module_asset_url,
     }
     if args.release_notes_file:
         notes_path = Path(args.release_notes_file)

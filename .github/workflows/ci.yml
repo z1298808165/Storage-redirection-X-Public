@@ -824,6 +824,8 @@ jobs:
     timeout-minutes: 15
     outputs:
       ci_tag: ${{ steps.release.outputs.ci_tag }}
+      app_asset: ${{ steps.assets.outputs.app_asset }}
+      module_asset: ${{ steps.assets.outputs.module_asset }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -844,20 +846,39 @@ jobs:
             --mode ci \
             --version "$VERSION" \
             --output build/CHANGELOG.md
+      # 单侧发布时另一侧没有新构件。为了让「一个发布页两个资产」始终成立，这里把上一版
+      # 发布里该侧的构件复制到本轮发布；清单仍沿用它的版本号，只是指向本轮发布的这份拷贝。
+      - name: Resolve or carry release assets
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .github/scripts/release_assets.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --release "$CI_TAG" \
+            --manifest update.json \
+            --channel beta \
+            --app-version "$APP_VERSION" \
+            --module-version "$MODULE_VERSION" \
+            --app-changed "$APP_CHANGED" \
+            --module-changed "$MODULE_CHANGED" \
+            --format github >> "$GITHUB_OUTPUT"
+
       - name: Verify CI release assets before publishing
         env:
           GH_TOKEN: ${{ github.token }}
+          APP_ASSET: ${{ steps.assets.outputs.app_asset }}
+          MODULE_ASSET: ${{ steps.assets.outputs.module_asset }}
         run: |
           gh release view "$CI_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --json assets \
             --jq '.assets[].name' > release-assets.txt
-          if [ "$MODULE_CHANGED" = "true" ]; then
-            grep -Fx "storage.redirect.x-v${MODULE_VERSION}.zip" release-assets.txt
-          fi
-          if [ "$APP_CHANGED" = "true" ]; then
-            grep -Fx "storage-redirect-x-manager-v${APP_VERSION}.apk" release-assets.txt
-          fi
+          for name in "$APP_ASSET" "$MODULE_ASSET"; do
+            if [ -n "$name" ]; then
+              grep -Fx "$name" release-assets.txt
+            fi
+          done
 
       - name: Publish CI build release
         id: release
@@ -877,18 +898,19 @@ jobs:
       - name: Verify CI build assets
         env:
           GH_TOKEN: ${{ github.token }}
+          APP_ASSET: ${{ steps.assets.outputs.app_asset }}
+          MODULE_ASSET: ${{ steps.assets.outputs.module_asset }}
           CI_TAG: ${{ steps.release.outputs.ci_tag }}
         run: |
           gh release view "$CI_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --json assets \
             --jq '.assets[].name' > release-assets.txt
-          if [ "$MODULE_CHANGED" = "true" ]; then
-            grep -Fx "storage.redirect.x-v${MODULE_VERSION}.zip" release-assets.txt
-          fi
-          if [ "$APP_CHANGED" = "true" ]; then
-            grep -Fx "storage-redirect-x-manager-v${APP_VERSION}.apk" release-assets.txt
-          fi
+          for name in "$APP_ASSET" "$MODULE_ASSET"; do
+            if [ -n "$name" ]; then
+              grep -Fx "$name" release-assets.txt
+            fi
+          done
 
   cleanup-build-artifacts:
     needs:
@@ -983,6 +1005,9 @@ jobs:
       APP_CHANGED: ${{ needs.prepare.outputs.app_changed }}
       MODULE_CHANGED: ${{ needs.prepare.outputs.module_changed }}
       CI_TAG: ${{ needs.create-ci-release.outputs.ci_tag }}
+      # 资产名由发布 job 解析（未重编的一侧会被复制进本轮发布），清单直接沿用这两个名字。
+      APP_ASSET: ${{ needs.create-ci-release.outputs.app_asset }}
+      MODULE_ASSET: ${{ needs.create-ci-release.outputs.module_asset }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -999,16 +1024,13 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --json body \
             --jq '.body' > temp/build-release-notes.md
-          APP_ASSET=""
-          MODULE_ASSET=""
+          # 版本号只在真正重编时才推进；未重编的一侧留空，由清单脚本沿用上一版的值。
           APP_COMPONENT_VERSION=""
           MODULE_COMPONENT_VERSION=""
           if [ "$APP_CHANGED" = "true" ]; then
-            APP_ASSET="storage-redirect-x-manager-v${APP_VERSION}.apk"
             APP_COMPONENT_VERSION="$APP_VERSION"
           fi
           if [ "$MODULE_CHANGED" = "true" ]; then
-            MODULE_ASSET="storage.redirect.x-v${MODULE_VERSION}.zip"
             MODULE_COMPONENT_VERSION="$MODULE_VERSION"
           fi
           python .github/scripts/update_manifest.py \

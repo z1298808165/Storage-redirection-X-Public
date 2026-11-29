@@ -990,10 +990,12 @@ class ScenarioConsistencyTest(unittest.TestCase):
         # 此时 `gh release edit --draft=false` 是幂等的。
         release = section(ci, "  create-ci-release:", "  cleanup-build-artifacts:")
         self.assertNotIn("--json isDraft", release)
-        # App 与模块各用自己的版本变量，资产名必须跟着各自版本走；混用会让发布环节
-        # 去校验一个根本不存在的文件名（此前正是 app 用 VERSION 拼 tag 出过这类问题）。
-        self.assertIn("storage-redirect-x-manager-v${APP_VERSION}.apk", release)
-        self.assertIn("storage.redirect.x-v${MODULE_VERSION}.zip", release)
+        # 资产名由 release_assets.py 按各自版本算好（未重编的一侧还会被复制进来），
+        # 工作流只消费解析结果并逐个校验；不再在 YAML 里手工拼文件名。
+        self.assertIn("release_assets.py", release)
+        self.assertIn("APP_ASSET: ${{ steps.assets.outputs.app_asset }}", release)
+        self.assertIn("MODULE_ASSET: ${{ steps.assets.outputs.module_asset }}", release)
+        self.assertIn('grep -Fx "$name" release-assets.txt', release)
 
         # app job 的 VERSION 必须是 App 自己的版本，否则 APK 的 versionName 会退回模块 semver。
         app_job = section(ci, "  app:", "  test-flow-build:")
@@ -1004,6 +1006,25 @@ class ScenarioConsistencyTest(unittest.TestCase):
         release_ci = section(read(".github/workflows/release.yml"), "  app:", "  test-flow-build:")
         self.assertIn("RELEASE_VERSION: ${{ needs.prepare.outputs.version }}", release_ci)
         self.assertNotIn('"v${VERSION}"', release_ci)
+
+    def test_ci_release_carries_the_unchanged_component(self) -> None:
+        # 单侧发布时另一侧没有新构件：发布 job 必须把上一版里那个构件复制进本轮发布，
+        # 否则用户跨版本升级时点「查看更新」只会看到一个文件。
+        ci = read(".github/workflows/ci.yml")
+        release = section(ci, "  create-ci-release:", "  cleanup-build-artifacts:")
+        self.assertIn("release_assets.py", release)
+        self.assertIn('--app-changed "$APP_CHANGED"', release)
+        self.assertIn('--module-changed "$MODULE_CHANGED"', release)
+        self.assertIn("app_asset: ${{ steps.assets.outputs.app_asset }}", release)
+        self.assertIn("module_asset: ${{ steps.assets.outputs.module_asset }}", release)
+
+        manifest_job = ci.split("  update-manifest:")[1]
+        self.assertIn("APP_ASSET: ${{ needs.create-ci-release.outputs.app_asset }}", manifest_job)
+        self.assertIn(
+            "MODULE_ASSET: ${{ needs.create-ci-release.outputs.module_asset }}", manifest_job
+        )
+        # 资产名只能来自发布 job，不能在这里又按 changed 重新拼一遍。
+        self.assertNotIn('APP_ASSET="storage-redirect-x-manager-v${APP_VERSION}.apk"', manifest_job)
 
     def test_ci_test_flow_step_timeout_follows_scenario_scope(self) -> None:
         # 模拟器异常时编排脚本可能停在场景脚本之前的准备阶段，脚本内看门狗覆盖
