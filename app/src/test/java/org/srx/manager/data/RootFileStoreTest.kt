@@ -113,9 +113,9 @@ class RootFileStoreTest {
     val command = shell.invocations.single().command
     // 配置 dump 必须是单个进程：早先逐文件 cat 会为每个应用各 fork 一次，
     // 56 个应用就要 1.9s 以上，与输出体积无关。
-    assertTrue(command, command.contains("awk 'FILENAME != prev {"))
+    assertTrue(command, command.contains("awk 'FNR == 1 {"))
     assertTrue(command, command.contains("$ConfiguredAppConfigMarker%s"))
-    assertTrue(command, command.endsWith("${shellQuote(AppsDir)}/*.json 2>/dev/null"))
+    assertTrue(command, command.contains("cd ${shellQuote(AppsDir)}"))
     assertFalse(command, command.contains("cat "))
     assertFalse(command, command.contains("for f in "))
   }

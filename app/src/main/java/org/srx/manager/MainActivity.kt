@@ -810,13 +810,7 @@ private fun SrxManagerApp(
             LogsScreen(
                 state = state,
                 logs = state.logs,
-                apps =
-                    remember(state.apps, state.logApps) {
-                      (state.logApps.associateBy { it.packageName } +
-                              state.apps.associateBy { it.packageName })
-                          .values
-                          .toList()
-                    },
+                apps = remember(state.apps, state.logApps) { state.logApps + state.apps },
                 listState = logsListState,
                 bottomPadding = padding.calculateBottomPadding(),
                 groupedByApp = prefs.logsGroupedByApp,

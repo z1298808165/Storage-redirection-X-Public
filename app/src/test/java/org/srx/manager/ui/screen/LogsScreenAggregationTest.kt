@@ -34,9 +34,9 @@ class LogsScreenAggregationTest {
           filterOperation = "open:write",
       )
 
-  private fun appIndex(vararg packages: String): Map<String, InstalledApp> =
-      packages.associateWith {
-        InstalledApp(packageName = it, label = it, isSystem = false, appInfo = null, config = null)
+  private fun appIndex(vararg packages: String): Map<Pair<String, String>, InstalledApp> =
+      packages.associate {
+        ("0" to it) to InstalledApp(packageName = it, label = it, isSystem = false, appInfo = null)
       }
 
   @Test
@@ -75,7 +75,7 @@ class LogsScreenAggregationTest {
   fun subProcessRecordGroupsUnderItsApplication() {
     val apps = appIndex(IdmPackage, "com.android.providers.media.module")
 
-    val groupKey = entry(IdmProcess, packageName = IdmPackage).aggregateGroupPackage(apps)
+    val groupKey = entry(IdmProcess, packageName = IdmPackage).aggregateGroupKey(apps, "0").second
 
     assertEquals(IdmPackage, groupKey)
   }
@@ -83,8 +83,8 @@ class LogsScreenAggregationTest {
   @Test
   fun mainProcessAndSubProcessShareOneGroup() {
     val apps = appIndex(IdmPackage)
-    val main = entry(IdmPackage).aggregateGroupPackage(apps)
-    val service = entry(IdmProcess).aggregateGroupPackage(apps)
+    val main = entry(IdmPackage).aggregateGroupKey(apps, "0").second
+    val service = entry(IdmProcess).aggregateGroupKey(apps, "0").second
 
     assertEquals(main, service)
   }
@@ -99,7 +99,8 @@ class LogsScreenAggregationTest {
                 packageName = "com.android.providers.media.module",
                 callerPackage = "com.example.editor",
             )
-            .aggregateGroupPackage(apps)
+            .aggregateGroupKey(apps, "0")
+            .second
 
     assertEquals("com.example.editor", groupKey)
   }
@@ -109,7 +110,7 @@ class LogsScreenAggregationTest {
     val apps = appIndex(IdmPackage)
     val unattributed = entry("com.android.providers.media.module")
 
-    val groupKey = unattributed.aggregateGroupPackage(apps)
+    val groupKey = unattributed.aggregateGroupKey(apps, "0").second
 
     assertEquals("com.android.providers.media.module", groupKey)
     assertNotEquals(IdmPackage, groupKey)
@@ -121,7 +122,8 @@ class LogsScreenAggregationTest {
 
     val groupKey =
         entry(processPackage = IdmProcess, packageName = "", callerPackage = "-")
-            .aggregateGroupPackage(apps)
+            .aggregateGroupKey(apps, "0")
+            .second
 
     assertEquals(IdmPackage, groupKey)
   }

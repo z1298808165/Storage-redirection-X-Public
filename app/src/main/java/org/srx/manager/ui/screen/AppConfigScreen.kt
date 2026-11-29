@@ -97,13 +97,13 @@ internal fun AppConfigScreen(
     onRemoveMapping: (String) -> Unit,
     onListDirectories: (String, String, (List<String>) -> Unit) -> Unit,
 ) {
-  val profile = config.users[state.selectedUser] ?: DisabledDefaultProfile
+  val profile = config.users[app.userId] ?: DisabledDefaultProfile
   var confirmDelete by remember { mutableStateOf(false) }
   var showTemplateActions by remember { mutableStateOf(false) }
   var showSaveTemplate by remember { mutableStateOf(false) }
   var showApplyTemplate by remember { mutableStateOf(false) }
   var readOnlyEditorEnabled by
-      rememberSaveable(app.packageName, state.selectedUser) {
+      rememberSaveable(app.packageName, app.userId) {
         mutableStateOf(profile.readOnlyPaths.isNotEmpty())
       }
   LaunchedEffect(profile.readOnlyPaths) {
@@ -117,7 +117,7 @@ internal fun AppConfigScreen(
   // 不再单独做一张悬浮 header 卡片，保持 Miuix 主题风格统一。
   SrxProgressiveListPage(
       title = app.label,
-      subtitle = "用户 ${state.selectedUser}",
+      subtitle = "用户 ${app.userId}",
       onBack = onBack,
       topSpacing = 8.dp,
       actions = {
@@ -147,7 +147,7 @@ internal fun AppConfigScreen(
         item {
           CompactSwitchRow(
               title = "启用重定向",
-              summary = "控制用户 ${state.selectedUser} 下该应用是否启用存储重定向X",
+              summary = "控制用户 ${app.userId} 下该应用是否启用存储重定向X",
               checked = profile.enabled,
               onCheckedChange = { checked -> onProfileChange { it.copy(enabled = checked) } },
           )
@@ -183,7 +183,7 @@ internal fun AppConfigScreen(
           values = profile.allowedRealPaths,
           addLabel = "添加允许路径",
           placeholder = "路径",
-          userId = state.selectedUser,
+          userId = app.userId,
           onListDirectories = onListDirectories,
           onAdd = onAddAllowed,
           onUpdate = onUpdateAllowed,
@@ -200,7 +200,7 @@ internal fun AppConfigScreen(
             values = profile.readOnlyPaths,
             addLabel = "添加只读路径",
             placeholder = "路径或通配符",
-            userId = state.selectedUser,
+            userId = app.userId,
             onListDirectories = onListDirectories,
             onAdd = onAddReadOnly,
             onUpdate = onUpdateReadOnly,
@@ -219,7 +219,7 @@ internal fun AppConfigScreen(
             values = profile.sandboxedPaths,
             addLabel = "添加沙盒路径",
             placeholder = "路径",
-            userId = state.selectedUser,
+            userId = app.userId,
             onListDirectories = onListDirectories,
             onAdd = onAddSandbox,
             onUpdate = onUpdateSandbox,
@@ -233,7 +233,7 @@ internal fun AppConfigScreen(
     item {
       MappingEditorCard(
           mappings = profile.pathMappings,
-          userId = state.selectedUser,
+          userId = app.userId,
           onListDirectories = onListDirectories,
           onAdd = onAddMapping,
           onUpdate = onUpdateMapping,

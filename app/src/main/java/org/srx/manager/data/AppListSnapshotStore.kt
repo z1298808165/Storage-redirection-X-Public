@@ -10,18 +10,19 @@ import kotlinx.serialization.json.Json
 import org.srx.manager.root.isSafePackageName
 import org.srx.manager.root.isSafeUserId
 
-/** 快照格式版本：字段语义变化时递增，旧快照会被直接丢弃而不是按新格式误读。 */
-private const val AppListSnapshotVersion = 1
+/** v3 将快照绑定到 Android 用户 serial；旧格式不满足该身份校验。 */
+private const val AppListSnapshotVersion = 3
 
 /**
  * 应用列表首屏快照。
  *
- * 只保存渲染一屏列表所需的字段：`ApplicationInfo` 依赖 PackageManager 句柄，不能序列化， 读回后由调用方补齐（图标缺失时先用占位图，真实刷新会在几百毫秒内替换）。
+ * 只保存列表展示与配置字段，不把 PackageManager 返回的 `ApplicationInfo` 写入磁盘快照；读回后由完整清单刷新补齐，刷新前可用占位图显示图标。
  */
 @Serializable
 internal data class AppListSnapshot(
-    val version: Int = AppListSnapshotVersion,
+    val version: Int,
     val user: String = "0",
+    val serial: Long,
     val savedAt: Long = 0L,
     val apps: List<Entry> = emptyList(),
 ) {
@@ -44,10 +45,12 @@ internal object AppListSnapshotCodec {
     explicitNulls = false
   }
 
-  fun encode(userId: String, apps: List<InstalledApp>, savedAt: Long): String =
+  fun encode(userId: String, serial: Long, apps: List<InstalledApp>, savedAt: Long): String =
       json.encodeToString(
           AppListSnapshot(
+              version = AppListSnapshotVersion,
               user = userId,
+              serial = serial,
               savedAt = savedAt,
               apps =
                   apps
@@ -65,12 +68,17 @@ internal object AppListSnapshotCodec {
           )
       )
 
-  /** 解析失败、版本不符或用户不符一律返回 null：快照只是加速手段，读不到就走完整加载。 */
-  fun decode(userId: String, text: String): List<InstalledApp>? {
+  /** 解析失败、版本或用户身份不符一律返回 null；快照失效时由调用方走完整加载。 */
+  fun decode(userId: String, serial: Long, text: String): List<InstalledApp>? {
     if (!isSafeUserId(userId)) return null
     val snapshot =
         runCatching { json.decodeFromString<AppListSnapshot>(text) }.getOrNull() ?: return null
-    if (snapshot.version != AppListSnapshotVersion || snapshot.user != userId) return null
+    if (
+        snapshot.version != AppListSnapshotVersion ||
+            snapshot.user != userId ||
+            snapshot.serial != serial
+    )
+        return null
     return snapshot.apps.mapNotNull { entry ->
       if (!isSafePackageName(entry.packageName)) return@mapNotNull null
       InstalledApp(
@@ -78,13 +86,7 @@ internal object AppListSnapshotCodec {
           label = entry.label.ifBlank { entry.packageName },
           isSystem = entry.system,
           appInfo = null,
-          // 只重建「该用户有配置」这一信息，快照不承载任何配置内容，配置仍以文件为准。
-          config =
-              if (entry.configured) {
-                AppConfig(users = mapOf(userId to UserProfile(enabled = entry.enabled)))
-              } else {
-                null
-              },
+          profileEnabled = entry.enabled.takeIf { entry.configured },
           isInstalled = entry.installed,
           userId = userId,
       )
@@ -97,7 +99,7 @@ internal class AppListSnapshotStore(private val context: Context) {
   private fun snapshotFile(userId: String) =
       File(File(context.cacheDir, AppListCacheDirName), "user_$userId.json")
 
-  suspend fun read(userId: String): List<InstalledApp>? =
+  suspend fun read(userId: String, serial: Long): List<InstalledApp>? =
       withContext(Dispatchers.IO) {
         if (!isSafeUserId(userId)) return@withContext null
         val file = snapshotFile(userId)
@@ -105,20 +107,28 @@ internal class AppListSnapshotStore(private val context: Context) {
           return@withContext null
         }
         val text = runCatching { file.readText() }.getOrNull() ?: return@withContext null
-        AppListSnapshotCodec.decode(userId, text)
+        AppListSnapshotCodec.decode(userId, serial, text)
       }
 
-  suspend fun write(userId: String, apps: List<InstalledApp>) =
+  suspend fun write(userId: String, serial: Long, apps: List<InstalledApp>) =
       withContext(Dispatchers.IO) {
-        if (!isSafeUserId(userId) || apps.isEmpty()) return@withContext
+        if (!isSafeUserId(userId)) return@withContext
         val file = snapshotFile(userId)
         runCatching {
               file.parentFile?.mkdirs()
-              val temp = File(file.parentFile, "${file.name}.tmp")
-              temp.writeText(AppListSnapshotCodec.encode(userId, apps, System.currentTimeMillis()))
-              if (!temp.renameTo(file)) {
-                file.delete()
-                temp.renameTo(file)
+              val temp = File.createTempFile(file.name, ".tmp", file.parentFile)
+              try {
+                temp.writeText(
+                    AppListSnapshotCodec.encode(userId, serial, apps, System.currentTimeMillis())
+                )
+                java.nio.file.Files.move(
+                    temp.toPath(),
+                    file.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+              } finally {
+                temp.delete()
               }
             }
             .onFailure { android.util.Log.w("SrxRepository", "app_list_snapshot_write_failed") }
