@@ -392,7 +392,11 @@ internal class SrxRepository(
   }
 
   suspend fun restoreBackupFileBytes(bytes: ByteArray): Boolean {
-    return restoreBackupFileText(BackupArchiveCodec.decode(bytes))
+    val data =
+        withContext(Dispatchers.Default) {
+          BackupPayloadCodec.decode(json, BackupArchiveCodec.decode(bytes))
+        }
+    return snapshotRestorer.restore(data)
   }
 
   suspend fun listStorageDirectories(userId: String, dirRel: String): List<String> =

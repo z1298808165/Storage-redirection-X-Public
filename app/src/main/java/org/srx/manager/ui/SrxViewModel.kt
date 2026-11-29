@@ -946,27 +946,36 @@ class SrxViewModel(
   fun exportDiagnosticArchiveToDirectory(uri: Uri) {
     viewModelScope.launch {
       updateBusy(BusyStateChange.Started("正在启动日志导出", 0.01f))
-      runCatching {
-            repository.exportDiagnosticArchiveToDirectory(
-                uri,
-                diagnosticArchiveFileName(),
-                ::updateDiagnosticArchiveProgress,
-            )
-          }
-          .onSuccess { result -> showMessage(describeDiagnosticExport(result)) }
-          .onFailure { showMessage(it.message ?: "日志导出失败") }
-      updateBusy(BusyStateChange.Finished)
+      try {
+        runCatching {
+              repository.exportDiagnosticArchiveToDirectory(
+                  uri,
+                  diagnosticArchiveFileName(),
+                  ::updateDiagnosticArchiveProgress,
+              )
+            }
+            .onSuccess { result -> showMessage(describeDiagnosticExport(result)) }
+            .onFailure {
+              if (it is CancellationException) throw it
+              showMessage(it.message ?: "日志导出失败")
+            }
+      } finally {
+        updateBusy(BusyStateChange.Finished)
+      }
     }
   }
 
   /** 目标存储不可写时降级到模块目录的导出结果，需提示用户手动拷贝。 */
-  private fun describeDiagnosticExport(result: DiagnosticExportResult): String =
-      when {
-        !result.saved -> "日志导出失败"
-        result.fallbackPath != null ->
-            "目标存储不可写，日志包已保存到模块目录（请用 root 文件管理器或 adb 手动拷贝）：${result.fallbackPath}"
-        else -> "日志包已保存"
-      }
+  private fun describeDiagnosticExport(result: DiagnosticExportResult): String {
+    val message =
+        when {
+          !result.saved -> "日志导出失败"
+          result.fallbackPath != null ->
+              "目标存储不可写，日志包已保存到模块目录（请用 root 文件管理器或 adb 手动拷贝）：${result.fallbackPath}"
+          else -> result.savedName?.let { "日志包已保存：$it" } ?: "日志包已保存"
+        }
+    return result.remainingDocument?.let { "$message；目标文件状态未确认：$it" } ?: message
+  }
 
   private fun updateDiagnosticArchiveProgress(progress: DiagnosticArchiveProgress) {
     updateBusy(BusyStateChange.Progress(progress))
@@ -975,31 +984,43 @@ class SrxViewModel(
   fun exportBackupToUri(uri: Uri) {
     viewModelScope.launch {
       updateBusy(BusyStateChange.Started())
-      runCatching { writeBytesToUri(uri, repository.buildBackupZipBytes()) }
-          .onSuccess { showMessage("备份已保存") }
-          .onFailure { showMessage(it.message ?: "备份失败") }
-      updateBusy(BusyStateChange.Finished)
+      try {
+        runCatching { writeBytesToUri(uri, repository.buildBackupZipBytes()) }
+            .onSuccess { showMessage("备份已保存") }
+            .onFailure {
+              if (it is CancellationException) throw it
+              showMessage(it.message ?: "备份失败")
+            }
+      } finally {
+        updateBusy(BusyStateChange.Finished)
+      }
     }
   }
 
   fun restoreBackupFromUri(uri: Uri) {
     viewModelScope.launch {
       updateBusy(BusyStateChange.Started())
-      runCatching { repository.restoreBackupFileBytes(readBytesFromUri(uri)) }
-          .onSuccess { ok ->
-            if (ok) {
-              showMessage("配置已还原")
-              refreshDashboard()
-              refreshTemplates()
-              refreshApps(force = true)
-              refreshFileMonitorFilters()
-              refreshLogs()
-            } else {
-              showMessage("写入配置失败")
+      try {
+        runCatching { repository.restoreBackupFileBytes(readBytesFromUri(uri)) }
+            .onSuccess { ok ->
+              if (ok) {
+                showMessage("配置已还原")
+                refreshDashboard()
+                refreshTemplates()
+                refreshApps(force = true)
+                refreshFileMonitorFilters()
+                refreshLogs()
+              } else {
+                showMessage("写入配置失败")
+              }
             }
-          }
-          .onFailure { showMessage(it.message ?: "还原失败") }
-      updateBusy(BusyStateChange.Finished)
+            .onFailure {
+              if (it is CancellationException) throw it
+              showMessage(it.message ?: "还原失败")
+            }
+      } finally {
+        updateBusy(BusyStateChange.Finished)
+      }
     }
   }
 
@@ -1132,7 +1153,7 @@ class SrxViewModel(
   ) =
       withContext(Dispatchers.IO) {
         val resolver = getApplication<Application>().contentResolver
-        resolver.openOutputStream(uri, "w")?.use { it.write(bytes) } ?: error("无法写入所选文件")
+        BackupArchiveCodec.writeTo(resolver, uri, bytes)
       }
 
   private suspend fun readBytesFromUri(uri: Uri): ByteArray =
