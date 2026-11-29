@@ -188,7 +188,6 @@ internal constructor(
         toVersion = target.removeVersionPrefix(),
         downloadUrl = downloadUrl,
     )
-    )
   }
 
   /**
