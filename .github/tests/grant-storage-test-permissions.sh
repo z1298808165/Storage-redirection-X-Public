@@ -55,29 +55,33 @@ for permission in $granted; do
     exit 1
   fi
 done
+# 已持有 MANAGE_EXTERNAL_STORAGE（全量外部存储访问）时，平台会把旧存储权限的 uid 模式
+# 钉成 ignore（SDK 33+ 常见）：这两个 op 对实际访问没有影响，直接跳过——不写 uid 模式，
+# 也不对它们做断言。其余 op 仍按原判据严格校验（逐 op 必须 allow，出现 ignore/deny/
+# errored 即失败），否则 uid 模式被拒的真实问题会被"包级已放行"掩盖。
+manage_allowed=0
+if cmd appops get --user "$user" "$app" MANAGE_EXTERNAL_STORAGE |
+  grep -Eq ': allow([;[:space:]]|$)'; then
+  manage_allowed=1
+fi
 for operation in $operations; do
+  if [ "$manage_allowed" -eq 1 ]; then
+    case "$operation" in
+      READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE)
+        echo "测试 AppOps 跳过旧存储权限（已持有 MANAGE_EXTERNAL_STORAGE）：$operation" >&2
+        continue
+        ;;
+    esac
+  fi
   cmd appops set --user "$user" --uid "$app" "$operation" allow
   cmd appops set --user "$user" "$app" "$operation" allow
   effective="$(cmd appops get --user "$user" "$app" "$operation")"
-  # 部分平台在 uid 模式为 ignore 时**只回显** `Uid mode:` 行、不打印逐 op 行，所以不能
-  # 只按 `: allow` 判定。deny/errored 一律失败；ignore 只有在应用同时持有
-  # MANAGE_EXTERNAL_STORAGE（等价于全量外部存储访问）时才接受——那时这些细粒度媒体权限
-  # 本就是冗余的，场景自身的写入/查询断言才是真凭据。
-  if printf '%s\n' "$effective" | grep -Eq "^Uid mode: $operation: (deny|errored)([;[:space:]]|$)"; then
+  if ! printf '%s
+' "$effective" | grep -Eq ': allow([;[:space:]]|$)' ||
+    printf '%s
+' "$effective" | grep -Eq ': (ignore|deny|errored)([;[:space:]]|$)'; then
     echo "测试 AppOps 未生效：$operation $effective" >&2
     exit 1
   fi
-  if printf '%s\n' "$effective" | grep -Eq ': allow([;[:space:]]|$)'; then
-    continue
-  fi
-  if printf '%s\n' "$effective" | grep -Eq "^Uid mode: $operation: ignore([;[:space:]]|$)"; then
-    if cmd appops get --user "$user" "$app" MANAGE_EXTERNAL_STORAGE |
-      grep -Eq ': allow([;[:space:]]|$)'; then
-      echo "测试 AppOps uid 模式为 ignore（已持有 MANAGE_EXTERNAL_STORAGE，按平台行为接受）：$operation" >&2
-      continue
-    fi
-  fi
-  echo "测试 AppOps 未生效：$operation $effective" >&2
-  exit 1
 done
 printf '测试存储权限已就绪 package=%s user=%s sdk=%s\n' "$app" "$user" "$sdk"
