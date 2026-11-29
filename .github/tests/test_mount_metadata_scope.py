@@ -276,7 +276,12 @@ class MountMetadataScopeTest(unittest.TestCase):
         self.assertIn("create_transient_system_view_anchor", body)
         self.assertIn("backend_source", body)
         self.assertIn("own private system view anchor unavailable", body)
-        self.assertIn('format!("Android/media/{}", self.package_name)', body)
+        # 三条自有相对路径在 2026-11-29 抽到 own_private_relative_paths()（恢复与平台视图
+        # 捕获共用同一份清单）；守卫改为在该助手函数里断言，仍保证三类目录都被枚举。
+        roots_body = function_body(apply, "pub(super) fn own_private_relative_paths(")
+        self.assertIn('format!("Android/data/{}", self.package_name)', roots_body)
+        self.assertIn('format!("Android/media/{}", self.package_name)', roots_body)
+        self.assertIn('format!("Android/obb/{}", self.package_name)', roots_body)
         self.assertNotIn("unwrap_or_else(|| backend_source.clone())", body)
         self.assertNotIn('relative.starts_with("Android/data/")', body)
 
