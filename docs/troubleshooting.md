@@ -159,11 +159,14 @@ E/SQLiteDatabase: Failed to open database '.../XRadiant.db'.
 
 - 自有私有目录**恢复失败**（日志 `own private restore failed ... errno=2`）后应用在 f2fs 上按
   umask 077 自建边车；
-- 恢复**源取错层**：若恢复源不是 MediaProvider 的 FUSE 而是 f2fs 直连后端
-  （`/mnt/pass_through/<user>/emulated`），目录内容虽落在同一份后端、但服务方不是 MP，
-  应用在其中新建的边车同样按自身 umask 落 `0600`。恢复源现在固定取自 **init 命名空间**的
-  系统视图（模块从不挂载该命名空间，那里的 `/mnt/user/<user>/emulated` 恒为 MP 的 FUSE），
-  因此正常情况下不再出现这一形态。
+- **`Android/media/<pkg>`** 的恢复源若取成 f2fs 直连后端（`/mnt/pass_through/<user>/emulated`），
+  目录内容虽落在同一份后端、但服务方不是 MP，应用在其中新建的边车同样按自身 umask 落 `0600`。
+  这一支的恢复源固定取自 **init 命名空间**的系统视图（模块从不挂载该命名空间，那里的
+  `/mnt/user/<user>/emulated` 恒为 MP 的 FUSE），因此正常情况下不再出现这一形态。
+- **`Android/{data,obb}/<pkg>`（2026-11-29 起）恒从 f2fs 后端直连恢复**，不经过 MediaProvider：
+  MP 对 app-private 路径只在 bpf 开启时服务属主、关闭时一律 ENOENT（连属主也拒），直连后端
+  才是两边都成立的形态。这条路径上应用按 umask 077 落出的 `0600` 边车由挂载前的组位归一并齐，
+  不再依赖 MP 服务。
 - 恢复**锚点没建起来**：锚点只有一种合法取法——在 init 命名空间里
   `setns(/proc/1/ns/mnt)` → `open_tree(OPEN_TREE_CLONE)` → `SCM_RIGHTS` 交回宿主 →
   `move_mount` 附着。**不得用 `mount(MS_BIND)` 替代**：内核 `do_loopback` 的 `check_mnt`
@@ -179,9 +182,10 @@ E/SQLiteDatabase: Failed to open database '.../XRadiant.db'.
 
 - 模块自己的创建入口（宿主 FUSE 的 app-private 后端）按 MP 的原生创建口径产出 `0664`/`0775`——
   这条口径只在**新建**时决定落盘权限，等同系统视图自己建出来的结果；
-- 把自有 media 子树交回系统视图之前，模块会把该子树里 MP 打不开的 sqlite 边车按**组位镜像**
-  补齐（日志 `own private sqlite access repaired count=... root=...`，warn 级），使 MP 能以
-  自身身份打开；这一步只补组位、不改属主，也不触碰主库内容，历史遗留边车因此无需手工处理；
+- 自有私有子树（`Android/media/<pkg>` 交回系统视图之前、`Android/{data,obb}/<pkg>` 绑定之前）
+  里 MP 打不开的 sqlite 边车，模块会按**组位镜像**补齐（日志
+  `own private sqlite access repaired count=... root=...`，warn 级），使 MP 能以自身身份打开；
+  这一步只补组位、不改属主，也不触碰主库内容，历史遗留边车因此无需手工处理；
 - 补不齐的（例如被其它绕过系统视图的写入路径持续产生）仍按
   `own private sqlite entries unserviceable by system view count=... sample=...`（详细日志级别）
   上报数量与样本路径，便于定位来源；

@@ -291,7 +291,7 @@ Android 17（API 37.0）有三处执行环境差异：
 | 31 | 关闭应用重定向后，缩略图和完整图片仍可从真实 MediaStore 路径读取。 |
 | 32 | 真实后端端点短暂恢复后，应用重启仍能完成挂载，不要求重启 MediaProvider。 |
 | 33 | MediaProvider 热重启后保留应用挂载，并继续完成图片保存。 |
-| 34 | 启用重定向时，当前应用自己的 `Android/data|media|obb/<包名>` 子树保持真实路径，不再次套入应用沙盒。 |
+| 34 | 启用重定向时，当前应用自己的 `Android/data|media|obb/<包名>` 子树保持真实路径，不再次套入应用沙盒；并断言恢复源：`data`/`obb` 必须落在 f2fs 后端（`dev` 等于 `/data/media/<user>`、不经 MediaProvider），`Android/media/<包名>` 必须留在 MediaProvider 视图且新建文件带组位；另验证应用按 umask 077 落的 owner-only SQLite 边车在挂载时被补上组位（`own_private_sqlite_sidecar_normalized`），以及平台自身拒绝 MediaStore 以 `Android/data/<包名>` 相对路径代写（`data/obb` 直连后端这一取源的前提）。 |
 | 35 | 任意路径映射矩阵：验证公共存储、`Android/data|media|obb/<包名>`、`/data/user`、`/data/data` 及公共路径之间的相对/绝对映射；公共到应用私有目录从空沙盒开始，目标文件必须存在，公共源和沙盒不得残留文件。 |
 | 36 | 映射应用私有别名后，仍可写入 MediaProvider 已创建的现有文件。 |
 | 37 | 父路径先映射到中间目录后，中间目录下的子路径继续命中下一条映射并落到最终目录；应用通过请求路径枚举目录时必须看到最终目标中的文件。 |

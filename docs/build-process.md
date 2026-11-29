@@ -227,6 +227,11 @@ CI 构建成功后会把测试版信息写入 `beta`；正式 Release 成功后�
 「MediaProvider 打不开自己边车」的原始成因。**该构建只用于诊断，不要用于发布**；若必须在真机
 长期使用，请同时在日志里确认没有出现 `SQLITE_CANTOPEN`。
 
+该开关还影响自有私有目录的恢复：`Android/{data,obb}/<包名>` 的后端目录缺失时，模块不会在
+「没有原生创建口径」的构建里强行补建（那会落成 root 属主的目录、应用反而写不进去），而是
+warn（`own private backend absent and metadata repair disabled, restore skipped`）并跳过本次恢复，
+应用暂时留在沙盒镜像里。看到这条 warn 就说明当前构建的落点与原生不一致，不是权限故障。
+
 ## 主机与 Windows 注意事项
 
 ### 在主机上直接运行 `cargo test`
