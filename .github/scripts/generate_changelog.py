@@ -24,7 +24,7 @@ AUTO_MANIFEST_PREFIXES = (
     "发布：更新更新清单",
 )
 MACHINE_TRAILER_PATTERN = re.compile(
-    r"^(?:AI-Review-(?:Agent|Tree|Report|Summary):|Signed-off-by:|Co-authored-by:)",
+    r"^(?:AI-Review-(?:Agent|Tree|Report|Summary):|Signed-off-by:|Co-authored-by:|Release-Scope[：:])",
     flags=re.I,
 )
 BODY_FIELD_PATTERN = re.compile(r"^(变更|用户影响|范围|限制|验证)[：:]\s*(.*)$")

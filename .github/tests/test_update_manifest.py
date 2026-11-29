@@ -1,5 +1,6 @@
 import argparse
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -43,6 +44,42 @@ def previous_entry(**overrides: object) -> dict:
     }
     entry.update(overrides)
     return entry
+
+
+PREVIOUS_NOTES = """## CI 构建更新日志
+- 当前版本：`2.3.2-ci.7`
+- 当前提交：`1111111`
+
+## 模块更新
+
+### 修复了什么问题
+- 旧模块说明。
+
+## App 更新
+
+### 修复了什么问题
+- 旧 App 说明。
+"""
+
+CURRENT_MODULE_ONLY = """## CI 构建更新日志
+- 当前版本：`2.3.2-ci.8`
+- 当前提交：`2222222`
+
+## 模块更新
+
+### 修复了什么问题
+- 新模块说明。
+"""
+
+CURRENT_APP_ONLY = """## CI 构建更新日志
+- 当前版本：`2.3.2-ci.8`
+- 当前提交：`2222222`
+
+## App 更新
+
+### 修复了什么问题
+- 新 App 说明。
+"""
 
 
 class UpdateManifestTest(unittest.TestCase):
@@ -215,6 +252,48 @@ class UpdateManifestTest(unittest.TestCase):
                 make_args(version="2.3.2-ci.8", module_version="2.3.2-ci.9"),
                 previous_entry(),
             )
+
+    def _notes_entry(self, *, app_version: str, module_version: str, current: str):
+        with tempfile.NamedTemporaryFile(
+            "w", suffix=".md", delete=False, encoding="utf-8"
+        ) as handle:
+            handle.write(current)
+            path = handle.name
+        args = make_args(
+            version="2.3.2-ci.8",
+            app_version=app_version,
+            module_version=module_version,
+            release_notes_file=path,
+        )
+        return UPDATE_MANIFEST.build_entry(args, previous_entry(releaseNotes=PREVIOUS_NOTES))
+
+    def test_module_only_release_inherits_app_section(self) -> None:
+        entry = self._notes_entry(
+            app_version="", module_version="2.3.2-ci.8", current=CURRENT_MODULE_ONLY
+        )
+        notes = entry["releaseNotes"]
+        self.assertIn("## 模块更新", notes)
+        self.assertIn("新模块说明", notes)
+        # 本轮没重编 App：沿用上一版清单里的 App 分区，避免弹窗只有一侧说明。
+        self.assertIn("## App 更新", notes)
+        self.assertIn("旧 App 说明", notes)
+
+    def test_app_only_release_inherits_module_section(self) -> None:
+        entry = self._notes_entry(
+            app_version="202611281259", module_version="", current=CURRENT_APP_ONLY
+        )
+        notes = entry["releaseNotes"]
+        self.assertIn("新 App 说明", notes)
+        self.assertIn("旧模块说明", notes)
+
+    def test_both_components_changed_do_not_inherit(self) -> None:
+        entry = self._notes_entry(
+            app_version="202611281259",
+            module_version="2.3.2-ci.8",
+            current=CURRENT_MODULE_ONLY,
+        )
+        notes = entry["releaseNotes"]
+        self.assertNotIn("旧 App 说明", notes)
 
 
 if __name__ == "__main__":

@@ -118,6 +118,85 @@ def previous_component_version(previous: dict | None, component: str) -> str:
     return ""
 
 
+COMPONENT_SECTIONS = ("模块更新", "App 更新", "其它更新")
+CREDITS_SECTION = "致谢"
+SECTION_PATTERN = re.compile(r"^##\s+(模块更新|App 更新|其它更新|致谢)\s*$")
+TAIL_PATTERN = re.compile(r"^\*\*完整变更对比\*\*")
+
+
+def split_notes(markdown: str) -> tuple[list[str], dict[str, list[str]], list[str]]:
+    """把更新日志拆成「前置块 + 组件分区 + 尾部」，用于按组件拼接。
+
+    分区标题来自 `generate_changelog.py`（`## 模块更新` 等）。前置块保留标题与元信息
+    （当前版本、对比基准、当前提交），尾部保留「完整变更对比」链接。
+    """
+    intro: list[str] = []
+    sections: dict[str, list[str]] = {}
+    tail: list[str] = []
+    current = ""
+    for line in markdown.splitlines():
+        stripped = line.strip()
+        match = SECTION_PATTERN.match(stripped)
+        if match:
+            current = match.group(1)
+            sections.setdefault(current, []).append(line)
+            continue
+        if TAIL_PATTERN.match(stripped):
+            current = ""
+            tail.append(line)
+            continue
+        if current:
+            sections[current].append(line)
+        elif tail:
+            tail.append(line)
+        else:
+            intro.append(line)
+    return intro, sections, tail
+
+
+def compose_release_notes(
+    previous_notes: str, current_notes: str, carried: set[str]
+) -> str:
+    """本轮日志缺某个组件分区时，从上一版清单里把该组件的分区接过来。
+
+    为什么需要：清单里的两个组件版本各自独立推进，用户可能同时落后于两者；而每一轮
+    CI 的日志只描述**本轮改了什么**。只写一侧时，弹窗会出现「两个组件都有版本变化，
+    却只有一个组件的说明」。`carried` 是"本轮没有重编、需要沿用上一版分区"的组件集合
+    （值形如 `模块更新` / `App 更新`）。
+    """
+    if not current_notes:
+        return previous_notes
+    if not previous_notes or not carried:
+        return current_notes
+    intro, sections, tail = split_notes(current_notes)
+    previous_intro, previous_sections, previous_tail = split_notes(previous_notes)
+    merged: dict[str, list[str]] = dict(sections)
+    for name in carried:
+        if name in merged:
+            continue
+        inherited = previous_sections.get(name)
+        if inherited:
+            merged[name] = inherited
+    ordered: list[list[str]] = []
+    for name in (*COMPONENT_SECTIONS, CREDITS_SECTION):
+        block = merged.get(name)
+        if block:
+            ordered.append(block)
+    lines: list[str] = list(intro)
+    for block in ordered:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines.append("")
+        lines.extend(block)
+    effective_tail = tail or previous_tail
+    if effective_tail:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines.append("")
+        lines.extend(effective_tail)
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def build_component(version: str, url: str, previous: dict | None, name: str) -> dict:
     if not url and previous and version and version == previous_component_version(previous, name):
         prior = previous.get(name) or {}
@@ -214,7 +293,17 @@ def build_entry(args: argparse.Namespace, previous: dict | None) -> dict:
         notes_path = Path(args.release_notes_file)
         notes = sanitize_release_notes(notes_path.read_text(encoding="utf-8"))
         if notes:
-            entry["releaseNotes"] = notes
+            # 本轮没重编的组件：把上一版清单里该组件的分区接过来，避免用户同时落后于
+            # 两个组件时，弹窗里「两个组件都有版本变化，却只有一侧的说明」。
+            carried: set[str] = set()
+            previous_notes = ""
+            if isinstance(previous, dict):
+                previous_notes = str(previous.get("releaseNotes", "")).strip()
+                if not (args.app_version or "").strip():
+                    carried.add("App 更新")
+                if not (args.module_version or "").strip():
+                    carried.add("模块更新")
+            entry["releaseNotes"] = compose_release_notes(previous_notes, notes, carried)
     return entry
 
 

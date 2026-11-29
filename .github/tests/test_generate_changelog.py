@@ -50,6 +50,18 @@ class GenerateChangelogTest(unittest.TestCase):
         self.assertIn("不改变查询路径过滤", CHANGELOG.user_summary(commit))
         self.assertNotIn("已完成构建检查", CHANGELOG.user_summary(commit))
 
+    def test_release_scope_trailer_is_not_part_of_the_user_summary(self) -> None:
+        # `Release-Scope:` 紧跟字段行时会被当成字段续行吞进用户说明（ci.10 实测：
+        # 「更新弹窗不再出现多余的下载按钮 Release-Scope: both。」），必须按机器字段过滤。
+        body = """用户影响：更新弹窗不再出现多余的下载按钮
+范围：更新弹窗界面
+Release-Scope: both
+
+验证：gradlew spotlessCheck 通过。"""
+        fields = CHANGELOG.parse_body_fields(body)
+        self.assertEqual("更新弹窗不再出现多余的下载按钮", fields["用户影响"])
+        self.assertNotIn("Release-Scope", " ".join(fields.values()))
+
     def test_collect_analysis_binds_entries_to_commit_files(self) -> None:
         commit = CHANGELOG.CommitInfo(
             sha="abc123456789",
