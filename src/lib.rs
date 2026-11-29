@@ -1,3 +1,6 @@
+//! Android 专用 native core，包含 Zygisk 入口和存储 hook。
+//!
+//! 模块图把生命周期回调连接到配置、重定向、挂载、监视和 Java/JNI hook 组件。
 #![cfg(target_os = "android")]
 #![allow(clippy::missing_safety_doc)]
 #![allow(unsafe_op_in_unsafe_fn)]

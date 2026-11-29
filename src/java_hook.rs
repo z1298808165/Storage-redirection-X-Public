@@ -95,6 +95,10 @@ pub fn init_documents_ui(env: *mut JNIEnv) -> bool {
     true
 }
 
+pub fn init_external_storage(env: *mut JNIEnv) -> bool {
+    init(env, "installExternalStorageHook", "external storage")
+}
+
 fn init(env: *mut JNIEnv, install_method: &str, hook_name: &str) -> bool {
     if HOOKER_DEX.is_empty() || env.is_null() {
         return false;

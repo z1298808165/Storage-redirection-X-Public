@@ -8,13 +8,10 @@ use crate::hook::{
     should_allow_public_mapping_target_access, should_hide_cursor_storage_path_for_caller,
 };
 use crate::zygisk::jni::{
-    call_object_method_a, call_static_boolean_method_a, call_static_object_method_a,
-    delete_local_ref, get_method_id, get_object_class, get_static_method_id, new_global_ref,
-    new_jstring_utf8, register_natives,
+    call_static_boolean_method_a, call_static_object_method_a, delete_local_ref,
+    get_static_method_id, new_global_ref, new_jstring_utf8, register_natives,
 };
-use jni_sys::{
-    _jobject, JNIEnv, JNINativeMethod, jboolean, jclass, jobject, jobjectArray, jstring, jvalue,
-};
+use jni_sys::{_jobject, JNIEnv, JNINativeMethod, jboolean, jclass, jobject, jstring, jvalue};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
@@ -33,8 +30,6 @@ const DO_HOOK_FILE_SYSTEM_DIRECTORY_NAME: &[u8] = b"doHookFileSystemCreateDirect
 const DO_HOOK_FILE_SYSTEM_DIRECTORY_SIG: &[u8] = b"(Ljava/lang/reflect/Member;)Z\0";
 const DO_UNHOOK_NAME: &[u8] = b"doUnhook\0";
 const DO_UNHOOK_SIG: &[u8] = b"(Ljava/lang/reflect/Member;)Z\0";
-const CALLBACK_NAME: &[u8] = b"onMediaProviderQuery\0";
-const CALLBACK_SIG: &[u8] = b"(Lorg/srx/hook/Hooker;[Ljava/lang/Object;)Ljava/lang/Object;\0";
 const FILTER_PATH_NAME: &[u8] = b"filterPath\0";
 const FILTER_PATH_SIG: &[u8] = b"(Ljava/lang/String;I)Ljava/lang/String;\0";
 const SHOULD_HIDE_CURSOR_PATH_NAME: &[u8] = b"shouldHideCursorPath\0";
@@ -131,11 +126,6 @@ pub fn init(env: *mut JNIEnv, hooker_class: jclass) -> bool {
             name: DO_UNHOOK_NAME.as_ptr() as *mut _,
             signature: DO_UNHOOK_SIG.as_ptr() as *mut _,
             fnPtr: do_unhook as *mut _,
-        },
-        JNINativeMethod {
-            name: CALLBACK_NAME.as_ptr() as *mut _,
-            signature: CALLBACK_SIG.as_ptr() as *mut _,
-            fnPtr: on_media_provider_query as *mut _,
         },
         JNINativeMethod {
             name: FILTER_PATH_NAME.as_ptr() as *mut _,
@@ -509,15 +499,6 @@ fn ensure_lsplant_initialized(env: *mut JNIEnv) -> bool {
     ensure_lsplant_initialized_with_retry(env)
 }
 
-unsafe extern "C" fn on_media_provider_query(
-    env: *mut JNIEnv,
-    _class: jclass,
-    hooker: jobject,
-    args: jobjectArray,
-) -> jobject {
-    call_backup(env, hooker, args)
-}
-
 /// cursor 行过滤的聚合计时：issue #7（TIM 冷启动选图 3-4 秒）需要判别 3-4 秒到底
 /// 花在逐行重写的哪一段，日志包里必须有数。只做聚合原子计数，热路径零分配。
 struct CursorFilterPerf {
@@ -836,8 +817,12 @@ unsafe extern "C" fn record_query_access_path(
     if env.is_null() || path.is_null() {
         return;
     }
+    let audit = crate::monitor::AuditTrail::instance();
+    if !audit.accepts_query_hint(caller_uid) {
+        return;
+    }
     let path_text = crate::zygisk::jni::get_jstring_utf8(env, path);
-    crate::monitor::AuditTrail::instance().record_query_access_path(&path_text, caller_uid);
+    audit.record_query_access_path(&path_text, caller_uid);
 }
 
 unsafe extern "C" fn record_provider_open_path(
@@ -1110,24 +1095,4 @@ unsafe extern "C" fn is_redirect_enabled_for_caller_uid(
     } else {
         jni_sys::JNI_FALSE
     }
-}
-
-fn call_backup(env: *mut JNIEnv, hooker: jobject, args: jobjectArray) -> jobject {
-    if env.is_null() || hooker.is_null() || args.is_null() {
-        return std::ptr::null_mut();
-    }
-    let hooker_class = get_object_class(env, hooker);
-    if hooker_class.is_null() {
-        return std::ptr::null_mut();
-    }
-    let backup_mid = get_method_id(
-        env,
-        hooker_class,
-        "callBackup",
-        "([Ljava/lang/Object;)Ljava/lang/Object;",
-    );
-    if backup_mid.is_null() {
-        return std::ptr::null_mut();
-    }
-    call_object_method_a(env, hooker, backup_mid, &[jvalue { l: args }])
 }

@@ -2256,7 +2256,11 @@ fn append_raw_dir_entries(
         }
         let child_rel = paths::join(parent_rel, &name);
         if seen.insert(child_rel.clone(), entries.len()).is_none() {
-            let kind = if item.path().is_dir() {
+            let directory = match item.file_type() {
+                Ok(ty) if !ty.is_symlink() => ty.is_dir(),
+                _ => item.path().is_dir(),
+            };
+            let kind = if directory {
                 FileType::Directory
             } else {
                 FileType::RegularFile

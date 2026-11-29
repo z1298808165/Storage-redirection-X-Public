@@ -68,7 +68,7 @@ class LoggingArchitectureTest(unittest.TestCase):
         self.assertIn('"write"', callbacks)
         self.assertIn('"create"', callbacks)
 
-    def test_monitor_ui_coalesces_exact_backend_and_keeps_mapping_owner(self) -> None:
+    def test_monitor_ui_recognizes_daemon_inotify_mapping_owner(self) -> None:
         screen = read("app/src/main/java/org/srx/manager/ui/screen/LogsScreen.kt")
         self.assertIn('entry.source == "path_mapping" && entry.identifyMethod == "daemon_inotify"', screen)
 
@@ -110,7 +110,11 @@ class LoggingArchitectureTest(unittest.TestCase):
             "is_system_writer_package", "is_system_writer_candidate", "is_media_provider_candidate",
             "is_file_monitor_bridge_package", "is_file_monitor_ui_package",
         ))
-        constants = "\n".join(line for line in policy.splitlines() if line.startswith("const "))
+        constants = "\n".join(
+            line
+            for line in policy.splitlines()
+            if re.match(r"^\s*(?:(?:pub(?:\([^)]*\))?)\s+)?const\s+", line)
+        )
         uid_source = (ROOT / "src/platform/uid.rs").as_posix()
         fixture = f'''
 mod platform {{ include!("{uid_source}"); }}

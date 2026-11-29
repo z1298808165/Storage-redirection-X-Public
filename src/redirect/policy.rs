@@ -11,7 +11,7 @@ const MEDIA_PROVIDER_AOSP: &str = "com.android.providers.media.module";
 const MEDIA_PROVIDER_LEGACY: &str = "com.android.providers.media";
 const DOWNLOAD_PROVIDER: &str = "com.android.providers.downloads";
 const DOWNLOAD_PROVIDER_UI: &str = "com.android.providers.downloads.ui";
-const EXTERNAL_STORAGE_PROVIDER: &str = "com.android.externalstorage";
+pub(crate) const EXTERNAL_STORAGE_PROVIDER: &str = "com.android.externalstorage";
 const MTP_PACKAGE: &str = "com.android.mtp";
 
 struct SharedUidState {

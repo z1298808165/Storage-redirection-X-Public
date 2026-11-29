@@ -1207,10 +1207,7 @@ class MonitorLogParserTest {
   }
 
   @Test
-  fun foldsOneSaveBurstIntoThePickerRecord() {
-    // 真机实测一次 SAF 保存会留下四条：MP 的 create/write、picker 的 provider_open、
-    // 以及模块自己的 FUSE 观察。它们的操作名与调用方都不同，按 key 配对永远配不上，
-    // 这里断言按「同一路径 + 时间差不超过 3 秒」折叠成一条，且条数记在 observationCount 上。
+  fun keepsPickerSeparateFromWrites() {
     val raw =
         listOf(
             "2026-11-28 00:08:06|com.android.providers.media.module|com.android.externalstorage|OPEN|" +
@@ -1233,17 +1230,38 @@ class MonitorLogParserTest {
         )
     val entries = parseMonitorLogEntries(raw.joinToString("\n"))
 
-    assertEquals(1, entries.size)
-    val entry = entries.single()
-    assertEquals("com.google.android.documentsui", entry.processPackage)
-    assertEquals("org.srx.manager", entry.callerPackage)
-    assertEquals("saf_provider", entry.identifyMethod)
-    // 更早的「请求 + 观察」合并会先吃掉一到两条，折叠计数不一定等于原始行数；
-    // 这里只断言确实有多次落盘被并进来，UI 上的效果是「一条记录 + 已关联 N 条」。
+    val selection = entries.single { it.identifyMethod == "saf_provider" }
+    assertEquals("saf_select", selection.operation)
+    assertEquals("已选择保存位置", selection.action)
+    assertEquals(0, selection.observationCount)
     assertTrue(
-        "expected folded count >= 2, got ${entry.observationCount}",
-        entry.observationCount >= 2,
+        entries.any { it.operation == "open" && it.callerPackage == "com.android.externalstorage" }
     )
+  }
+
+  @Test
+  fun selectionKeepsEachWriteResult() {
+    val prefix =
+        "2026-11-28 00:08:06|com.android.documentsui|com.example.owner|SELECT|/storage/emulated/0/Download/same|"
+    val selected = prefix + "ret=0|identify_method=saf_provider|op=saf_select|caller_uid=10123"
+    val denied =
+        prefix.replace("com.example.owner", "com.example.other") +
+            "ret=-1|errno=13|identify_method=caller|op_filter=open:write|caller_uid=10124"
+    val entries = parseMonitorLogEntries(listOf(selected, denied, selected).joinToString("\n"))
+    assertEquals(2, entries.count { it.eventRole == "selection" })
+    assertEquals("com.example.other", entries.single { !it.ok }.callerPackage)
+    assertEquals(3, entries.size)
+  }
+
+  @Test
+  fun groupedLogsKeepProfileIdentity() {
+    val base =
+        "2026-11-28 00:08:06|com.android.documentsui|com.example.owner|SELECT|content://fixture/doc/1|ret=0|identify_method=saf_provider|op=saf_select|caller_uid="
+    val entries =
+        parseMonitorLogEntries(listOf(base + "10123", base + "1010123").joinToString("\n"))
+    val groups = org.srx.manager.ui.screen.groupAppLogs(entries, "0", emptyMap())
+    assertEquals(setOf("0", "10"), groups.map { it.userId }.toSet())
+    assertTrue(groups.all { it.packageName == "com.example.owner" && it.entries.size == 1 })
   }
 
   @Test
