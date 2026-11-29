@@ -25,6 +25,8 @@ class ZnPackagingTest(unittest.TestCase):
                         cwd=ROOT, check=True, stdout=subprocess.DEVNULL,
                     )
                     with zipfile.ZipFile(archive) as package:
+                        self.assertFalse(any(name.split("/", 1)[0] == "webroot" for name in package.namelist()))
+                        self.assertNotRegex(package.read("module.prop"), rb"(?m)^webui=")
                         manifest = package.read("zn_modules.txt")
                         library = package.read(f"zygisk/{abi}.so")
                         checksum = package.read(f"zygisk/{abi}.so.sha256").decode().strip()

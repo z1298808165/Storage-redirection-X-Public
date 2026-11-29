@@ -797,7 +797,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertFalse(entry.isModuleWebUiExport)
+    assertFalse(entry.isModuleExportRecord)
     assertEquals("com.android.providers.media.module", entry.packageName)
     assertEquals("Label:com.android.providers.media.module", entry.label)
     assertEquals("inotify", entry.operation)
@@ -814,7 +814,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertFalse(entry.isModuleWebUiExport)
+    assertFalse(entry.isModuleExportRecord)
     assertEquals("com.android.providers.media.module", entry.packageName)
     assertEquals("Label:com.android.providers.media.module", entry.label)
     assertEquals("inotify", entry.operation)
@@ -832,7 +832,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertTrue(entry.isModuleWebUiExport)
+    assertTrue(entry.isModuleExportRecord)
     assertEquals("storage.redirect.x", entry.packageName)
     assertEquals("存储重定向X", entry.label)
     assertEquals("export", entry.operation)
@@ -896,7 +896,7 @@ class MonitorLogParserTest {
 
   @Test
   fun keepsDotlessIdentityWithoutUidResolver() {
-    // 无 PackageManager 反查（WebUI 侧）时，保留原生身份展示，不退回媒体组件标签。
+    // 无 PackageManager 反查时，保留原生身份展示，不退回媒体组件标签。
     val raw =
         "2026-11-02 14:47:58|com.android.providers.media.module|mtio|OPEN|" +
             "/storage/emulated/0/.boot_ok|ret=210|errno=0|" +
@@ -969,7 +969,7 @@ class MonitorLogParserTest {
     assertEquals(2, entries.size)
     val entry = entries.single { it.packageName == "storage.redirect.x" }
 
-    assertTrue(entry.isModuleWebUiExport)
+    assertTrue(entry.isModuleExportRecord)
     assertEquals("storage.redirect.x", entry.packageName)
     assertEquals("存储重定向X", entry.label)
     assertEquals("export", entry.operation)
@@ -987,7 +987,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertFalse(entry.isModuleWebUiExport)
+    assertFalse(entry.isModuleExportRecord)
     assertEquals("com.android.providers.media.module", entry.packageName)
     assertEquals("Label:com.android.providers.media.module", entry.label)
     assertEquals("media_provider_fallback", entry.identifyMethod)
@@ -1002,7 +1002,7 @@ class MonitorLogParserTest {
 
     val entry = parseMonitorLogEntries(raw) { "Label:$it" }.single()
 
-    assertFalse(entry.isModuleWebUiExport)
+    assertFalse(entry.isModuleExportRecord)
     assertEquals("org.srx.manager", entry.packageName)
     assertEquals("Label:org.srx.manager", entry.label)
   }
@@ -1024,7 +1024,7 @@ class MonitorLogParserTest {
 
     assertEquals(2, entries.size)
     val entry = entries.single { it.packageName == "org.srx.manager" }
-    assertFalse(entry.isModuleWebUiExport)
+    assertFalse(entry.isModuleExportRecord)
     assertEquals("org.srx.manager", entry.packageName)
     assertEquals("Label:org.srx.manager", entry.label)
   }
@@ -1045,7 +1045,7 @@ class MonitorLogParserTest {
     val entries = parseMonitorLogEntries(raw)
 
     assertEquals(2, entries.size)
-    assertFalse(entries.single { it.packageName == "org.srx.manager" }.isModuleWebUiExport)
+    assertFalse(entries.single { it.packageName == "org.srx.manager" }.isModuleExportRecord)
     assertEquals(
         "org.srx.manager",
         entries.single { it.packageName == "org.srx.manager" }.packageName,
@@ -1070,7 +1070,7 @@ class MonitorLogParserTest {
 
     assertEquals(2, entries.size)
     val entry = entries.single { it.packageName == "org.srx.manager" }
-    assertFalse(entry.isModuleWebUiExport)
+    assertFalse(entry.isModuleExportRecord)
     assertEquals("org.srx.manager", entry.packageName)
     assertEquals("Label:org.srx.manager", entry.label)
     assertEquals("caller", entry.identifyMethod)

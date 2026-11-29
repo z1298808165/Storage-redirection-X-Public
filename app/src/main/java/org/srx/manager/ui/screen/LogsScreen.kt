@@ -230,7 +230,7 @@ internal fun LogsScreen(
                 contentType = { _, entry -> if (entry.ok) "success" else "error" },
             ) { _, entry ->
               val app =
-                  if (entry.isModuleWebUiExport) null
+                  if (entry.isModuleExportRecord) null
                   else
                       appsByPackage[entry.packageName]
                           ?: appsByPackage[entry.callerPackage]
@@ -307,7 +307,7 @@ private fun LogCard(
   val hasAttributedCaller = isAttributedFilesystemObservation(entry)
   val displayName =
       when {
-        entry.isModuleWebUiExport -> entry.label.ifBlank { "存储重定向X" }
+        entry.isModuleExportRecord -> entry.label.ifBlank { "存储重定向X" }
         hasAttributedCaller -> app?.label ?: entry.packageName
         isFilesystemObservation -> "文件系统观察"
         else ->
@@ -317,7 +317,7 @@ private fun LogCard(
       }
   val openTarget =
       if (
-          entry.isModuleWebUiExport ||
+          entry.isModuleExportRecord ||
               (isFilesystemObservation && !hasAttributedCaller) ||
               isMediaProviderFallback
       ) {
@@ -546,7 +546,7 @@ internal fun isAttributedFilesystemObservation(entry: LogEntry): Boolean =
         !entry.packageName.isIntermediateLogPackage()
 
 internal fun logEntrySummary(entry: LogEntry): String {
-  if (entry.isModuleWebUiExport) return "存储重定向X · ${entry.action.ifBlank { "模块导出" }}"
+  if (entry.isModuleExportRecord) return "存储重定向X · ${entry.action.ifBlank { "模块导出" }}"
   val parts = mutableListOf<String>()
   if (entry.operationIntent.isNotBlank()) parts += monitorIntentLabel(entry.operationIntent)
   // passthrough 是大多数，不显示以免淹没真正走了规则的记录。

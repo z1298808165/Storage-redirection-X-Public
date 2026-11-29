@@ -311,6 +311,8 @@ jobs:
           test -f "build/storage.redirect.x-v${VERSION}/LICENSE"
           test -f "build/storage.redirect.x-v${VERSION}/COPYING"
           test -f "build/storage.redirect.x-v${VERSION}/zygisk/arm64-v8a.so"
+          test ! -e "build/storage.redirect.x-v${VERSION}/webroot"
+          if grep -q '^webui=' "build/storage.redirect.x-v${VERSION}/module.prop"; then exit 1; fi
           grep -q 'GPL-3.0-or-later' "build/storage.redirect.x-v${VERSION}/LICENSE"
           grep -q 'GNU GENERAL PUBLIC LICENSE' "build/storage.redirect.x-v${VERSION}/COPYING"
           test -f "build/storage.redirect.x-v${VERSION}/service.d/debug_collectors.sh"

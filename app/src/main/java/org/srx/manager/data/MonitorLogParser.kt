@@ -135,7 +135,7 @@ private fun parseMonitorLogLine(
       filterOperation = filterOperation,
       operationIntent = operationIntent,
       decision = decision,
-      isModuleWebUiExport = isModuleExport,
+      isModuleExportRecord = isModuleExport,
   )
 }
 
@@ -707,7 +707,7 @@ private fun LogEntry.logRank(): Int {
   if (ok) score += 1000
   if ((landingPath.ifBlank { path }).isDiagnosticLogArchivePath()) {
     if (packageName.isManagerAppPackage() || callerPackage.isManagerAppPackage()) score += 420
-    if (isModuleWebUiExport) score += 260
+    if (isModuleExportRecord) score += 260
   }
   if (fromPath.isNotBlank()) score += 80
   if (source == "path_mapping" && identifyMethod == "daemon_inotify") score += 160

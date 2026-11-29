@@ -164,7 +164,7 @@ data class LogEntry(
     val operationIntent: String = "",
     /** 本次操作的决策结果：redirect / passthrough / deny / rule_miss（旧记录为空）。 */
     val decision: String = "",
-    val isModuleWebUiExport: Boolean = false,
+    val isModuleExportRecord: Boolean = false,
 ) {
   val hasApplicationIdentity: Boolean
     get() = identifyMethod !in setOf("shared_uid", "executor") && callerBoundary.isBlank()

@@ -98,6 +98,11 @@ migrate_stats_to_persistent_dir
 # 解压文件
 print_progress 20 "extract module files"
 unzip -o "$ZIPFILE" -d "$MODPATH" >&2
+# 覆盖安装时，旧版管理页面可能仍在模块目录里。
+if ! rm -rf "${MODPATH:?}/webroot"; then
+  ui_print "error: cannot remove legacy webroot"
+  exit 1
+fi
 
 for required_file in module.prop post-fs-data.sh service.sh sepolicy.rule LICENSE COPYING; do
   if [ ! -s "$MODPATH/$required_file" ]; then
