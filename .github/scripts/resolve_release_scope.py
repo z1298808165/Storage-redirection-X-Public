@@ -39,6 +39,7 @@ MODULE_FILES = {
     "Cargo.toml",
     "Cargo.lock",
     "build.rs",
+    ".github/scripts/package_module.sh",
     "rust-toolchain.toml",
 }
 # 发布流程与文档：不改变任何构件，不需要构建。
@@ -58,6 +59,8 @@ def change_component(path: str) -> str:
     """单个路径归属：``app`` / ``module`` / ``other`` / ``ignore``。"""
     if path in IGNORED_FILES:
         return "ignore"
+    if path.startswith(("patches/aosp/", "app/src/test/", "app/src/androidTest/")):
+        return "other"
     if path in APP_FILES or path.startswith(APP_PREFIXES):
         return "app"
     if path in MODULE_FILES or path.startswith(MODULE_PREFIXES):
@@ -139,6 +142,15 @@ def scope_outputs(scope: str) -> dict[str, str]:
     }
 
 
+def validation_outputs(paths: list[str], release_scope: str) -> dict[str, str]:
+    changed = resolve_scope(paths)
+    app = changed in ("app", "both") or release_scope in ("app", "both")
+    module = changed in ("module", "both") or release_scope in ("module", "both")
+    app_tests = any(path.startswith(("app/src/test/", "app/src/androidTest/", "java_src/")) for path in paths)
+    flow_tests = any(path.startswith(("tests/", ".github/tests/", ".github/scripts/build_test_flow", ".github/scripts/build_native_tests")) for path in paths)
+    return {"validate_app": str(app or app_tests).lower(), "validate_flow": str(module or flow_tests).lower()}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default="", help="基线 ref（上一版发布/CI 构建），留空则只看单个提交")
@@ -151,8 +163,9 @@ def main() -> None:
 
     message = args.message or commit_message(args.head)
     override = parse_trailer(message)
-    scope = override or resolve_scope(changed_paths(args.base, args.head))
-    outputs = scope_outputs(scope)
+    paths = changed_paths(args.base, args.head)
+    scope = override or resolve_scope(paths)
+    outputs = scope_outputs(scope) | validation_outputs(paths, scope)
 
     if args.format == "github":
         target = os.environ.get("GITHUB_OUTPUT")

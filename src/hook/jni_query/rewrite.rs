@@ -1090,16 +1090,7 @@ fn resolve_mapping_view_open_target(
     caller_package: &str,
     caller_uid: i32,
 ) -> Option<String> {
-    let mappings = writer::get_caller_mappings(caller_package, caller_uid);
-    if mappings.is_empty() || !writer::is_path_in_caller_mapping_request(path_text, &mappings) {
-        return None;
-    }
-    let mapped = writer::map_path_by_caller_mappings(path_text, &mappings);
-    if mapped.is_empty() {
-        None
-    } else {
-        Some(writer::storage_to_data_media_path(&mapped))
-    }
+    writer::mapped_request_target(path_text, caller_package, caller_uid)
 }
 
 fn reverse_map_target_to_request_path(
@@ -1115,11 +1106,7 @@ fn reverse_map_target_to_request_path(
     if normalized.is_empty() {
         return None;
     }
-    let mappings = writer::get_caller_mappings(caller_package, caller_uid);
-    if mappings.is_empty() {
-        return None;
-    }
-    let rewritten = writer::reverse_map_path_by_caller_mappings(&normalized, &mappings);
+    let rewritten = writer::reverse_map_caller_path(&normalized, caller_package, caller_uid);
     if rewritten.is_empty() || rewritten == normalized {
         return None;
     }

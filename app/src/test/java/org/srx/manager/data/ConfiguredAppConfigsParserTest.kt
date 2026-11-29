@@ -40,7 +40,7 @@ class ConfiguredAppConfigsParserTest {
   }
 
   @Test
-  fun parserSkipsUnsafePackageNamesAndInvalidJson() {
+  fun malformedJsonRejectsTheWholeRefreshAndNamesTheFile() {
     val valid = AppConfig(users = mapOf("0" to UserProfile()))
     val dump = buildString {
       appendLine("$marker com.example.valid")
@@ -51,9 +51,11 @@ class ConfiguredAppConfigsParserTest {
       appendLine("{")
     }
 
-    val result = parseConfiguredAppConfigDump(dump, marker, json)
-
-    assertEquals(setOf("com.example.valid"), result.keys)
+    val error =
+        org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+          parseConfiguredAppConfigDump(dump, marker, json)
+        }
+    assertTrue(error.message.orEmpty().contains("com.example.broken"))
   }
 
   @Test

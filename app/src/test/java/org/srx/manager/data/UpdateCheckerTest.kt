@@ -101,6 +101,25 @@ class UpdateCheckerTest {
   }
 
   @Test
+  fun carriesAssetsFromDifferentReleases() {
+    val manifest =
+        """{"beta":{"version":"2.3.2-ci.8","app":{"version":"20261128090134","url":"https://example.org/new.apk"},"module":{"version":"2.3.2-ci.7","url":"https://example.org/previous.zip"}}}"""
+    val installed = InstalledVersions(app = "2.3.1", module = "2.3.1")
+    val updates = requireNotNull(check(manifest, installed, UpdateChannel.Beta))
+    assertEquals("https://example.org/new.apk", updates.appUpdate?.downloadUrl)
+    assertEquals("https://example.org/previous.zip", updates.moduleUpdate?.downloadUrl)
+    val invalid =
+        requireNotNull(
+            check(
+                manifest.replace("https://example.org/new.apk", "file:///tmp/test"),
+                installed,
+                UpdateChannel.Beta,
+            )
+        )
+    assertEquals("", invalid.appUpdate?.downloadUrl)
+  }
+
+  @Test
   fun moduleTargetIgnoresDetectedVersion() {
     val availability =
         requireNotNull(

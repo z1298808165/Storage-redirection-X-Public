@@ -17,7 +17,7 @@ pub struct ConfigFingerprint {
 /// 廉价变更指纹：只看**目录本身**与两个根配置文件，共 4 次 `stat`，零分配（除两个路径拼接）。
 ///
 /// 为什么这足够：配置写入要么是「临时文件 + rename」（原子替换会更新目标目录的 mtime），
-/// 要么由 WebUI 显式 `touch` 配置目录（`writeFile` 的 `cp` 之后紧跟 `touch APPS_DIR`）。
+/// 要么由管理 App 显式 `touch` 配置目录。
 /// 两条路径都会让 `apps/` 或 `config/` 目录的 mtime/inode 变化，因此一次目录 stat 就能
 /// 判定「有没有人写过配置」，不必每秒 readdir + 逐个应用配置 stat 一遍。
 ///

@@ -138,7 +138,7 @@ Hyos 客户端先在五秒内读取 companion 回复。需要挂载时，compani
 
 身份回归覆盖普通应用与非特权 native 子进程、root/应用 fsuid、shell、已知特权域、非特权域变化、UID/PID 不匹配、PID 复用、嵌套作用域与 Binder 身份恢复。日志回归检查终止边界及共享组标签不会经命令行、UID、路径提示或 UI 回退成为具体应用，失败操作与低可信度记录不派生高可信度公共路径提示。设备场景结束后可对照原始 `file_monitor.log` 的请求字段与管理 App 解析结果；文件落点仍以实际后端文件为准。
 
-异步目录回归需区分宿主内部调用与外部 Binder 请求，并检查提示冲突、过期、任务退出和凭据变化；原始 UID/PID、启动时钟及域不能被宿主身份替代。共享 UID 的只读回归分别检查显式成员、无具体成员及另一成员的近期路径提示。管理 App 的日志页验证不同请求保留、重复请求去重及请求/观察关联，日志字段往返后 `unverified` 必须仍为未知来源。套接字队列满时，身份查询与日志回复都应有界返回。
+异步目录回归需区分宿主内部调用与外部 Binder 请求，并检查提示冲突、过期、任务退出和凭据变化；原始 UID/PID、启动时钟及域不能被宿主身份替代。共享 UID 的只读回归分别检查显式成员、无具体成员及另一成员的近期路径提示。在管理 App 中验证不同请求保留、重复请求去重及请求/观察关联，日志字段往返后 `unverified` 必须仍为未知来源。套接字队列满时，身份查询与日志回复都应有界返回。
 
 ### 应用场景
 
@@ -350,7 +350,7 @@ python .github/tests/run-storage-view-recovery.py --serial emulator-5554 --fixtu
 adb -s <serial> shell "su -c 'grep -a identify_method=saf_provider /data/adb/modules/storage.redirect.x/logs/file_monitor.log | tail -3'"
 ```
 
-期望：`identify_method=saf_provider`，第三列是发起应用包名（不是
+期望：选择器返回目标时记录 `identify_method=saf_provider`、`op=saf_select`，实际写入另行核对。第三列是发起应用包名（不是
 `com.google.android.documentsui`、不是 `-`），`caller_uid` 为该应用 UID。
 
 不要用 `input tap` 驱动选择器：坐标依赖分辨率，且 `uiautomator` 会抢焦点导致点击

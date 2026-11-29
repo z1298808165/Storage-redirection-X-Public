@@ -89,10 +89,7 @@ class UpdateManifestTest(unittest.TestCase):
         self.assertEqual("2.3.2-ci.8", entry["version"])
         self.assertEqual("2.3.2-ci.8", entry["app"]["version"])
         self.assertEqual("2.3.2-ci.7", entry["module"]["version"])
-        # 未重编的一侧没有新构件，但上一版的地址仍然可用，不能清空——否则用户点进
-        # 发布页只会看到一个文件，连续几版不发模块时更明显。
         self.assertEqual("https://example/zip", entry["module"]["url"])
-        # 兼容镜像字段不跟着沿用：它描述的是「本次发布自带的构件」，没有就留空。
         self.assertEqual("", entry["moduleUrl"])
         self.assertTrue(entry["downloadUrl"].endswith("storage-redirect-x-manager-v2.3.2-ci.8.apk"))
 
@@ -112,46 +109,6 @@ class UpdateManifestTest(unittest.TestCase):
         self.assertEqual("https://example/apk", entry["app"]["url"])
         self.assertEqual("", entry["downloadUrl"])
         self.assertTrue(entry["moduleUrl"].endswith("storage.redirect.x-v2.3.2-ci.8.zip"))
-
-    def test_consecutive_app_only_releases_keep_module_downloadable(self) -> None:
-        # 连续几版只发 App：模块版本不推进，但下载地址必须始终可解析——
-        # 要么指向本轮发布里的拷贝，要么沿用上一版（更早的发布仍然存在）。
-        entry = previous_entry()
-        for index in range(1, 4):
-            entry = UPDATE_MANIFEST.build_entry(
-                make_args(
-                    version=f"2.3.2-ci.{7 + index}",
-                    tag=f"ci-build-{index}",
-                    apk_asset=f"storage-redirect-x-manager-v2026112809010{index}.apk",
-                    app_version=f"2026112809010{index}",
-                    module_asset="",
-                ),
-                entry,
-            )
-
-            self.assertEqual("2.3.2-ci.7", entry["module"]["version"])
-            self.assertEqual("https://example/zip", entry["module"]["url"])
-
-    def test_carried_module_asset_points_at_the_new_release(self) -> None:
-        # 发布环节把上一版模块构件复制进本轮后，地址改为指向本轮 tag——
-        # 用户点进最新发布就能下载，不必回翻旧版本。
-        entry = UPDATE_MANIFEST.build_entry(
-            make_args(
-                version="2.3.2-ci.9",
-                tag="ci-build-9",
-                apk_asset="storage-redirect-x-manager-v20261128090109.apk",
-                app_version="20261128090109",
-                module_asset="storage.redirect.x-v2.3.2-ci.7.zip",
-            ),
-            previous_entry(),
-        )
-
-        self.assertEqual("2.3.2-ci.7", entry["module"]["version"])
-        self.assertEqual(
-            "https://github.com/example/repo/releases/download/ci-build-9/"
-            "storage.redirect.x-v2.3.2-ci.7.zip",
-            entry["module"]["url"],
-        )
 
     def test_v1_entry_is_used_as_component_baseline(self) -> None:
         legacy_previous = {

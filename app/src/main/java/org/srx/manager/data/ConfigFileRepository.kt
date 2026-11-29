@@ -8,7 +8,12 @@ internal class ConfigFileRepository(
   suspend fun read(path: String): String = fileStore.read(path)
 
   suspend fun write(path: String, content: String, touchAfter: Boolean = true): Boolean {
-    val existing = fileStore.read(path)
+    val existing =
+        if (path.startsWith("$AppsDir/") && path.endsWith(".json")) {
+          fileStore.readOptionalConfig(path).orEmpty()
+        } else {
+          fileStore.read(path)
+        }
     val merged = SrxConfigNormalizer.mergeUnknownTopLevelKeys(content, existing)
     val written = fileStore.write(path, merged, touchAfter)
     if (written && path.startsWith("$AppsDir/")) invalidateApps()

@@ -19,7 +19,7 @@ class InstalledAppUserStateTest {
           label = "QQ",
           isSystem = false,
           appInfo = null,
-          config = config,
+          profileEnabled = config?.users?.get(userId)?.enabled,
           isInstalled = installed,
           userId = userId,
       )

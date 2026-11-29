@@ -19,6 +19,14 @@ def section(path, first, following):
 
 @unittest.skipUnless(BASH and PWSH and os.name == "posix", "需要 POSIX Bash 和 PowerShell")
 class RemountReceiptTest(unittest.TestCase):
+    def test_missing_provider_reports_reason_to_app(self):
+        ctl = ROOT / "assets/zygisk_module/bin/srxctl"
+        command = 'pidof() { return 1; }; log() { :; }; source "$0" remount-running'
+        run = subprocess.run([BASH, "-c", command, str(ctl)], capture_output=True, text=True, timeout=5)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(run.stdout, "remount_reason=provider-not-running\n")
+        self.assertEqual(run.stderr, "")
+
     def test_hot_reload_wait_matches_request_and_provider(self):
         ctl = "assets/zygisk_module/bin/srxctl"
         funcs = section(ctl, "hot_reload_completed_count()", "request_running_app_remount()")

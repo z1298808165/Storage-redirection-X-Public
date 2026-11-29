@@ -107,6 +107,8 @@ jobs:
       release_scope: ${{ steps.release-scope.outputs.scope }}
       app_changed: ${{ steps.release-scope.outputs.app_changed }}
       module_changed: ${{ steps.release-scope.outputs.module_changed }}
+      validate_app: ${{ steps.release-scope.outputs.validate_app }}
+      validate_flow: ${{ github.event_name == 'workflow_dispatch' || steps.scope.outputs.publish_ci == 'false' || steps.release-scope.outputs.validate_flow == 'true' }}
       scenarios: ${{ steps.scope.outputs.scenarios }}
       publish_ci: ${{ steps.scope.outputs.publish_ci }}
       test_flow_timeout_minutes: ${{ steps.scope.outputs.test_flow_timeout_minutes }}
@@ -309,6 +311,8 @@ jobs:
           test -f "build/storage.redirect.x-v${VERSION}/LICENSE"
           test -f "build/storage.redirect.x-v${VERSION}/COPYING"
           test -f "build/storage.redirect.x-v${VERSION}/zygisk/arm64-v8a.so"
+          test ! -e "build/storage.redirect.x-v${VERSION}/webroot"
+          if grep -q '^webui=' "build/storage.redirect.x-v${VERSION}/module.prop"; then exit 1; fi
           grep -q 'GPL-3.0-or-later' "build/storage.redirect.x-v${VERSION}/LICENSE"
           grep -q 'GNU GENERAL PUBLIC LICENSE' "build/storage.redirect.x-v${VERSION}/COPYING"
           test -f "build/storage.redirect.x-v${VERSION}/service.d/debug_collectors.sh"
@@ -364,7 +368,7 @@ jobs:
       - quality
       - prepare
       - init-ci-release
-    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && (needs.init-ci-release.result == 'success' || needs.init-ci-release.result == 'skipped') && needs.prepare.outputs.publish_ci == 'true' && needs.prepare.outputs.app_changed == 'true'
+    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && (needs.init-ci-release.result == 'success' || needs.init-ci-release.result == 'skipped') && needs.prepare.outputs.validate_app == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
@@ -413,7 +417,14 @@ jobs:
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > keystore/srx-manager-release.jks
           fi
 
+      - name: Verify manager tests and test APK
+        if: needs.prepare.outputs.publish_ci != 'true' || needs.prepare.outputs.app_changed != 'true'
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --console=plain --stacktrace :app:testDebugUnitTest :app:assembleDebugAndroidTest
+
       - name: Test and build release app APK
+        if: needs.prepare.outputs.publish_ci == 'true' && needs.prepare.outputs.app_changed == 'true'
         env:
           SRX_APP_SIGNING_STORE_FILE: keystore/srx-manager-release.jks
           SRX_APP_SIGNING_STORE_PASSWORD: ${{ secrets.SRX_APP_SIGNING_STORE_PASSWORD }}
@@ -421,7 +432,7 @@ jobs:
           SRX_APP_SIGNING_KEY_PASSWORD: ${{ secrets.SRX_APP_SIGNING_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon --console=plain --stacktrace :app:testDebugUnitTest :app:assembleRelease
+          ./gradlew --no-daemon --console=plain --stacktrace :app:testDebugUnitTest :app:assembleRelease :app:assembleDebugAndroidTest
           if [ -n "${SRX_APP_SIGNING_STORE_PASSWORD:-}" ]; then
             APK="app/build/outputs/apk/release/app-release.apk"
           else
@@ -432,7 +443,7 @@ jobs:
           cp "$APK" "build/app/storage-redirect-x-manager-v${VERSION}.apk"
 
       - name: Upload manager APK to draft CI release
-        if: github.event_name == 'push' && !contains(github.event.head_commit.message, '仅验证CI')
+        if: needs.prepare.outputs.publish_ci == 'true' && needs.prepare.outputs.app_changed == 'true' && github.event_name == 'push' && !contains(github.event.head_commit.message, '仅验证CI')
         env:
           GH_TOKEN: ${{ github.token }}
           CI_TAG: ci-build-${{ github.run_id }}
@@ -465,7 +476,7 @@ jobs:
     needs:
       - quality
       - prepare
-    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && needs.prepare.outputs.module_changed == 'true'
+    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && needs.prepare.outputs.validate_flow == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
@@ -583,7 +594,7 @@ jobs:
       - quality
       - prepare
       - test-flow-build
-    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && needs.prepare.outputs.module_changed == 'true' && needs.test-flow-build.result == 'success'
+    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && needs.prepare.outputs.validate_flow == 'true' && needs.test-flow-build.result == 'success'
     runs-on: ubuntu-26.04
     # job 级预算由 prepare 按场景数自适应产出（步骤预算 + 15 分钟作业开销，上限
     # 360 分钟＝GitHub job 上限）。不再写死 45/50：场景数增加时预算自动跟上，
@@ -803,8 +814,8 @@ jobs:
             echo "quality result: ${{ needs.quality.result }}" >&2
             exit 1
           fi
-          if [ "${{ needs.prepare.outputs.module_changed }}" != "true" ]; then
-            echo "module scope not changed; test-flow intentionally skipped"
+          if [ "${{ needs.prepare.outputs.validate_flow }}" != "true" ]; then
+            echo "No scenario inputs changed; skipping test-flow"
             exit 0
           fi
           if [ "${{ needs.test-flow.result }}" != "success" ]; then

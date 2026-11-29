@@ -42,19 +42,14 @@ import org.srx.manager.data.parseReleaseNoteSections
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
-/**
- * 更新弹窗：一次检查只产出一个 [UpdateAvailability]，所以这里天然只有一个弹窗。
- *
- * 只列出「确实有新版本」的组件（另一组件直接不显示），底部只有一个主按钮跳到发布资产页 —— App 与模块同时更新时两个构件在同一页，不需要两个链接。
- */
 @Composable
 internal fun UpdateFoundDialog(
     update: UpdateAvailability,
     onDismiss: () -> Unit,
-    onOpen: () -> Unit,
+    onOpen: (String) -> Unit,
 ) {
   val noteSections =
-      remember(update.release.releaseNotes) {
+      remember(update) {
         visibleNoteSections(update, parseReleaseNoteSections(update.release.releaseNotes))
       }
   val notesMaxHeight =
@@ -108,12 +103,27 @@ internal fun UpdateFoundDialog(
           }
         }
       }
+      FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        update.appUpdate
+            ?.downloadUrl
+            ?.takeIf { it.isNotBlank() }
+            ?.let { url -> GlassTextButton("下载 App", { onOpen(url) }) }
+        update.moduleUpdate
+            ?.downloadUrl
+            ?.takeIf { it.isNotBlank() }
+            ?.let { url -> GlassTextButton("下载模块", { onOpen(url) }) }
+      }
       Row(
           modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
           horizontalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         GlassTextButton("稍后", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton("查看更新", onOpen, modifier = Modifier.weight(1f), primary = true)
+        GlassTextButton(
+            "查看发布页",
+            { onOpen(update.release.htmlUrl) },
+            modifier = Modifier.weight(1f),
+            primary = true,
+        )
       }
     }
   }

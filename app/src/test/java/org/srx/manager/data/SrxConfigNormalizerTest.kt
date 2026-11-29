@@ -370,6 +370,23 @@ class SrxConfigNormalizerTest {
   }
 
   @Test
+  fun rejectsStorageRootsAndCapsMonitorPaths() {
+    for (root in listOf("sdcard", "storage/emulated", "storage/self/primary", "data/media")) {
+      assertEquals("", SrxConfigNormalizer.sanitizeMonitorFilterPath(root))
+      assertEquals("", SrxConfigNormalizer.sanitizeMonitorFilterPath("/$root/Download"))
+    }
+    val longest = "a".repeat(512)
+    assertEquals(longest, SrxConfigNormalizer.sanitizeMonitorFilterPath(longest))
+    assertEquals("", SrxConfigNormalizer.sanitizeMonitorFilterPath(longest + "a"))
+    val paths = (1..201).map { "Pictures/$it" }
+    val filters = FileMonitorFilters(excludedPaths = listOf(paths.first()) + paths)
+    assertEquals(
+        paths.take(200).sorted(),
+        SrxConfigNormalizer.normalizeFileMonitorFilters(filters).excludedPaths,
+    )
+  }
+
+  @Test
   fun sortsMonitorFiltersAlphabetically() {
     val normalized =
         SrxConfigNormalizer.normalizeFileMonitorFilters(

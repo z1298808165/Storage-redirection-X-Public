@@ -46,30 +46,42 @@ pub(super) fn write_path_hint_file(hints: &[PathCallerHint]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let temp_path = path.with_extension(format!("hint.tmp.{}", std::process::id()));
-    let Ok(mut file) = std::fs::File::create(&temp_path) else {
+    static NEXT_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_path = path.with_extension(format!("hint.tmp.{}.{id}", std::process::id()));
+    let Ok(file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+    else {
         return;
     };
-    for hint in hints {
-        let _ = writeln!(
-            file,
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            RECENT_PATH_CALLER_HINT_VERSION,
-            hint.user_id,
-            hint.updated_ms,
-            hint.package_name,
-            hint.source,
-            hint.confidence,
-            hint.op_filter,
-            hint.correlation_id,
-            hint.path
-        );
-    }
-    if file.sync_all().is_err() || std::fs::rename(&temp_path, path).is_err() {
+    let publish = || -> std::io::Result<()> {
+        let mut file = std::io::BufWriter::new(file);
+        for hint in hints {
+            writeln!(
+                file,
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                RECENT_PATH_CALLER_HINT_VERSION,
+                hint.user_id,
+                hint.updated_ms,
+                hint.package_name,
+                hint.source,
+                hint.confidence,
+                hint.op_filter,
+                hint.correlation_id,
+                hint.path
+            )?;
+        }
+        file.flush()?;
+        file.get_ref().sync_all()?;
+        chmod_hint_file(&temp_path);
+        std::fs::rename(&temp_path, path)
+    };
+    if publish().is_err() {
         let _ = std::fs::remove_file(&temp_path);
         return;
     }
-    chmod_hint_file(path);
     invalidate_cached_hint_file(&RECENT_PATH_CALLER_HINT_FILE_CACHE);
 }
 
@@ -349,6 +361,7 @@ pub(super) fn normalize_path_hint_op_filter(value: &str) -> Option<&'static str>
         "mkdir" => Some("mkdir"),
         "provider_open:create" => Some("provider_open:create"),
         "provider_open:read" => Some("provider_open:read"),
+        "saf_select" => Some("saf_select"),
         "provider_open:write" => Some("provider_open:write"),
         _ => None,
     }

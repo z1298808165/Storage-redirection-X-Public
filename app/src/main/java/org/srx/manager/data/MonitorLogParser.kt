@@ -53,13 +53,18 @@ private fun parseMonitorLogLine(
   val identifyReliability = if (ambiguous) "none" else extras["identify_reliability"].orEmpty()
   val callerBoundary = if (ambiguous) "unverified" else extras["caller_boundary"].orEmpty()
   val isExecutor = callerBoundary.isNotBlank() || identifyMethod == "executor"
-  val rawOperation = extras["op"] ?: parts.getOrNull(3).orEmpty()
-  val eventRole = inferMonitorEventRole(extras["event_role"], identifyMethod, rawOperation)
+  // 早期选择器记录以 save_group 标记返回的目标，原生 Provider 的实际打开没有该标记。
+  val pickerResult = identifyMethod == "saf_provider" && extras.containsKey("save_group")
+  val rawOperation =
+      if (pickerResult) "saf_select" else extras["op"] ?: parts.getOrNull(3).orEmpty()
+  val eventRole =
+      if (rawOperation == "saf_select") "selection"
+      else inferMonitorEventRole(extras["event_role"], identifyMethod, rawOperation)
   val correlationId = extras["correlation_id"].orEmpty()
   val observerPackage = extras["observer_package"].orEmpty()
   val source = extras["source"].orEmpty()
   val decision = extras["action"].orEmpty()
-  val filterOperation = extras["op_filter"] ?: extras["op"] ?: parts.getOrNull(3).orEmpty()
+  val filterOperation = if (pickerResult) rawOperation else extras["op_filter"] ?: rawOperation
   val operationIntent = monitorOperationIntent(filterOperation)
   val landingPath = normalizeMonitorLogPath(parts.getOrNull(4).orEmpty())
   val isModuleExport = !ambiguous && isModuleExportRecord(extras, processPkg, callerPkg, watchPkg)
@@ -135,7 +140,7 @@ private fun parseMonitorLogLine(
       filterOperation = filterOperation,
       operationIntent = operationIntent,
       decision = decision,
-      isModuleWebUiExport = isModuleExport,
+      isModuleExportRecord = isModuleExport,
   )
 }
 
@@ -264,6 +269,7 @@ private fun describeMonitorOperation(op: String): String {
   val value = op.lowercase()
   val intent = monitorOperationIntent(value)
   return when (value.monitorOperationBaseName()) {
+    "saf_select" -> "已选择保存位置"
     "provider_open" ->
         when (intent) {
           "read" -> "Provider 读取请求"
@@ -372,6 +378,10 @@ private fun List<LogEntry>.coalesceMonitorLogEntries(): List<LogEntry> {
   val groupIndices = HashMap<String, Int>()
   val ordered = mutableListOf<LogEntry>()
   for (entry in this) {
+    if (entry.operation == "saf_select") {
+      ordered += entry
+      continue
+    }
     val correlatedIndex =
         if (entry.correlationId.isBlank()) -1
         else ordered.indexOfFirst { mergeCorrelatedObservation(it, entry) != null }
@@ -420,7 +430,7 @@ private fun List<LogEntry>.coalesceMonitorLogEntries(): List<LogEntry> {
       ordered[existingIndex] = best
     }
   }
-  return coalesceSaveBursts(ordered)
+  return ordered
 }
 
 private fun mergeFuseCreateWriteDuplicate(
@@ -530,74 +540,6 @@ private fun mergeCorrelatedObservation(
   )
 }
 
-/**
- * 一次「保存」在记录里会留下多条：文件选择器的 provider_open（发起方）、MediaProvider 的 open/create 与 open/write（真正落盘）、以及模块自己的
- * FUSE 观察。它们的 coalesceKey 天然不同（操作名与调用方身份都不一样），两两合并永远配不上，UI 上就是四条并列。
- *
- * 这里以 saf_provider 记录为锚点，按「同一路径 + 时间差不超过 3 秒」把它前后出现的其它记录折叠进来： 不依赖遍历顺序，也不依赖 key 是否相等。
- * 锚点自身不再参与折叠（两次独立保存必须各留一条），代价只是同一路径的多次落盘会并进最近的那条锚点。
- */
-private fun coalesceSaveBursts(entries: List<LogEntry>): List<LogEntry> {
-  if (entries.size < 2) return entries
-  val anchorsByPath =
-      entries
-          .withIndex()
-          // 没有路径身份的记录（`coalesceKey()` 同样按空串跳过）不能当锚点：它们会全部落进
-          // 同一个空串分组，把彼此无关的记录折进一条。
-          .filter {
-            it.value.identifyMethod == "saf_provider" && it.value.saveBurstPath().isNotEmpty()
-          }
-          .groupBy { it.value.saveBurstPath() }
-  if (anchorsByPath.isEmpty()) return entries
-
-  val foldedCount = HashMap<Int, Int>()
-  val keptIndices = ArrayList<Int>(entries.size)
-  entries.forEachIndexed { index, entry ->
-    // 锚点只作折叠目标：两条锚点互折会把「用户连点两次保存」并成一条，日志就少了一次
-    // 独立动作的证据。
-    if (entry.identifyMethod == "saf_provider") {
-      keptIndices += index
-      return@forEachIndexed
-    }
-    // 写大文件时 MP 的 create 与 write 可能跨秒，所以按「同路径 + 时间差不超过 3 秒」
-    // 找锚点，而不是要求同一秒；时间戳解析不出来的记录不参与折叠（否则会被当成同一秒）。
-    val anchor =
-        anchorsByPath[entry.saveBurstPath()]?.firstOrNull { candidate ->
-          val anchorSeconds = candidate.value.saveBurstSeconds()
-          val entrySeconds = entry.saveBurstSeconds()
-          candidate.index != index &&
-              anchorSeconds != null &&
-              entrySeconds != null &&
-              kotlin.math.abs(anchorSeconds - entrySeconds) <= 3
-        }
-    if (anchor != null) {
-      // 被折叠的条目在更早阶段可能已经并过一次，计数要跟着带走，不能一律记 1。
-      foldedCount.merge(anchor.index, maxOf(1, entry.observationCount), Int::plus)
-    } else {
-      keptIndices += index
-    }
-  }
-  if (foldedCount.isEmpty()) return entries
-  return keptIndices.map { index ->
-    val extra = foldedCount[index] ?: 0
-    if (extra > 0) {
-      entries[index].copy(observationCount = entries[index].observationCount + extra)
-    } else {
-      entries[index]
-    }
-  }
-}
-
-private fun LogEntry.saveBurstPath(): String =
-    coalescePathIdentity().normalizedStoragePathForCoalesce().trimEnd('/')
-
-/** 记录时间戳的 epoch 秒；解析失败返回 null（该条不参与时间差折叠，避免被当成同一秒）。 */
-private fun LogEntry.saveBurstSeconds(): Long? {
-  val text = timestamp.take(19).replace(' ', 'T')
-  return runCatching { java.time.LocalDateTime.parse(text).toEpochSecond(java.time.ZoneOffset.UTC) }
-      .getOrNull()
-}
-
 private fun mergeUncorrelatedRequestObservation(
     existing: LogEntry,
     candidate: LogEntry,
@@ -627,15 +569,7 @@ private fun mergeUncorrelatedRequestObservation(
   val observationMethods =
       if (isFuseRequest) setOf("daemon_inotify")
       else setOf("media_provider_fallback", "daemon_inotify")
-  // 系统代写链路里，MP 的 open/create/write 也是 request 角色，不满足上面的
-  // observation 条件；它们与 saf_provider 请求同秒同路径时，属于同一次保存的
-  // 落盘阶段，折叠进发起方那条，避免 UI 上出现「来源是 MP」的并列记录。
-  val isIntermediateWriterRequest =
-      isProviderRequest &&
-          request.identifyMethod == "saf_provider" &&
-          observation.eventRole == "request" &&
-          observation.processPackage.isIntermediateMonitorPackage()
-  if (!isIntermediateWriterRequest && observation.identifyMethod !in observationMethods) return null
+  if (observation.identifyMethod !in observationMethods) return null
   if (request.timestamp.take(19) != observation.timestamp.take(19)) return null
   if (
       request.coalescePathIdentity().normalizedStoragePathForCoalesce().trimEnd('/') !=
@@ -707,7 +641,7 @@ private fun LogEntry.logRank(): Int {
   if (ok) score += 1000
   if ((landingPath.ifBlank { path }).isDiagnosticLogArchivePath()) {
     if (packageName.isManagerAppPackage() || callerPackage.isManagerAppPackage()) score += 420
-    if (isModuleWebUiExport) score += 260
+    if (isModuleExportRecord) score += 260
   }
   if (fromPath.isNotBlank()) score += 80
   if (source == "path_mapping" && identifyMethod == "daemon_inotify") score += 160
@@ -823,15 +757,6 @@ private fun compileMonitorFilters(filters: FileMonitorFilters): CompiledMonitorF
               }
             },
     )
-
-private fun String.isIntermediateMonitorPackage(): Boolean =
-    this == "com.google.android.providers.media.module" ||
-        this == "com.android.providers.media.module" ||
-        this == "com.android.providers.media" ||
-        this == "com.android.providers.downloads" ||
-        this == "com.android.externalstorage" ||
-        this == "com.android.mtp" ||
-        contains("documentsui")
 
 private fun LogEntry.matchesMonitorFilters(filters: CompiledMonitorFilters): Boolean {
   val operation = filterOperation.ifBlank { operation }.trim().lowercase()

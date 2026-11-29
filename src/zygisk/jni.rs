@@ -364,24 +364,6 @@ pub fn new_global_ref(env: *mut JNIEnv, obj: jobject) -> jobject {
     }
 }
 
-// GetObjectClass：取 obj 的运行时 class
-pub fn get_object_class(env: *mut JNIEnv, obj: jobject) -> jclass {
-    if env.is_null() || obj.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        let table = *env;
-        if table.is_null() {
-            return std::ptr::null_mut();
-        }
-        let clazz = ((*table).v1_1.GetObjectClass)(env, obj);
-        if clazz.is_null() {
-            clear_pending_exception(env);
-        }
-        clazz
-    }
-}
-
 // NewByteArray：分配 Java byte[]
 pub fn new_byte_array(env: *mut JNIEnv, len: usize) -> jbyteArray {
     if env.is_null() {
