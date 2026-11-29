@@ -60,7 +60,7 @@ MediaProvider 的 hook 就绪记录按 PID 分开保存，并同时核对 boot i
 - 当前模块跑完 scenario 1-44。场景脚本不按 FUSE 支持能力跳过场景，后端按各场景配置选择，实际后端由运行时日志和 mountinfo 记录。
 - 脚本最后输出 `ALL_SCENARIOS_PASSED`。
 - PowerShell 入口在应用停止后确认进程退出及旧独占 FUSE 子进程回收；死进程的状态账本由 daemon 按五分钟节流异步清理，不以账本文件立即消失作为退出判据。
-- 本地完整回归退出前执行白名单清理，恢复原全局配置和测试 APP 配置，并重启 MediaProvider；CI/Release 使用临时模拟器，设置 `SRT_SKIP_FINAL_CLEANUP=1` 跳过最终清理。
+- 本地完整回归退出前执行白名单清理，恢复原全局配置和测试 APP 配置，并重启 MediaProvider；CI/Release 使用临时模拟器，设置 `SRT_SKIP_FINAL_CLEANUP=1` 跳过最终清理。重启按进程名解析 pid 后逐个终止，不按命令行匹配（后者会命中执行该命令的 shell 自身，收尾步骤固定以 `exit=143` 失败，2026-11-29 实测）；清理任一步非零都会输出 `FAIL [cleanup]` 并让整轮返回非零。
 
 场景 40 分别验证 shell 执行者、应用经 MediaProvider 中转的来源，以及 shell 不套用应用沙盒规则。场景 42 以未重定向的链接操作作对照，再比较各路由的链接结果；平台原生拒绝不等同于模块失败。未开启 fail-fast 时，组合场景会保留失败并继续执行其他独立子项；冻结 daemon 的探测在退出时执行恢复。
 
