@@ -30,6 +30,7 @@ data class ComponentUpdate(
     val component: UpdateComponent,
     val fromVersion: String,
     val toVersion: String,
+    val downloadUrl: String = "",
 )
 
 /**
@@ -118,8 +119,20 @@ internal constructor(
     val appTarget = if (hasComponentFields) release.app?.version.orEmpty() else release.version
     val moduleTarget =
         if (hasComponentFields) release.module?.version.orEmpty() else release.version
-    val appUpdate = componentUpdate(UpdateComponent.App, installed.app, appTarget)
-    val moduleUpdate = componentUpdate(UpdateComponent.Module, installed.module, moduleTarget)
+    val appUpdate =
+        componentUpdate(
+            UpdateComponent.App,
+            installed.app,
+            appTarget,
+            release.app?.url.orEmpty().ifBlank { release.downloadUrl },
+        )
+    val moduleUpdate =
+        componentUpdate(
+            UpdateComponent.Module,
+            installed.module,
+            moduleTarget,
+            release.module?.url.orEmpty().ifBlank { release.moduleUrl },
+        )
     if (appUpdate == null && moduleUpdate == null) return null
 
     val releaseRepository =
@@ -154,12 +167,22 @@ internal constructor(
       component: UpdateComponent,
       installedVersion: String,
       targetVersion: String,
+      assetUrl: String,
   ): ComponentUpdate? {
     val installed = installedVersion.trim()
     val target = targetVersion.trim()
     if (installed.isBlank() || target.isBlank()) return null
     if (compareComponentVersions(installed, target) <= 0) return null
-    return ComponentUpdate(component = component, fromVersion = installed, toVersion = target)
+    val url = runCatching { URI(assetUrl) }.getOrNull()
+    val downloadUrl =
+        if (url?.scheme.equals("https", ignoreCase = true) && !url?.host.isNullOrBlank()) assetUrl
+        else ""
+    return ComponentUpdate(
+        component = component,
+        fromVersion = installed,
+        toVersion = target,
+        downloadUrl = downloadUrl,
+    )
   }
 
   /**
@@ -301,6 +324,8 @@ internal constructor(
       val repository: String = "",
       val prerelease: Boolean = false,
       val releaseNotes: String = "",
+      val downloadUrl: String = "",
+      val moduleUrl: String = "",
       val app: ComponentDto? = null,
       val module: ComponentDto? = null,
   )

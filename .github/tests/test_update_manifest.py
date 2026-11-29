@@ -89,7 +89,7 @@ class UpdateManifestTest(unittest.TestCase):
         self.assertEqual("2.3.2-ci.8", entry["version"])
         self.assertEqual("2.3.2-ci.8", entry["app"]["version"])
         self.assertEqual("2.3.2-ci.7", entry["module"]["version"])
-        self.assertNotIn("url", entry["module"])
+        self.assertEqual("https://example/zip", entry["module"]["url"])
         self.assertEqual("", entry["moduleUrl"])
         self.assertTrue(entry["downloadUrl"].endswith("storage-redirect-x-manager-v2.3.2-ci.8.apk"))
 
@@ -106,6 +106,7 @@ class UpdateManifestTest(unittest.TestCase):
         self.assertEqual("2.3.2-ci.8", entry["version"])
         self.assertEqual("2.3.2-ci.7", entry["app"]["version"])
         self.assertEqual("2.3.2-ci.8", entry["module"]["version"])
+        self.assertEqual("https://example/apk", entry["app"]["url"])
         self.assertEqual("", entry["downloadUrl"])
         self.assertTrue(entry["moduleUrl"].endswith("storage.redirect.x-v2.3.2-ci.8.zip"))
 

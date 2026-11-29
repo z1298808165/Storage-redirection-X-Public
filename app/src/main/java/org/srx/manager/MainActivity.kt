@@ -1182,10 +1182,10 @@ private fun SrxManagerApp(
             UpdateFoundDialog(
                 update = update,
                 onDismiss = viewModel::clearPendingUpdate,
-                onOpen = {
-                  val opened = openExternalUrl(context, update.release.htmlUrl)
+                onOpen = { url ->
+                  val opened = openExternalUrl(context, url)
                   if (!opened) toast = "未找到可用浏览器"
-                  viewModel.clearPendingUpdate()
+                  else if (url == update.release.htmlUrl) viewModel.clearPendingUpdate()
                 },
             )
           }
