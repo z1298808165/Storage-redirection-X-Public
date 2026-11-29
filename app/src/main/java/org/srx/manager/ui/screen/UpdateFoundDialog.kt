@@ -108,16 +108,10 @@ internal fun UpdateFoundDialog(
           }
         }
       }
-      FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        update.appUpdate
-            ?.downloadUrl
-            ?.takeIf { it.isNotBlank() }
-            ?.let { url -> GlassTextButton("下载 App", { onOpen(url) }) }
-        update.moduleUpdate
-            ?.downloadUrl
-            ?.takeIf { it.isNotBlank() }
-            ?.let { url -> GlassTextButton("下载模块", { onOpen(url) }) }
-      }
+      // 不再单独渲染"下载 App/下载模块"直链按钮：两个资产都在同一个 Release 页里，
+      // 底部"查看发布页"已经是唯一入口；这排按钮放在 FlowRow 里没有宽度约束，会被
+      // CircleShape 裁成瘪掉的小胶囊（2026-11-29 实机截图）。保留底部两个按钮即可，
+      // 无论只更新其中一个组件还是两个都更新。
       Row(
           modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
           horizontalArrangement = Arrangement.spacedBy(12.dp),
