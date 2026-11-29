@@ -12,8 +12,6 @@ pub mod elf_img;
 pub mod errno;
 #[path = "platform/fs.rs"]
 pub mod fs;
-#[path = "platform/fuse_bpf.rs"]
-pub mod fuse_bpf;
 #[path = "platform/gnu_debugdata.rs"]
 pub mod gnu_debugdata;
 #[path = "platform/host_beat.rs"]

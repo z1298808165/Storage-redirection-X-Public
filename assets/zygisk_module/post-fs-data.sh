@@ -11,12 +11,6 @@ CONFIG_DIR="$MODDIR/config"
 BOOT_PENDING_FILE="$MODDIR/.boot_pending"
 BOOT_OK_FILE="$MODDIR/.boot_ok"
 
-# 早期意图快照：这一阶段 vold 还没设 `ro.fuse.bpf.is_running`，只写属性链给出的意图，
-# 让"开机后最早启动的那个应用"也能按正确的服务方恢复自有私有目录（service 阶段再定型）。
-if [ -r "$MODDIR/fuse_bpf_state.sh" ]; then
-  . "$MODDIR/fuse_bpf_state.sh"
-  srx_write_fuse_bpf_state early
-fi
 BOOT_FAIL_COUNT_FILE="$MODDIR/.boot_fail_count"
 BOOT_MODULE_VERSION_FILE="$MODDIR/.boot_module_version"
 LOGS_CTX="u:object_r:shell_data_file:s0"
