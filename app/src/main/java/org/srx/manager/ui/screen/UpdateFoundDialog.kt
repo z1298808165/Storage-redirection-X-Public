@@ -42,6 +42,12 @@ import org.srx.manager.data.parseReleaseNoteSections
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+/**
+ * 更新弹窗：一次检查只产出一个 [UpdateAvailability]，所以这里天然只有一个弹窗。
+ *
+ * 只列出「确实有新版本」的组件（另一组件直接不显示）；每个组件带自己的下载按钮，
+ * 地址为空时不渲染按钮（清单里可能是上一版沿用的地址或空缺）。
+ */
 @Composable
 internal fun UpdateFoundDialog(
     update: UpdateAvailability,
