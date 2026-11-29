@@ -154,6 +154,17 @@ class ScenarioConsistencyTest(unittest.TestCase):
         cls.powershell = read(".github/tests/run-storage-redirect-scenarios.ps1")
         cls.android_wrapper = read(".github/tests/run-android-test-flow.sh")
 
+    def test_own_private_provider_follows_fuse_bpf_state(self) -> None:
+        """issue #22：自有私有目录的合法服务方随设备 fuse-bpf 状态而变。
+
+        fuse-bpf 开启时由 MediaProvider 的 FUSE 服务（mode 归一、跨进程同层页缓存）；
+        关闭时 vold 从 f2fs 直连 bind，且 MP 对经 FUSE 访问 app-private 的请求一律回
+        ENOENT。两侧判据都必须按状态分支，否则 bpf-off 设备上会把"平台自己的形态"判成失败。
+        """
+        self.assertIn("fuse_bpf", self.powershell)
+        self.assertIn("fuse_bpf", self.bash)
+        self.assertIn("backend-required-when-fuse-bpf-off", self.bash)
+
     def test_android_wrapper_preserves_prepare_scenario_scope(self) -> None:
         self.assertIn(
             'scenario_scope="${SRT_SCENARIOS_OVERRIDE:-${SRT_SCENARIOS:-}}"',

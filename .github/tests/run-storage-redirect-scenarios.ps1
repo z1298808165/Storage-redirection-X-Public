@@ -489,7 +489,7 @@ function Remove-ExcludedScenarios {
     $excluded = New-Object System.Collections.Generic.List[int]
     foreach ($part in @($excludeRaw -split "[,\s;]+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
         $value = 0
-        if (-not [int]::TryParse($part, [ref]$value) -or $value -lt 1 -or $value -gt 44) {
+        if (-not [int]::TryParse($part, [ref]$value) -or $value -lt 1 -or $value -gt 45) {
             throw "无效排除场景：$part"
         }
         $excluded.Add($value) | Out-Null
@@ -502,20 +502,20 @@ function Remove-ExcludedScenarios {
 function Get-ScenarioList {
     $requested = New-Object System.Collections.Generic.List[int]
     foreach ($scenario in $Scenarios) {
-        if ($scenario -lt 1 -or $scenario -gt 44) { throw "无效场景：$scenario" }
+        if ($scenario -lt 1 -or $scenario -gt 45) { throw "无效场景：$scenario" }
         $requested.Add($scenario) | Out-Null
     }
     if ($requested.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($env:SRT_SCENARIOS)) {
         $parts = @($env:SRT_SCENARIOS -split "[,\s;]+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         if ($parts.Count -eq 1 -and $parts[0] -eq "all") {
-            return @(Remove-ExcludedScenarios -ScenarioList @(1..44))
+            return @(Remove-ExcludedScenarios -ScenarioList @(1..45))
         }
         if ($parts -contains "all") {
             throw "all 选择器不能与其它场景号混用"
         }
         foreach ($part in $parts) {
             $scenario = [int]$part
-            if ($scenario -lt 1 -or $scenario -gt 44) { throw "无效场景：$scenario" }
+            if ($scenario -lt 1 -or $scenario -gt 45) { throw "无效场景：$scenario" }
             $requested.Add($scenario) | Out-Null
         }
     }
@@ -524,7 +524,7 @@ function Get-ScenarioList {
     }
 
     # 默认范围与显式 all 使用同一完整范围，避免手写清单漏掉新增场景。
-    @(Remove-ExcludedScenarios -ScenarioList @(1..44))
+    @(Remove-ExcludedScenarios -ScenarioList @(1..45))
 }
 
 function Apply-ScenarioConfig {
@@ -534,7 +534,7 @@ function Apply-ScenarioConfig {
     Clear-ProviderSandboxConfig
     switch ($Scenario) {
         1 { Invoke-Su "rm -f '$Config'" | Out-Null }
-        { $_ -in @(2, 29, 30, 34) } { Write-DeviceConfig '{"users":{"0":{"enabled":true}}}' }
+        { $_ -in @(2, 29, 30, 34, 45) } { Write-DeviceConfig '{"users":{"0":{"enabled":true}}}' }
         3 { Write-DeviceConfig '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe":"Download/Test"}}}}' }
         4 { Write-DeviceConfig '{"users":{"0":{"enabled":true,"allowed_real_paths":["Download"],"path_mappings":{"Download/SrtProbe":"Download/Test"}}}}' }
         5 { Write-DeviceConfig '{"users":{"0":{"enabled":true,"allowed_real_paths":["Download"]}}}' }
@@ -1179,6 +1179,30 @@ function Get-SuValue {
     (@(Invoke-Su $Command) | Select-Object -Last 1) -replace '\s', ''
 }
 
+# `fuse-bpf` 实际启用状态：与 `src/platform/fuse_bpf.rs` 同一公式（AOSP `FuseDaemon::Start`）——
+# 意图（属性链）∧ prog 可取。它决定 `Android/{data,obb}/<pkg>` 在**本设备**上的合法服务方：
+#   on  → MediaProvider 的 FUSE（mode 归一 0664、跨进程同层页缓存）
+#   off → vold 从 f2fs 直连 bind，而 MP 的 `is_app_accessible_path` 会对经 FUSE 访问
+#         app-private 的请求一律回 ENOENT（连属主也拒，公开 issue #22）
+function Get-FuseBpfStateForOwnPrivate {
+    $intent = ""
+    foreach ($prop in @("ro.fuse.bpf.is_running", "persist.sys.fuse.bpf.override", "ro.fuse.bpf.enabled")) {
+        $value = Get-SuValue "getprop $prop 2>/dev/null"
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            $intent = if ($value -in @("1", "true", "TRUE", "yes", "YES")) { "on" } else { "off" }
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($intent)) {
+        $feature = Get-SuValue "cat /sys/fs/fuse/features/fuse_bpf 2>/dev/null"
+        $intent = if ($feature -eq "supported") { "on" } else { "off" }
+    }
+    if ($intent -eq "off") { return "off" }
+    $prog = Get-SuValue "test -e /sys/fs/bpf/prog_fuseMedia_fuse_media && echo pinned || echo absent"
+    if ($prog -eq "pinned") { return "on" }
+    return "off"
+}
+
 # 回归守卫（2026-11-12 真机事故后的固化断言）：自有私有目录 `Android/{data,media,obb}/<pkg>`
 # 的恢复源必须是**系统存储视图**（MediaProvider 的 FUSE），不能退化成 f2fs 直连后端。
 #
@@ -1215,10 +1239,25 @@ function Require-OwnPrivateSystemViewIdentity {
         $systemDev = ""
     }
     $ok = $true
-    if ($appDev -eq $backendDev) {
-        # 主判据：可见目录直接落在 f2fs 后端上 = 恢复源退化成直连 bind。这条不受挂载传播影响
-        # （真机自证：在应用命名空间里手工 bind 后端会把 init 侧的参照一起改掉，只有比后端
-        # 设备号才抓得住）。
+    $fuseBpf = Get-FuseBpfStateForOwnPrivate
+    $isMedia = $VisiblePath -like "*/Android/media/*"
+    Write-Host "  - own_private_fuse_bpf label=$Label state=$fuseBpf media=$isMedia path=$VisiblePath"
+    if ($fuseBpf -eq "off" -and -not $isMedia) {
+        # `fuse-bpf` 关闭的设备上，平台自己就是从 f2fs 直连 bind 的（AOSP 注释：emulated
+        # storage 用 bind 挂载 app-private 目录，本就不该经 FUSE 访问），MP 对这类路径一律
+        # 回 ENOENT。此时 data/obb **必须**落在后端——落在 MP 视图才是错（应用读不到）。
+        # media 不在此列：它仍由 MP 服务，见下面的分支。
+        if ($appDev -ne $backendDev) {
+            $script:Failures.Add("$Scenario/$Label own private dir must be served by f2fs backend when fuse-bpf is off app_dev=$appDev backend_dev=${backendDev}: $VisiblePath")
+            @(Invoke-Su "grep -E ' $VisiblePath ' /proc/$appPid/mountinfo 2>/dev/null || true") | ForEach-Object { Write-Host "  mount: $_" }
+            $ok = $false
+        } else {
+            Write-Host "  - own_private_backend_view label=$Label dev=$appDev path=$VisiblePath"
+        }
+    } elseif ($appDev -eq $backendDev) {
+        # fuse-bpf 开启（或 media 子树）：可见目录直接落在 f2fs 后端 = 恢复源退化成直连 bind。
+        # 这条不受挂载传播影响（真机自证：在应用命名空间里手工 bind 后端会把 init 侧的参照
+        # 一起改掉，只有比后端设备号才抓得住）。
         $script:Failures.Add("$Scenario/$Label own private dir served by f2fs backend app_dev=$appDev backend_dev=${backendDev}: $VisiblePath")
         @(Invoke-Su "grep -E ' $VisiblePath ' /proc/$appPid/mountinfo 2>/dev/null || true") | ForEach-Object { Write-Host "  mount: $_" }
         $ok = $false
@@ -2499,6 +2538,7 @@ function Get-ScenarioTitle {
         42 { "file mutation, metadata and symlink semantics across sandbox, allow, mapping and prefix sibling" }
         43 { "storage root listing matches system view entry by entry; mediaprovider internal dirs hidden and no dot entries" }
         44 { "monitor-captured app: after another app's rule change the app is attached to the module view and its root listing still matches the system view" }
+        45 { "own private dirs stay usable when mediaprovider runs without fuse-bpf" }
     }
 }
 
@@ -2531,6 +2571,47 @@ function Invoke-OwnPrivateWriteCase {
         Clear-Results
     }
     return $false
+}
+
+function Invoke-OwnPrivateNonBpfScenario {
+    param([int]$Scenario)
+    # issue #22 的触发态是「MediaProvider 的 FuseDaemon 没有在用 BPF」：此时 MP 会对经 FUSE
+    # 访问 app-private 路径的请求一律回 ENOENT（AOSP `is_app_accessible_path`，连属主也拒），
+    # 自有私有目录只能由 vold 的 f2fs bind 服务。
+    #
+    # 怎么在不重启设备的前提下构造：只改 `persist.sys.fuse.bpf.override` **不够** —— 真机上
+    # vold 在开机时已把 `ro.fuse.bpf.is_running` 设成 true，而 AOSP 的属性链以它优先，MP 与
+    # 我们的状态判定都会继续认为是开启态（本会话实测：改 persist 后重启 MP 仍打印
+    # `fuse-bpf is enabled because of property ro.fuse.bpf.is_running`）。
+    # 可行的运行时手段是让第二步失败：AOSP `FuseDaemon::Start()` 在 `retrieveProgram()` 拿不到
+    # `/sys/fs/bpf/prog_fuseMedia_fuse_media` 时会把 bpf_enabled 降级为 false。
+    #
+    # **副作用**：该 pinned program 由开机流程创建，删除后无法在运行期恢复，设备会停留在
+    # 非 bpf 形态直到下次重启。因此本场景必须排在矩阵最后，且跑完要安排一次重启
+    # （CI 每个 job 都是全新模拟器，不受影响）。
+    $sdkText = (@(Invoke-Adb @("shell", "getprop", "ro.build.version.sdk")) | Select-Object -First 1).Trim()
+    $sdk = 0
+    if ([int]::TryParse($sdkText, [ref]$sdk) -and ($sdk -le 34 -or $sdk -ge 37)) {
+        Write-Host "  - scenario-$Scenario/own-private-non-bpf skipped sdk=$sdk (MediaProvider restart unsupported)"
+        return $true
+    }
+    $ok = $false
+    try {
+        Invoke-Su "rm -f /sys/fs/bpf/prog_fuseMedia_fuse_media" | Out-Null
+        Restart-MediaProvider
+        Start-Sleep -Seconds 6
+        if (-not (Restart-App "scenario-$Scenario/non-bpf")) { return $false }
+        $state = Get-FuseBpfStateForOwnPrivate
+        Write-Host "  - scenario-$Scenario/fuse_bpf state=$state (prog removed)"
+        if ($state -ne "off") {
+            $script:Failures.Add("scenario-$Scenario 未能把设备切到非 fuse-bpf 形态（state=$state）：pinned prog 可能被重新创建")
+            return $false
+        }
+        $ok = Invoke-OwnPrivateDirectoriesScenario $Scenario
+    } finally {
+        Write-Warning "scenario-$Scenario 移除了 fuse-bpf 的 pinned program：设备将停留在此形态直到重启（CI job 内不影响后续任务，本地需手动重启）"
+    }
+    $ok
 }
 
 function Invoke-OwnPrivateDirectoriesScenario {
@@ -4532,6 +4613,7 @@ function Invoke-Scenario {
         42 { Invoke-ScenarioChecks $Scenario @({ Invoke-FileMutationLifecycleScenario $Scenario }, { Invoke-FileMutationMetadataScenario $Scenario }) }
         43 { Invoke-StorageRootViewParityScenario $Scenario }
         44 { Invoke-MonitorCaptureRootViewScenario $Scenario }
+        45 { Invoke-OwnPrivateNonBpfScenario $Scenario }
         default { Invoke-StandardScenario $Scenario }
     }
     $ok = ($scenarioOk -is [bool] -and $scenarioOk) -and $ok

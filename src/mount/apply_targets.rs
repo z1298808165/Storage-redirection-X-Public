@@ -198,6 +198,45 @@ pub(super) fn mountinfo_device_for_target(content: &str, target: &str) -> Option
     matched
 }
 
+/// 返回**覆盖** `path` 的那一层挂载在文件系统内的 root（最长 target 前缀命中）。
+///
+/// 与 [`mountinfo_device_for_target`] 的区别：那个只认精确挂载点，这里要回答
+/// 「这个路径当前由哪一层挂载服务、那层的 root 是什么」，用于区分「平台把
+/// `Android/data` 从后端 bind 过来」与「只是走存储根 FUSE 视图」——两者的
+/// target 相同、root 完全不同（`/media/<u>/Android/data` vs `/`）。
+pub(super) fn mountinfo_covering_root(content: &str, path: &str) -> Option<String> {
+    let normalized_path = paths::normalize(path);
+    // 先挑"最深 target"（覆盖该路径的那一层挂载点），再在同一挂载点上按**父链**取栈顶。
+    // 不能用文件序或 mount_id 判叠层顺序：`mountinfo.rs` 文档记录过真机 id 倒挂
+    // （scoped FUSE 层 id=233 小于其下屏障层 id=10034），那时文件序与叠放顺序相反。
+    let mut deepest = 0usize;
+    let mut stack: Vec<(u64, u64, String)> = Vec::new();
+    for line in content.lines() {
+        let Some(entry) = mountinfo::parse_entry(line) else {
+            continue;
+        };
+        let target = paths::normalize(&mountinfo::unescape_field(entry.target));
+        if target.is_empty() || !paths::is_same_or_child(&normalized_path, &target) {
+            continue;
+        }
+        match target.len().cmp(&deepest) {
+            std::cmp::Ordering::Less => continue,
+            std::cmp::Ordering::Greater => {
+                deepest = target.len();
+                stack.clear();
+            }
+            std::cmp::Ordering::Equal => {}
+        }
+        stack.push((
+            entry.mount_id,
+            entry.parent_mount_id,
+            mountinfo::unescape_field(entry.root),
+        ));
+    }
+    mountinfo::topmost_by_stack(&stack, |entry| entry.0, |entry| entry.1)
+        .map(|entry| entry.2.clone())
+}
+
 /// 只判断挂载点是否存在，命中首个匹配即返回，不解析也不分配 root 字段。
 pub(super) fn mountinfo_has_target(content: &str, target: &str) -> bool {
     let normalized_target = paths::normalize(target);

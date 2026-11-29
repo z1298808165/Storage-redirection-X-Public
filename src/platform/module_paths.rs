@@ -4,6 +4,8 @@ pub const MODULE_DIR: &str = "/data/adb/modules/storage.redirect.x";
 pub const DAEMON_BIN_FILE: &str = "/data/adb/modules/storage.redirect.x/bin/srx_daemon";
 /// Companion 软重启自恢复的并发互斥锁，与 daemon 长持有的实例锁分开。
 pub const DAEMON_RESPAWN_LOCK_FILE: &str = "/data/adb/storage.redirect.x/.srx_daemon_respawn.lock";
+/// `fuse-bpf` 实际启用状态（开机/首次判定写入，0644 供伴生进程读取）。
+pub const FUSE_BPF_STATE_FILE: &str = "/data/adb/modules/storage.redirect.x/logs/.fuse_bpf_state";
 pub const MOUNT_STATE_DIR: &str = "/data/adb/modules/storage.redirect.x/tmp/mount_state";
 pub const MOUNT_INTENT_DIR: &str = "/data/adb/modules/storage.redirect.x/tmp/mount_intent";
 pub const REAL_STORAGE_TMP_DIR: &str = "/data/adb/modules/storage.redirect.x/tmp/real_storage";

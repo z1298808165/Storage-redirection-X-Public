@@ -257,6 +257,28 @@ pub fn doctor_report(args: &[String]) -> i32 {
         print_cross_layer_snapshot(package_name, path);
     }
 
+    // fuse-bpf 状态决定 `Android/{data,obb}/<pkg>` 的服务方：on → MediaProvider FUSE；
+    // off → vold 的 f2fs bind（MP 对经 FUSE 的 app-private 访问一律回 ENOENT）。把这条
+    // 判定与依据一并打出来，真机排障就不必再猜"这台该走哪条路"。
+    let fuse_bpf = crate::platform::fuse_bpf::current();
+    println!(
+        "fuse_bpf state={} intent={} source={} prog={} boot={} serves={}",
+        fuse_bpf.state.as_str(),
+        fuse_bpf.intent.as_str(),
+        fuse_bpf.source,
+        if fuse_bpf.prog_pinned {
+            "pinned"
+        } else {
+            "absent"
+        },
+        fuse_bpf.boot_id,
+        if fuse_bpf.serves_backend() {
+            "backend-f2fs"
+        } else {
+            "mediaprovider-fuse"
+        }
+    );
+
     let ledgers: Vec<MountLedger> = match package_name {
         Some(package_name) => mount_identity::list_ledgers()
             .into_iter()

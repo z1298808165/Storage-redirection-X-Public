@@ -118,7 +118,7 @@ COLLECTOR_STATUS_LOG_FILE="$LOGS_DIR/collector_status.log"
 DEBUG_COLLECTORS_STATE_FILE="$LOGS_DIR/.debug_collectors_state"
 MEDIA_STATE_LAST_PID_FILE="$LOGS_DIR/.media_state_last_pid"
 MEDIA_STATE_DETAIL_TS_FILE="$LOGS_DIR/.media_state_detail_ts"
-SERVICE_PARTS="common.sh log_collectors.sh config_events.sh media_state.sh app_status.sh debug_collectors.sh boot.sh"
+SERVICE_PARTS="common.sh log_collectors.sh config_events.sh media_state.sh app_status.sh debug_collectors.sh fuse_bpf_state.sh boot.sh"
 
 for service_name in $SERVICE_PARTS; do
   service_part="$SERVICE_DIR/$service_name"

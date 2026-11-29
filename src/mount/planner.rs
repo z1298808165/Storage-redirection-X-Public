@@ -837,7 +837,9 @@ impl MountPlanner {
     ///   `bind via fds: target open failed … errno=13 app_uid=10284` 的成因。
     ///
     /// 只切 fsuid 与组：挂载权限仍由 euid=0 的 capability 保证，`mount(2)`/`move_mount(2)` 不受影响。
-    fn with_app_credentials<T>(&self, action: impl FnOnce() -> T) -> T {
+    /// `pub(super)`：`mount::apply` 的自有私有目录自检要用同一套「以应用凭据访问」语义，
+    /// 否则探测结果与 `bind_mount_via_fds` 的实际行为不一致。
+    pub(super) fn with_app_credentials<T>(&self, action: impl FnOnce() -> T) -> T {
         // SAFETY: getgroups 只读取当前进程的补充组。
         let mut previous = [0 as libc::gid_t; 64];
         let previous_count =
@@ -1313,7 +1315,13 @@ impl MountPlanner {
         false
     }
 
-    fn record_mounted_target(&self, target: &str) {
+    /// 登记一个已经落地的挂载目标（清理与 mount_state 的唯一账本）。
+    ///
+    /// `pub(super)` 是因为除了 bind 系列调用点之外，`mount::apply` 里用
+    /// `open_tree` + `move_mount` 直接附着的恢复层也必须走同一份账本：漏登记时
+    /// `take_mounted_targets` 交不出这个目标，重载/关闭只会摘掉 record 里有的层，
+    /// 而这层会以「对象已失效」的形态留在应用命名空间里（cleanup 仍报已清理）。
+    pub(super) fn record_mounted_target(&self, target: &str) {
         if target.is_empty() {
             return;
         }
