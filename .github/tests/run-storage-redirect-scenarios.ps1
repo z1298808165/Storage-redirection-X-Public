@@ -502,20 +502,20 @@ function Remove-ExcludedScenarios {
 function Get-ScenarioList {
     $requested = New-Object System.Collections.Generic.List[int]
     foreach ($scenario in $Scenarios) {
-        if ($scenario -lt 1 -or $scenario -gt 45) { throw "无效场景：$scenario" }
+        if ($scenario -lt 1 -or $scenario -gt 44) { throw "无效场景：$scenario" }
         $requested.Add($scenario) | Out-Null
     }
     if ($requested.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($env:SRT_SCENARIOS)) {
         $parts = @($env:SRT_SCENARIOS -split "[,\s;]+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         if ($parts.Count -eq 1 -and $parts[0] -eq "all") {
-            return @(Remove-ExcludedScenarios -ScenarioList @(1..45))
+            return @(Remove-ExcludedScenarios -ScenarioList @(1..44))
         }
         if ($parts -contains "all") {
             throw "all 选择器不能与其它场景号混用"
         }
         foreach ($part in $parts) {
             $scenario = [int]$part
-            if ($scenario -lt 1 -or $scenario -gt 45) { throw "无效场景：$scenario" }
+            if ($scenario -lt 1 -or $scenario -gt 44) { throw "无效场景：$scenario" }
             $requested.Add($scenario) | Out-Null
         }
     }
@@ -524,7 +524,7 @@ function Get-ScenarioList {
     }
 
     # 默认范围与显式 all 使用同一完整范围，避免手写清单漏掉新增场景。
-    @(Remove-ExcludedScenarios -ScenarioList @(1..45))
+    @(Remove-ExcludedScenarios -ScenarioList @(1..44))
 }
 
 function Apply-ScenarioConfig {
@@ -1179,50 +1179,25 @@ function Get-SuValue {
     (@(Invoke-Su $Command) | Select-Object -Last 1) -replace '\s', ''
 }
 
-# `fuse-bpf` 实际启用状态：与 `src/platform/fuse_bpf.rs` 同一公式（AOSP `FuseDaemon::Start`）——
-# 意图（属性链）∧ prog 可取。它决定 `Android/{data,obb}/<pkg>` 在**本设备**上的合法服务方：
-#   on  → MediaProvider 的 FUSE（mode 归一 0664、跨进程同层页缓存）
-#   off → vold 从 f2fs 直连 bind，而 MP 的 `is_app_accessible_path` 会对经 FUSE 访问
-#         app-private 的请求一律回 ENOENT（连属主也拒，公开 issue #22）
-function Get-FuseBpfStateForOwnPrivate {
-    $intent = ""
-    foreach ($prop in @("ro.fuse.bpf.is_running", "persist.sys.fuse.bpf.override", "ro.fuse.bpf.enabled")) {
-        $value = Get-SuValue "getprop $prop 2>/dev/null"
-        if (-not [string]::IsNullOrWhiteSpace($value)) {
-            $intent = if ($value -in @("1", "true", "TRUE", "yes", "YES")) { "on" } else { "off" }
-            break
-        }
-    }
-    if ([string]::IsNullOrWhiteSpace($intent)) {
-        $feature = Get-SuValue "cat /sys/fs/fuse/features/fuse_bpf 2>/dev/null"
-        $intent = if ($feature -eq "supported") { "on" } else { "off" }
-    }
-    if ($intent -eq "off") { return "off" }
-    $prog = Get-SuValue "test -e /sys/fs/bpf/prog_fuseMedia_fuse_media && echo pinned || echo absent"
-    if ($prog -eq "pinned") { return "on" }
-    return "off"
-}
-
-# 回归守卫（2026-11-12 真机事故后的固化断言）：自有私有目录 `Android/{data,media,obb}/<pkg>`
-# 的恢复源必须是**系统存储视图**（MediaProvider 的 FUSE），不能退化成 f2fs 直连后端。
+# 恢复源守卫：自有私有目录的恢复源是固定的，不再按设备形态分流——
+#   `Android/{data,obb}/<pkg>` → f2fs 后端直连（应用自己的原生落点）
+#   `Android/media/<pkg>`     → MediaProvider FUSE 视图（跨进程 SQLite 同层页缓存）
 #
-# 为什么必须单独断言：恢复源错层时目录内容仍落在同一份后端，"文件写进去了/沙盒没有残留"
-# 这类断言**全部照过**——数据不分叉，分叉的是**服务方**与因此失效的 mode 归一。真实伤害是：
-# 应用在该目录新建的 SQLite 边车按自身 umask 落 `0600`，MP 用自身身份（附加组 media_rw /
-# ext_data_rw、`CapEff: 0`）打不开，跨进程读同一份库的一方 `SQLITE_CANTOPEN`（真机
-# 2026-11-12：恢复源误取 `/mnt/pass_through/...`，管理器一次冷启 16 条）。
+# 为什么必须单独断言：恢复源错层时目录内容仍落在同一份后端，"文件写进去了 / 沙盒没有残留"
+# 这类断言全部照过——数据不分叉，分叉的是**服务方**。两种错法的真实伤害不同：
+# - data/obb 落到 MP 视图：`!fuse->bpf` 的设备上 MP 对 app-private 一律 ENOENT（连属主
+#   也拒），应用 `create_directories` 直接失败（公开 issue #22）；
+# - media 落到 f2fs 直连：应用按 umask 落的 owner-only 边车 MP 打不开（它用自身身份、
+#   附加组 media_rw/ext_data_rw、CapEff=0 打开下层），跨进程读同一份库的一方
+#   SQLITE_CANTOPEN（真机 2026-11-12：一次冷启 16 条）。
 #
-# 判据自校准，不写死设备号：
-# - 应用侧 `/proc/<pid>/root<path>` 与 init 命名空间 `/proc/1/root<path>` 的超级块设备号；
-#   模块从不挂载 init 命名空间，那里的同一路径恒为系统视图；
-# - f2fs 后端口令取 `/data/media/0` 的设备号，用来识别"被判据误当成系统视图"的直连 bind。
-# 于是：可见目录**不能**等于 f2fs 后端；而当 init 那边确实是系统视图（≠ f2fs）时，应用侧
-# 必须与它同一个 dev——这正是"恢复源取自系统视图"的机器可判定形式。
-function Require-OwnPrivateSystemViewIdentity {
+# 判据自校准，不写死设备号：f2fs 后端口令取 `/data/media/0` 的设备号；系统视图取
+# `/proc/1/root<path>`（模块从不挂载 init 命名空间，那里恒为系统视图）。
+function Require-OwnPrivateRestoreSource {
     param([string]$Scenario, [string]$Label, [string]$VisiblePath, [string]$CreatedFile)
     $appPid = Get-AppPid
     if ([string]::IsNullOrWhiteSpace($appPid)) {
-        $script:Failures.Add("$Scenario/$Label app process missing while checking own private view identity")
+        $script:Failures.Add("$Scenario/$Label app process missing while checking own private restore source")
         return $false
     }
     $appDev = Get-SuValue "stat -c %d '/proc/$appPid/root$VisiblePath' 2>/dev/null"
@@ -1232,42 +1207,32 @@ function Require-OwnPrivateSystemViewIdentity {
         $script:Failures.Add("$Scenario/$Label own private dir unreadable from app namespace: $VisiblePath")
         return $false
     }
-    if ([string]::IsNullOrWhiteSpace($systemDev) -or [string]::IsNullOrWhiteSpace($backendDev)) {
-        # 部分版本自有私有目录是独立卷（Android 13 的 Android/data|obb），init 命名空间里
-        # 没有同名路径，判据在这里取不到数：留一条可检索的跳过标记，不伪造结论。
-        Write-Host "  - own_private_view_identity_skipped label=$Label system='$systemDev' backend='$backendDev' path=$VisiblePath"
-        $systemDev = ""
+    if ([string]::IsNullOrWhiteSpace($backendDev)) {
+        # 取不到后端设备号就无法区分"后端直连"与"系统视图"，留可检索标记，不伪造结论。
+        Write-Host "  - own_private_restore_source_skipped label=$Label backend='$backendDev' path=$VisiblePath"
+        return $true
     }
-    $ok = $true
-    $fuseBpf = Get-FuseBpfStateForOwnPrivate
     $isMedia = $VisiblePath -like "*/Android/media/*"
-    Write-Host "  - own_private_fuse_bpf label=$Label state=$fuseBpf media=$isMedia path=$VisiblePath"
-    if ($fuseBpf -eq "off" -and -not $isMedia) {
-        # `fuse-bpf` 关闭的设备上，平台自己就是从 f2fs 直连 bind 的（AOSP 注释：emulated
-        # storage 用 bind 挂载 app-private 目录，本就不该经 FUSE 访问），MP 对这类路径一律
-        # 回 ENOENT。此时 data/obb **必须**落在后端——落在 MP 视图才是错（应用读不到）。
-        # media 不在此列：它仍由 MP 服务，见下面的分支。
+    $ok = $true
+    if ($isMedia) {
+        if ($appDev -eq $backendDev) {
+            $script:Failures.Add("$Scenario/$Label media subtree must stay on MediaProvider view app_dev=$appDev backend_dev=${backendDev}: $VisiblePath")
+            @(Invoke-Su "grep -E ' $VisiblePath ' /proc/$appPid/mountinfo 2>/dev/null || true") | ForEach-Object { Write-Host "  mount: $_" }
+            $ok = $false
+        } elseif (-not [string]::IsNullOrWhiteSpace($systemDev) -and $systemDev -ne $backendDev -and $appDev -ne $systemDev) {
+            $script:Failures.Add("$Scenario/$Label media subtree not on the system view app_dev=$appDev system_dev=${systemDev}: $VisiblePath")
+            @(Invoke-Su "grep -E ' $VisiblePath ' /proc/$appPid/mountinfo 2>/dev/null || true") | ForEach-Object { Write-Host "  mount: $_" }
+            $ok = $false
+        } else {
+            Write-Host "  - own_private_media_provider_view label=$Label dev=$appDev path=$VisiblePath"
+        }
+    } else {
         if ($appDev -ne $backendDev) {
-            $script:Failures.Add("$Scenario/$Label own private dir must be served by f2fs backend when fuse-bpf is off app_dev=$appDev backend_dev=${backendDev}: $VisiblePath")
+            $script:Failures.Add("$Scenario/$Label own private dir must be served by f2fs backend app_dev=$appDev backend_dev=${backendDev}: $VisiblePath")
             @(Invoke-Su "grep -E ' $VisiblePath ' /proc/$appPid/mountinfo 2>/dev/null || true") | ForEach-Object { Write-Host "  mount: $_" }
             $ok = $false
         } else {
             Write-Host "  - own_private_backend_view label=$Label dev=$appDev path=$VisiblePath"
-        }
-    } elseif ($appDev -eq $backendDev) {
-        # fuse-bpf 开启（或 media 子树）：可见目录直接落在 f2fs 后端 = 恢复源退化成直连 bind。
-        # 这条不受挂载传播影响（真机自证：在应用命名空间里手工 bind 后端会把 init 侧的参照
-        # 一起改掉，只有比后端设备号才抓得住）。
-        $script:Failures.Add("$Scenario/$Label own private dir served by f2fs backend app_dev=$appDev backend_dev=${backendDev}: $VisiblePath")
-        @(Invoke-Su "grep -E ' $VisiblePath ' /proc/$appPid/mountinfo 2>/dev/null || true") | ForEach-Object { Write-Host "  mount: $_" }
-        $ok = $false
-    } elseif (-not [string]::IsNullOrWhiteSpace($systemDev)) {
-        if ($systemDev -ne $backendDev -and $appDev -ne $systemDev) {
-            $script:Failures.Add("$Scenario/$Label own private dir not on the same system view app_dev=$appDev system_dev=${systemDev}: $VisiblePath")
-            @(Invoke-Su "grep -E ' $VisiblePath ' /proc/$appPid/mountinfo 2>/dev/null || true") | ForEach-Object { Write-Host "  mount: $_" }
-            $ok = $false
-        } else {
-            Write-Host "  - own_private_system_view label=$Label dev=$appDev path=$VisiblePath"
         }
     }
     if (-not [string]::IsNullOrWhiteSpace($CreatedFile)) {
@@ -1275,21 +1240,22 @@ function Require-OwnPrivateSystemViewIdentity {
         if ([string]::IsNullOrWhiteSpace($mode) -or $mode -notmatch '^[0-7]{3,4}$') {
             $script:Failures.Add("$Scenario/$Label own private file mode unreadable '$mode': $CreatedFile")
             $ok = $false
-        } else {
-            # 系统视图（MP）写入会把 mode 归一到 0664；绕过 MP 的 f2fs 写入按调用方 umask
-            # 落 0600 —— 组位全 0 就是错层签名，也正是跨进程 SQLITE_CANTOPEN 的成因。
+        } elseif ($isMedia) {
+            # media 走 MP：mode 被归一到 0664，组位全 0 就是错层签名（SQLITE_CANTOPEN 的成因）。
             $perm = [Convert]::ToInt32($mode, 8)
             if (($perm -band 0x38) -eq 0) {
-                $script:Failures.Add("$Scenario/$Label own private file is owner-only mode=$mode (expected group bits, MP normalises to 0664): $CreatedFile")
+                $script:Failures.Add("$Scenario/$Label own private media file is owner-only mode=$mode (MP normalises to 0664): $CreatedFile")
                 $ok = $false
             } else {
-                Write-Host "  - own_private_system_view_mode label=$Label mode=$mode path=$CreatedFile"
+                Write-Host "  - own_private_media_view_mode label=$Label mode=$mode path=$CreatedFile"
             }
+        } else {
+            # data/obb 直连后端：mode 由应用自己的 umask 决定（实测 0664/0660），只记录不判定。
+            Write-Host "  - own_private_backend_mode label=$Label mode=$mode path=$CreatedFile"
         }
     }
     $ok
 }
-
 function Test-PublicDirectoryOwner {
     param([string]$Scenario, [string]$Label, [string]$Path)
     $actual = ""
@@ -1695,7 +1661,11 @@ function Restart-MediaProvider {
 
     Invoke-Adb @("shell", "am", "force-stop", "com.android.providers.media.module") | Out-Null
     Invoke-Adb @("shell", "am", "force-stop", "com.google.android.providers.media.module") | Out-Null
-    Invoke-Su "pkill -f com.android.providers.media.module 2>/dev/null || true; pkill -f com.google.android.providers.media.module 2>/dev/null || true" | Out-Null
+    # 不能用 `pkill -f <包名>`：pattern 会命中**这条命令自己的命令行**（它把包名写在
+    # `su -c '…'` 里），pkill 于是先杀掉自己所在的 shell → SIGTERM=143，后面的
+    # `|| true` 根本没机会执行。收尾步骤 `media_provider` 长期报 `error=exit=143`
+    # 就是这个自杀（2026-11-29 复现：`echo` 都不执行、adb 直接返回 143）。
+    Invoke-Su 'for name in com.android.providers.media.module com.google.android.providers.media.module; do pids=$(pidof $name); [ -n "$pids" ] && kill $pids 2>/dev/null; done; true' | Out-Null
     Start-Sleep -Seconds 2
 }
 
@@ -2538,7 +2508,6 @@ function Get-ScenarioTitle {
         42 { "file mutation, metadata and symlink semantics across sandbox, allow, mapping and prefix sibling" }
         43 { "storage root listing matches system view entry by entry; mediaprovider internal dirs hidden and no dot entries" }
         44 { "monitor-captured app: after another app's rule change the app is attached to the module view and its root listing still matches the system view" }
-        45 { "own private dirs stay usable when mediaprovider runs without fuse-bpf" }
     }
 }
 
@@ -2573,61 +2542,29 @@ function Invoke-OwnPrivateWriteCase {
     return $false
 }
 
-function Invoke-OwnPrivateNonBpfScenario {
-    param([int]$Scenario)
-    # issue #22 的触发态是「MediaProvider 的 FuseDaemon 没有在用 BPF」：此时 MP 会对经 FUSE
-    # 访问 app-private 路径的请求一律回 ENOENT（AOSP `is_app_accessible_path`，连属主也拒），
-    # 自有私有目录只能由 vold 的 f2fs bind 服务。
-    #
-    # 怎么在不重启设备的前提下构造：只改 `persist.sys.fuse.bpf.override` **不够** —— 真机上
-    # vold 在开机时已把 `ro.fuse.bpf.is_running` 设成 true，而 AOSP 的属性链以它优先，MP 与
-    # 我们的状态判定都会继续认为是开启态（本会话实测：改 persist 后重启 MP 仍打印
-    # `fuse-bpf is enabled because of property ro.fuse.bpf.is_running`）。
-    # 可行的运行时手段是让第二步失败：AOSP `FuseDaemon::Start()` 在 `retrieveProgram()` 拿不到
-    # `/sys/fs/bpf/prog_fuseMedia_fuse_media` 时会把 bpf_enabled 降级为 false。
-    #
-    # **副作用**：该 pinned program 由开机流程创建，删除后无法在运行期恢复，设备会停留在
-    # 非 bpf 形态直到下次重启。因此本场景必须排在矩阵最后，且跑完要安排一次重启
-    # （CI 每个 job 都是全新模拟器，不受影响）。
-    $sdkText = (@(Invoke-Adb @("shell", "getprop", "ro.build.version.sdk")) | Select-Object -First 1).Trim()
-    $sdk = 0
-    if ([int]::TryParse($sdkText, [ref]$sdk) -and ($sdk -le 34 -or $sdk -ge 37)) {
-        Write-Host "  - scenario-$Scenario/own-private-non-bpf skipped sdk=$sdk (MediaProvider restart unsupported)"
-        return $true
-    }
-    $previousOverride = Get-SuValue "getprop persist.sys.fuse.bpf.override"
-    $ok = $false
-    try {
-        # 两条手段一起上：属性覆盖（ro 未设置的设备生效）与删除 pinned program（ro 已固定时生效）。
-        Invoke-Su "setprop persist.sys.fuse.bpf.override false" | Out-Null
-        Invoke-Su "rm -f /sys/fs/bpf/prog_fuseMedia_fuse_media" | Out-Null
-        Restart-MediaProvider
-        Start-Sleep -Seconds 6
-        if (-not (Restart-App "scenario-$Scenario/non-bpf")) { return $false }
-        $state = Get-FuseBpfStateForOwnPrivate
-        Write-Host "  - scenario-$Scenario/fuse_bpf state=$state (prog removed + override false)"
-        if ($state -ne "off") {
-            # 构造不出目标形态 = 该镜像不支持（部分 AOSP/APEX 镜像会在 MP 重启时重新 pinned 程序）。
-            # 这是"环境做不到"，不是"修复不成立"：跳过并留可检索标记，不判红。
-            Write-Host "  - scenario-$Scenario/skipped reason=cannot-construct-non-bpf state=$state"
-            Write-Warning "scenario-$Scenario 跳过：该镜像无法构造非 fuse-bpf 形态（state=$state）"
-            return $true
-        }
-        $ok = Invoke-OwnPrivateDirectoriesScenario $Scenario
-    } finally {
-        if ([string]::IsNullOrWhiteSpace($previousOverride)) {
-            Invoke-Su "setprop persist.sys.fuse.bpf.override true" | Out-Null
-        } else {
-            Invoke-Su "setprop persist.sys.fuse.bpf.override '$previousOverride'" | Out-Null
-        }
-        Write-Warning "scenario-$Scenario 删除了 fuse-bpf 的 pinned program：设备将停留在非 bpf 形态直到重启（CI job 内不影响后续任务，本地需手动重启）"
-    }
-    $ok
-}
-
 function Invoke-OwnPrivateDirectoriesScenario {
     param([int]$Scenario)
     $labels = @("data", "media", "obb")
+    # A2 守卫：应用按 umask 077 落的 owner-only SQLite 边车，挂载时必须被补上组位
+    # （属主位镜像到组位）。否则跨 uid 的一方经 MediaProvider 打开它会 EACCES
+    # （MP 用自身身份 + 附加组 media_rw/ext_data_rw、CapEff=0）→ SQLITE_CANTOPEN。
+    # 做法：先占位一个 0600 的 `-wal`，重启应用触发一轮挂载，再读回 mode。
+    $appUid = Test-AppUid
+    $sidecar = "$BackendOwnPrivateDataRoot/probe_own_private.db-wal"
+    if (-not [string]::IsNullOrWhiteSpace($appUid)) {
+        Invoke-Su "rm -f '$sidecar'" | Out-Null
+        Invoke-Su "printf x > '$sidecar' && chown ${appUid}:${appUid} '$sidecar' && chmod 600 '$sidecar'" | Out-Null
+        Stop-AppAndWaitFuseCleanup "scenario-$Scenario/own-private-sidecar" | Out-Null
+        Start-TestApp -Wait | Out-Null
+        $sidecarMode = Get-SuValue "stat -c '%a' '$sidecar' 2>/dev/null"
+        $sidecarPerm = if ($sidecarMode -match '^[0-7]{3,4}$') { [Convert]::ToInt32($sidecarMode, 8) } else { 0 }
+        if (($sidecarPerm -band 0x38) -eq 0) {
+            $script:Failures.Add("$Scenario/own-private-sidecar owner-only SQLite sidecar not normalized mode=$sidecarMode path=$sidecar")
+        } else {
+            Write-Host "  - own_private_sqlite_sidecar_normalized mode=$sidecarMode path=$sidecar"
+        }
+        Invoke-Su "rm -f '$sidecar'" | Out-Null
+    }
     $requestRoots = @($OwnPrivateDataRoot, $OwnPrivateMediaRoot, $OwnPrivateObbRoot)
     $backendRoots = @($BackendOwnPrivateDataRoot, $BackendOwnPrivateMediaRoot, $BackendOwnPrivateObbRoot)
     $sandboxRoots = @($SandboxOwnPrivateDataRoot, $SandboxOwnPrivateMediaRoot, $SandboxOwnPrivateObbRoot)
@@ -2639,12 +2576,12 @@ function Invoke-OwnPrivateDirectoriesScenario {
         $sandboxPath = "$($sandboxRoots[$index])/$fileName"
         $ok = (Invoke-OwnPrivateWriteCase $Scenario "own-$($labels[$index])" $requestPath $requestPath $backendPath $sandboxPath) -and $ok
     }
-    # 服务方守卫（2026-11-12 真机回归）：三类自有私有目录都必须由**系统视图**服务，
-    # 且应用在其中新建的文件不得是 owner-only。写用例本身只能证明"数据落对了地方"，
-    # 而恢复源退化成 f2fs 直连时数据照样落对，坏的是服务方与 mode 归一 —— 必须单独断言。
+    # 服务方守卫：`data`/`obb` 必须落在 f2fs 后端（属主直连，MP 不参与），`media` 必须
+    # 留在 MediaProvider 视图且新建文件不是 owner-only。写用例本身只能证明"数据落对了
+    # 地方"，错层时数据照样落对，坏的是服务方与 mode 归一 —— 必须单独断言。
     for ($index = 0; $index -lt $labels.Count; $index++) {
         $createdFile = "$($backendRoots[$index])/srt_qqfile_recv_$($labels[$index]).txt"
-        $ok = (Require-OwnPrivateSystemViewIdentity "scenario-$Scenario" "own-$($labels[$index])-view" $requestRoots[$index] $createdFile) -and $ok
+        $ok = (Require-OwnPrivateRestoreSource "scenario-$Scenario" "own-$($labels[$index])-view" $requestRoots[$index] $createdFile) -and $ok
     }
     # 真机回归（2026-09 报障，修复见提交 23388f01）：直写用例只覆盖应用自身命名空间视图，
     # 补一条经 MediaStore 的 provider 中介链路（insert(DATA=自身 Android/media/<pkg>/...)
@@ -2654,6 +2591,8 @@ function Invoke-OwnPrivateDirectoriesScenario {
     $ok = (Invoke-MediaStoreImageRelativeDataCreateCase $Scenario "own-private-mediastore" $mediaStoreFile "Android/media/$AppId/Tencent/QQfile_recv").Ok -and $ok
     $ok = (Require-File "scenario-$Scenario" "own-private-mediastore-real" "$OwnPrivateMediaRoot/$mediaStoreFile") -and $ok
     $ok = (Require-Missing "scenario-$Scenario" "own-private-mediastore-sandbox" "$SandboxOwnPrivateMediaRoot/$mediaStoreFile") -and $ok
+    # 平台前提守卫：MediaStore 不得能代写 `Android/data/<pkg>`（见上方函数注释）。
+    $ok = (Invoke-MediaStorePrivateRelativePathRejectedCase $Scenario "own-private-data-relative-rejected" "srt_own_private_data_rejected.jpg" "Android/data/$AppId/Tencent/QQfile_recv") -and $ok
     $ok
 }
 
@@ -2761,6 +2700,21 @@ function Invoke-MediaStoreImageRelativeDataCreateCase {
         }
     }
     $lastResult
+}
+
+function Invoke-MediaStorePrivateRelativePathRejectedCase {
+    param([int]$Scenario, [string]$Label, [string]$FileName, [string]$RelativePath)
+    # 断言**平台自己**拒绝把 MediaStore 的插入落到 `Android/data/<pkg>` 下。
+    #
+    # 这是当前实现（`Android/{data,obb}/<pkg>` 恒从 f2fs 后端直连、不经 MediaProvider）
+    # 成立的前提：MP 侧只要还有代写该目录的入口，直连后端就会重新出现「MP 用自身身份
+    # 打开应用按 umask 落的 owner-only 文件」那类问题。平台一旦放开这个入口，本用例先红，
+    # 提醒重新评估恢复源，而不是让前提悄悄失效。
+    $result = Invoke-ServiceCase "scenario-$Scenario" $Label "mediastore_create_image_relative_data" @{ file_name = $FileName; relative_path = $RelativePath } "Inserting private file"
+    if ($result.Ok) {
+        Write-Host "  - own_private_private_relative_rejected label=$Label path=$RelativePath"
+    }
+    $result.Ok
 }
 
 function Invoke-MediaStoreDownloadCreateDeniedCase {
@@ -4624,7 +4578,6 @@ function Invoke-Scenario {
         42 { Invoke-ScenarioChecks $Scenario @({ Invoke-FileMutationLifecycleScenario $Scenario }, { Invoke-FileMutationMetadataScenario $Scenario }) }
         43 { Invoke-StorageRootViewParityScenario $Scenario }
         44 { Invoke-MonitorCaptureRootViewScenario $Scenario }
-        45 { Invoke-OwnPrivateNonBpfScenario $Scenario }
         default { Invoke-StandardScenario $Scenario }
     }
     $ok = ($scenarioOk -is [bool] -and $scenarioOk) -and $ok

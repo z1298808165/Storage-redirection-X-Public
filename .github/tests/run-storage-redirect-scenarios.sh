@@ -539,7 +539,7 @@ apply_config() {
     1)
       adb_su "rm -f '$CONFIG'" >/dev/null
       ;;
-    2|29|30|34|45)
+    2|29|30|34)
       write_config '{"users":{"0":{"enabled":true}}}'
       ;;
     41)
@@ -770,7 +770,6 @@ scenario_title() {
     42) echo "文件变更生命周期：沙盒、放行、映射与前缀相邻路径的变更、元数据和链接语义" ;;
     43) echo "存储视图根条目集合与系统视图逐项一致：根级隐藏 MediaProvider 内部目录且不返回点条目" ;;
     44) echo "监视接管：未配置规则的应用在他人规则变更后被接入模块视图，其根条目集合仍与系统视图逐项一致" ;;
-    45) echo "非 fuse-bpf 形态：自有私有目录仍可由应用读写且服务方与平台一致" ;;
   esac
 }
 
@@ -1021,7 +1020,7 @@ prune_version_scenario_excludes() {
         return 1
         ;;
     esac
-    if [ "$item" -lt 1 ] || [ "$item" -gt 45 ]; then
+    if [ "$item" -lt 1 ] || [ "$item" -gt 44 ]; then
       echo "invalid exclude scenario: $item" >&2
       return 1
     fi
@@ -1057,7 +1056,7 @@ build_scenario_list() {
     local normalized="${SRT_SCENARIOS//,/ }"
     normalized="${normalized//;/ }"
     if [ "$(printf '%s' "$normalized" | awk '{$1=$1; print}')" = "all" ]; then
-      scenarios=($(seq 1 45))
+      scenarios=($(seq 1 44))
     else
       local scenario
       for scenario in $normalized; do
@@ -1067,7 +1066,7 @@ build_scenario_list() {
             return 1
             ;;
         esac
-        if [ "$scenario" -lt 1 ] || [ "$scenario" -gt 45 ]; then
+        if [ "$scenario" -lt 1 ] || [ "$scenario" -gt 44 ]; then
           echo "invalid scenario: $scenario" >&2
           return 1
         fi
@@ -1075,7 +1074,7 @@ build_scenario_list() {
       done
     fi
   else
-    scenarios=($(seq 1 45))
+    scenarios=($(seq 1 44))
   fi
 
   prune_version_scenario_excludes || return 1
@@ -1128,7 +1127,7 @@ restart_media_provider() {
 
   adb shell am force-stop com.android.providers.media.module >/dev/null 2>&1 || true
   adb shell am force-stop com.google.android.providers.media.module >/dev/null 2>&1 || true
-  adb_su "pkill -f com.android.providers.media.module 2>/dev/null || true; pkill -f com.google.android.providers.media.module 2>/dev/null || true" >/dev/null 2>&1 || true
+  adb_su "for name in com.android.providers.media.module com.google.android.providers.media.module; do pids=\$(pidof \$name); [ -n \"\$pids\" ] && kill \$pids 2>/dev/null; done; true" >/dev/null 2>&1 || true
   sleep 2
 }
 
@@ -2327,96 +2326,76 @@ check_own_private_real_landing() {
 # 那里，恒为系统视图）vs f2fs 后端口令（`/data/media/0`）。可见目录不能等于 f2fs 后端；
 # init 那边确实是系统视图时必须与它同 dev。另断言新建文件不是 owner-only（组位全 0 即
 # 绕过 MP 的错层签名）。
-# `fuse-bpf` 实际启用状态：与 `src/platform/fuse_bpf.rs` 同一公式（AOSP `FuseDaemon::Start`）——
-# 意图（属性链）∧ prog 可取。决定 data/obb 在本设备上的合法服务方（与 ps1 侧同一函数同义）。
-fuse_bpf_state_for_own_private() {
-  local prop value feature prog
-  for prop in ro.fuse.bpf.is_running persist.sys.fuse.bpf.override ro.fuse.bpf.enabled; do
-    value="$(adb_su "getprop ${prop} 2>/dev/null" | tail -1 | tr -d '[:space:]')"
-    if [ -n "$value" ]; then
-      case "$value" in
-        1|true|TRUE|yes|YES) echo on ;;
-        *) echo off ;;
-      esac
-      return 0
-    fi
-  done
-  feature="$(adb_su "cat /sys/fs/fuse/features/fuse_bpf 2>/dev/null" | tail -1 | tr -d '[:space:]')"
-  if [ "$feature" != "supported" ]; then
-    echo off
-    return 0
-  fi
-  prog="$(adb_su "test -e /sys/fs/bpf/prog_fuseMedia_fuse_media && echo pinned || echo absent" | tail -1 | tr -d '[:space:]')"
-  if [ "$prog" = "pinned" ]; then echo on; else echo off; fi
-}
-
-require_own_private_system_view_identity() {
+# 恢复源守卫（与 ps1 侧同义）：自有私有目录的恢复源是固定的，不按设备形态分流——
+#   `Android/{data,obb}/<pkg>` → f2fs 后端直连（应用自己的原生落点）
+#   `Android/media/<pkg>`     → MediaProvider FUSE 视图（跨进程 SQLite 同层页缓存）
+#
+# 错层的真实伤害不同：data/obb 落到 MP 视图时 `!fuse->bpf` 的设备上 MP 一律 ENOENT，
+# 应用 `create_directories` 失败（公开 issue #22）；media 落到 f2fs 直连时应用写的
+# owner-only 边车 MP 打不开，跨进程读同一份库的一方 SQLITE_CANTOPEN（真机 2026-11-12）。
+#
+# 判据自校准、不写死设备号：后端取 `/data/media/0`，系统视图取 `/proc/1/root<path>`。
+require_own_private_restore_source() {
   local label="$1" visible_path="$2" created_file="$3"
-  local app_pid app_dev system_dev backend_dev mode perm
+  local app_pid app_dev system_dev backend_dev mode perm is_media=0
   app_pid="$(app_pid)"
   if [ -z "$app_pid" ]; then
-    echo "own_private_view_identity_failed label=${label} reason=app-process-missing" >&2
+    echo "own_private_restore_source_failed label=${label} reason=app-process-missing" >&2
     return 1
   fi
   app_dev="$(adb_su "stat -c %d '/proc/${app_pid}/root${visible_path}' 2>/dev/null" | tail -1 | tr -d '[:space:]')"
   system_dev="$(adb_su "stat -c %d '/proc/1/root${visible_path}' 2>/dev/null" | tail -1 | tr -d '[:space:]')"
   backend_dev="$(adb_su "stat -c %d '/data/media/0' 2>/dev/null" | tail -1 | tr -d '[:space:]')"
   if [ -z "$app_dev" ]; then
-    echo "own_private_view_identity_failed label=${label} reason=app-dir-unreadable path=${visible_path}" >&2
+    echo "own_private_restore_source_failed label=${label} reason=app-dir-unreadable path=${visible_path}" >&2
     return 1
   fi
-  local fuse_bpf is_media=0
-  fuse_bpf="$(fuse_bpf_state_for_own_private)"
+  if [ -z "$backend_dev" ]; then
+    echo "own_private_restore_source_skipped label=${label} backend=missing path=${visible_path}"
+    return 0
+  fi
   case "$visible_path" in
     */Android/media/*) is_media=1 ;;
   esac
-  echo "own_private_fuse_bpf label=${label} state=${fuse_bpf} media=${is_media} path=${visible_path}"
-  if [ "$fuse_bpf" = "off" ] && [ "$is_media" -eq 0 ]; then
-    # fuse-bpf 关闭的设备上平台自己就是从 f2fs 直连 bind 的（AOSP 注释：emulated storage
-    # 用 bind 挂载 app-private 目录，本就不该经 FUSE 访问），MP 对这类路径一律回 ENOENT；
-    # 此时 data/obb **必须**落在后端，落在 MP 视图才是错（应用读不到）。media 不在此列。
+  if [ "$is_media" -eq 1 ]; then
+    if [ "$app_dev" = "$backend_dev" ]; then
+      echo "own_private_restore_source_failed label=${label} reason=media-on-backend app_dev=${app_dev} backend_dev=${backend_dev} path=${visible_path}" >&2
+      adb_su "grep -E ' ${visible_path} ' /proc/${app_pid}/mountinfo 2>/dev/null || true" >&2 || true
+      return 1
+    fi
+    if [ -n "$system_dev" ] && [ "$system_dev" != "$backend_dev" ] && [ "$app_dev" != "$system_dev" ]; then
+      echo "own_private_restore_source_failed label=${label} reason=media-view-split app_dev=${app_dev} system_dev=${system_dev} path=${visible_path}" >&2
+      adb_su "grep -E ' ${visible_path} ' /proc/${app_pid}/mountinfo 2>/dev/null || true" >&2 || true
+      return 1
+    fi
+    echo "own_private_media_provider_view label=${label} dev=${app_dev} path=${visible_path}"
+  else
     if [ "$app_dev" != "$backend_dev" ]; then
-      echo "own_private_view_identity_failed label=${label} reason=backend-required-when-fuse-bpf-off app_dev=${app_dev} backend_dev=${backend_dev} path=${visible_path}" >&2
+      echo "own_private_restore_source_failed label=${label} reason=backend-required app_dev=${app_dev} backend_dev=${backend_dev} path=${visible_path}" >&2
       adb_su "grep -E ' ${visible_path} ' /proc/${app_pid}/mountinfo 2>/dev/null || true" >&2 || true
       return 1
     fi
     echo "own_private_backend_view label=${label} dev=${app_dev} path=${visible_path}"
-  elif [ -z "$system_dev" ] || [ -z "$backend_dev" ]; then
-    # 部分版本自有私有目录是独立卷（Android 13 的 Android/data|obb）：init 命名空间里没有
-    # 同名路径，判据取不到数，留可检索的跳过标记，不伪造结论。
-    echo "own_private_view_identity_skipped label=${label} system=${system_dev:-missing} backend=${backend_dev:-missing} path=${visible_path}"
-  elif [ "$app_dev" = "$backend_dev" ]; then
-    # 主判据：可见目录直接落在 f2fs 后端上 = 恢复源退化成直连 bind。这条不受挂载传播影响
-    # （真机自证：在应用命名空间里手工 bind 后端会把 init 侧的参照一起改掉，只有比后端设备号
-    # 才抓得住）。
-    echo "own_private_view_identity_failed label=${label} reason=f2fs-backend app_dev=${app_dev} backend_dev=${backend_dev} path=${visible_path}" >&2
-    adb_su "grep -E ' ${visible_path} ' /proc/${app_pid}/mountinfo 2>/dev/null || true" >&2 || true
-    return 1
-  elif [ "$system_dev" != "$backend_dev" ] && [ "$app_dev" != "$system_dev" ]; then
-    echo "own_private_view_identity_failed label=${label} reason=view-split app_dev=${app_dev} system_dev=${system_dev} path=${visible_path}" >&2
-    adb_su "grep -E ' ${visible_path} ' /proc/${app_pid}/mountinfo 2>/dev/null || true" >&2 || true
-    return 1
-  else
-    echo "own_private_system_view label=${label} dev=${app_dev} path=${visible_path}"
   fi
   if [ -n "$created_file" ]; then
     mode="$(adb_su "stat -c '%a' '$created_file' 2>/dev/null" | tail -1 | tr -d '[:space:]')"
     case "$mode" in
       [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;;
       *)
-        echo "own_private_view_identity_failed label=${label} reason=file-mode-unreadable mode=${mode:-missing} path=${created_file}" >&2
+        echo "own_private_restore_source_failed label=${label} reason=file-mode-unreadable mode=${mode:-missing} path=${created_file}" >&2
         return 1
         ;;
     esac
     perm=$((8#$mode))
-    if [ $((perm & 070)) -eq 0 ]; then
-      echo "own_private_view_identity_failed label=${label} reason=owner-only-file mode=${mode} expected=group-bits path=${created_file}" >&2
+    if [ "$is_media" -eq 1 ] && [ $((perm & 070)) -eq 0 ]; then
+      echo "own_private_restore_source_failed label=${label} reason=media-owner-only-file mode=${mode} path=${created_file}" >&2
       return 1
     fi
-    echo "own_private_system_view_mode label=${label} mode=${mode} path=${created_file}"
+    echo "own_private_restore_source_mode label=${label} mode=${mode} path=${created_file}"
   fi
   return 0
 }
+
 
 check_public_directory_owner() {
   local label="$1"
@@ -4733,36 +4712,6 @@ run_standard_scenario() {
   fi
 }
 
-run_own_private_non_bpf_scenario() {
-  local scenario="$1"
-  local state ok=1 previous_override
-  previous_override="$(adb_su "getprop persist.sys.fuse.bpf.override 2>/dev/null" | tail -1 | tr -d '[:space:]')"
-  # 两条手段一起上：属性覆盖（ro 未设置的设备生效）与删除 pinned program（ro 已固定时生效）。
-  adb_su "setprop persist.sys.fuse.bpf.override false" >/dev/null 2>&1
-  adb_su "rm -f /sys/fs/bpf/prog_fuseMedia_fuse_media" >/dev/null 2>&1
-  restart_media_provider_with_hook_ready "scenario-${scenario}-non-bpf" || true
-  sleep 6
-  stop_app_and_wait_fuse_cleanup "scenario-${scenario}-non-bpf" || true
-  start_test_app || true
-  state="$(fuse_bpf_state_for_own_private)"
-  echo "  - scenario-${scenario}/fuse_bpf state=${state} (prog removed + override false)"
-  if [ "$state" != "off" ]; then
-    # 构造不出目标形态 = 该镜像不支持（部分 AOSP/APEX 镜像会在 MP 重启时重新 pinned 程序）。
-    # 这是"环境做不到"，不是"修复不成立"：跳过并留可检索标记，不判红。
-    echo "  - scenario-${scenario}/skipped reason=cannot-construct-non-bpf state=${state}"
-    echo "::warning::scenario-${scenario} 跳过：该镜像无法构造非 fuse-bpf 形态（state=${state}）" >&2
-  else
-    run_own_private_directories_scenario "$scenario" || ok=0
-  fi
-  if [ -z "$previous_override" ]; then
-    adb_su "setprop persist.sys.fuse.bpf.override true" >/dev/null 2>&1
-  else
-    adb_su "setprop persist.sys.fuse.bpf.override ${previous_override}" >/dev/null 2>&1
-  fi
-  echo "::warning::scenario-${scenario} 删除了 fuse-bpf 的 pinned program：设备将停留非 bpf 形态直到重启" >&2
-  [ "$ok" -eq 1 ]
-}
-
 run_own_private_directories_scenario() {
   local scenario="$1"
   local file_name visible_path backend_path sandbox_path
@@ -4771,6 +4720,30 @@ run_own_private_directories_scenario() {
   local -a backend_roots=("$BACKEND_OWN_PRIVATE_DATA_ROOT" "$BACKEND_OWN_PRIVATE_MEDIA_ROOT" "$BACKEND_OWN_PRIVATE_OBB_ROOT")
   local -a sandbox_roots=("$SANDBOX_OWN_PRIVATE_DATA_ROOT" "$SANDBOX_OWN_PRIVATE_MEDIA_ROOT" "$SANDBOX_OWN_PRIVATE_OBB_ROOT")
   local index
+
+  # A2 守卫：应用按 umask 077 落的 owner-only SQLite 边车，挂载时必须被补上组位
+  # （属主位镜像到组位）。否则跨 uid 的一方经 MediaProvider 打开它会 EACCES
+  # （MP 用自身身份 + 附加组 media_rw/ext_data_rw、CapEff=0）→ SQLITE_CANTOPEN。
+  local app_uid sidecar sidecar_mode
+  app_uid="$(app_uid 2>/dev/null || true)"
+  sidecar="${BACKEND_OWN_PRIVATE_DATA_ROOT}/probe_own_private.db-wal"
+  if [ -n "$app_uid" ]; then
+    adb_su "rm -f '$sidecar'" >/dev/null 2>&1 || true
+    adb_su "printf x > '$sidecar' && chown ${app_uid}:${app_uid} '$sidecar' && chmod 600 '$sidecar'" >/dev/null 2>&1 || true
+    stop_app_and_wait_fuse_cleanup "scenario-${scenario}/own-private-sidecar" >/dev/null 2>&1 || true
+    start_test_app >/dev/null 2>&1 || true
+    sidecar_mode="$(adb_su "stat -c '%a' '$sidecar' 2>/dev/null" | tail -1 | tr -d '[:space:]')"
+    case "$sidecar_mode" in
+      [0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) ;;
+      *) sidecar_mode=0 ;;
+    esac
+    if [ $((8#$sidecar_mode & 070)) -eq 0 ]; then
+      echo "own_private_sqlite_sidecar_failed mode=${sidecar_mode} path=${sidecar}" >&2
+      return 1
+    fi
+    echo "own_private_sqlite_sidecar_normalized mode=${sidecar_mode} path=${sidecar}"
+    adb_su "rm -f '$sidecar'" >/dev/null 2>&1 || true
+  fi
 
   # x86_64 模拟器 Android 13/14 上 native FuseFix 被主动跳过
   # （见 src/hook/fuse_fix.rs::should_skip_native_fuse_fix_for_platform：这些镜像里
@@ -4802,11 +4775,11 @@ run_own_private_directories_scenario() {
     fi
   done
 
-  # 服务方守卫（2026-11-12 真机回归）：三类自有私有目录都必须由系统视图服务，
-  # 且应用在其中新建的文件不得是 owner-only。写用例只能证明数据落对了地方 ——
-  # 恢复源退化成 f2fs 直连时数据照样落对，坏的是服务方与 mode 归一。
+  # 服务方守卫：`data`/`obb` 必须落在 f2fs 后端（属主直连，MP 不参与），`media` 必须
+  # 留在 MediaProvider 视图且新建文件不是 owner-only。写用例只能证明数据落对了地方 ——
+  # 错层时数据照样落对，坏的是服务方与 mode 归一。
   for index in "${!labels[@]}"; do
-    if ! require_own_private_system_view_identity "own-${labels[$index]}-view" \
+    if ! require_own_private_restore_source "own-${labels[$index]}-view" \
       "${request_roots[$index]}" "${backend_roots[$index]}/srt_qqfile_recv_${labels[$index]}.txt"; then
       return 1
     fi
@@ -4826,6 +4799,13 @@ run_own_private_directories_scenario() {
   fi
   if ! check_file_exists "scenario-${scenario}-own-private-mediastore-real" "${OWN_PRIVATE_MEDIA_ROOT}/${mediastore_file}" ||
     ! check_file_missing "scenario-${scenario}-own-private-mediastore-sandbox" "${SANDBOX_OWN_PRIVATE_MEDIA_ROOT}/${mediastore_file}"; then
+    return 1
+  fi
+
+  # 平台前提守卫：MediaStore 不得能代写 `Android/data/<pkg>`。当前实现让 data/obb 恒从
+  # f2fs 后端直连、不经 MediaProvider，前提就是平台没有这条代写入口；一旦放开，本用例
+  # 先红，提示重新评估恢复源（而不是让前提悄悄失效）。
+  if ! run_service_case "$scenario" "own-private-data-relative-rejected" "mediastore_create_image_relative_data"     'Inserting private file' --es file_name "srt_own_private_data_rejected.jpg"     --es relative_path "Android/data/${APP_ID}/Tencent/QQfile_recv"; then
     return 1
   fi
 }
@@ -5731,10 +5711,6 @@ run_scenario() {
       echo "step 5/7: 验证自有包名 QQfile_recv 目录保持真实后端"
       run_own_private_directories_scenario "$scenario"
       ;;
-    45)
-      echo "step 5/7: 验证非 fuse-bpf 形态下自有私有目录仍可读写"
-      run_own_private_non_bpf_scenario "$scenario"
-      ;;
     35)
       echo "step 5/7: 执行任意路径映射矩阵"
       run_any_path_mapping_scenario "$scenario"
@@ -6020,7 +5996,7 @@ export -f app_view_namespace_refresh_allowed
 export -f run_quick_media_provider_restart_recovery_scenario
 export -f check_published_media_read
 export -f prepare_owner_drift_fixture run_owner_drift_own_dir_scenario
-export -f run_own_private_directories_scenario run_own_private_write_case require_own_private_system_view_identity fuse_bpf_state_for_own_private run_own_private_non_bpf_scenario
+export -f run_own_private_directories_scenario run_own_private_write_case require_own_private_restore_source
 export -f run_any_path_mapping_scenario
 export -f read_only_media_rows run_qq_alias_mapped_existing_file_scenario
 export -f run_nested_mapping_chain_scenario

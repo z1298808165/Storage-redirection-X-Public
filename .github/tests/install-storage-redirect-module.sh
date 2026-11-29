@@ -489,7 +489,9 @@ restart_media_provider_process() {
   for package in com.google.android.providers.media.module com.android.providers.media.module com.android.providers.media; do
     adb shell am force-stop "$package" >/dev/null 2>&1 || true
   done
-  adb_su "pkill -f com.google.android.providers.media.module 2>/dev/null || true; pkill -f com.android.providers.media.module 2>/dev/null || true" >/dev/null 2>&1 || true
+  # 不用 `pkill -f <包名>`：pattern 命中本命令自己的命令行，pkill 先杀掉自己的 shell
+  # （SIGTERM=143），`|| true` 失效。改用 pidof + kill。
+  adb_su "for name in com.android.providers.media.module com.google.android.providers.media.module; do pids=\$(pidof \$name); [ -n \"\$pids\" ] && kill \$pids 2>/dev/null; done; true" >/dev/null 2>&1 || true
   sleep 2
 }
 

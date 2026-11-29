@@ -154,16 +154,23 @@ class ScenarioConsistencyTest(unittest.TestCase):
         cls.powershell = read(".github/tests/run-storage-redirect-scenarios.ps1")
         cls.android_wrapper = read(".github/tests/run-android-test-flow.sh")
 
-    def test_own_private_provider_follows_fuse_bpf_state(self) -> None:
-        """issue #22：自有私有目录的合法服务方随设备 fuse-bpf 状态而变。
+    def test_own_private_restore_source_is_fixed(self) -> None:
+        """issue #22：自有私有目录的恢复源固定，不按设备 fuse-bpf 状态分流。
 
-        fuse-bpf 开启时由 MediaProvider 的 FUSE 服务（mode 归一、跨进程同层页缓存）；
-        关闭时 vold 从 f2fs 直连 bind，且 MP 对经 FUSE 访问 app-private 的请求一律回
-        ENOENT。两侧判据都必须按状态分支，否则 bpf-off 设备上会把"平台自己的形态"判成失败。
+        `Android/{data,obb}/<pkg>` 恒从 f2fs 后端直连恢复；`Android/media/<pkg>` 恒留在
+        MediaProvider 视图。历史：2026-11-29 之前按「fuse-bpf 属性链 ∧ pinned prog」分流，
+        实测（属主直连后端、MediaStore 对 `Android/data` 相对路径在策略层即拒）确认 MP 在
+        data/obb 上不存在代写代读路径，那套判定连同状态文件一起删除。
+
+        两侧脚本都必须保留这条固定判据的失败标记，否则错层时「数据没分叉」会让所有写入
+        断言照过（见 fix：media 错层 → owner-only 边车 → SQLITE_CANTOPEN）。
         """
-        self.assertIn("fuse_bpf", self.powershell)
-        self.assertIn("fuse_bpf", self.bash)
-        self.assertIn("backend-required-when-fuse-bpf-off", self.bash)
+        self.assertIn("own_private_restore_source_failed", self.bash)
+        self.assertIn("own private dir must be served by f2fs backend", self.powershell)
+        self.assertIn("media subtree must stay on MediaProvider view", self.powershell)
+        self.assertIn("reason=backend-required", self.bash)
+        self.assertNotIn("fuse_bpf_state_for_own_private", self.bash)
+        self.assertNotIn("Get-FuseBpfStateForOwnPrivate", self.powershell)
 
     def test_android_wrapper_preserves_prepare_scenario_scope(self) -> None:
         self.assertIn(

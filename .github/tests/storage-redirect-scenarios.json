@@ -263,12 +263,6 @@
       "config_mode": "auto",
       "bash_title": "监视接管：未配置规则的应用在他人规则变更后被接入模块视图，其根条目集合仍与系统视图逐项一致",
       "powershell_title": "monitor-captured app: after another app's rule change the app is attached to the module view and its root listing still matches the system view"
-    },
-    {
-      "id": 45,
-      "config_mode": "standard",
-      "bash_title": "非 fuse-bpf 形态：自有私有目录仍可由应用读写且服务方与平台一致",
-      "powershell_title": "own private dirs stay usable when mediaprovider runs without fuse-bpf"
     }
   ]
 }
