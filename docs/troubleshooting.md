@@ -70,17 +70,41 @@
 
 Provider 请求作用域保留框架校验过的调用包名以及 UID/PID；共享 UID 的不同包不会被 UID 查询结果覆盖，未命中自身只读规则时也不借用另一成员的规则。异步目录提示保留原任务快照，仅在宿主内部调用时恢复，并重新核验任务代次与凭据；冲突或失效的提示不补造应用身份。作用域覆盖实际目录操作，嵌套退出恢复外层身份。下载代写按当前下载行的 `notificationpackage` 与完整 UID 校验包名和用户；同一路径存在不同归属的行时保持未知，仅在原路径没有下载行时查询伴随文件别名。跨线程记录保留原请求的完整任务快照，不用于重定向判定。
 
-## 应用列表刷新失败 / 应用名为空（包清单查询）
+## 应用列表加载不出来（管理 App 的清单查询）
 
-管理 App 的应用列表、日志页里的应用名都来自同一份 system_server 包清单（`srx_daemon package-query A <user>`）。这条链有两处独立缺陷，都会表现为"列表空、应用名退化成包名、日志页中间进程显示未知来源"：
+管理 App 的应用列表与模块脚本用的 `srx_daemon package-query` **不是同一条链**，排查前先分清：
 
-1. **通道会解码 `%XX`**：历史 WebUI 取 stdout 的通道曾把整段输出当 URL 解码一次（KernelSU/APatch 用 `loadUrl("javascript:…")` 回传结果），清单里每一处 `%2F`、`%E7%B3%B%` 这类转义在到达 JS 之前就被还原成裸字节，percent 编码协议随之失效。该 WebUI 通道已移除；当前管理 App 与模块脚本使用纯文本 stdout，不经过这条解码链。现场判据：拿到的文本是 `0\t1000\t1\tandroid\tAndroid 系统\t/system/…`（制表符还在、转义已消失）就是它。
-2. **期限与成本脱钩**：界面清单要枚举该用户全部应用并逐个解析标签，成本随应用数线性增长（实测旗舰机 467 个应用的冷查询 1.9 秒，且间隔 70 秒后重现），而旧实现给整条连接设的是 2 秒绝对期限，慢就等于失败。现在 `A`/`T` 用 15 秒预算，身份反查类（`P`/`U`/`S`/`L`）仍是 2 秒。
+- **管理 App**：`AppInventoryService`（libsu `RootService`）在 `su` 起的 root 进程里读 `PackageManager`
+  （`getInstalledApplicationsAsUser` / `getApplicationInfoAsUser`），结果经 reliable pipe 回传；
+  另用一次 `su -c` 读 `config/apps/*.json` 合并"已配置"状态。协议与边界见
+  [管理 App 应用清单](app-inventory.md)。
+- **模块脚本**：`srx_daemon package-query`，只用于新应用自动开启基线、模块运行期身份反查与测试夹具，
+  管理 App 不再调用（历史 WebUI 通道已整体移除）。
+
+管理 App 这条链每一环都可能只是"这一次没读到"：`su` 冷启动慢（libsu 自己的 su 启动预算是 20 秒）、
+root 进程被回收、pipe 被打断、配置目录短暂不可读。`SrxViewModel.refreshApps` 因此对这类瞬时失败做
+**有界重试**（最多 2 次，退避 400ms / 1200ms），只有重试后仍失败才在界面提示，并保留上一次确认过的列表。
 
 | 现象 | 判据 |
 |------|------|
-| 列表空白，提示"刷新应用列表失败" | `[RsWarn] package query failed request=A <user> error=... euid=... budget_ms=...`——优先看 `logs/running.log`；它经 daemon 私有通道落盘，通道拥塞时会退到 logcat |
-| 日志页应用名退化成包名，中间进程显示"未知来源" | 同一根因：应用名由这份清单填充，清单失败后只剩包名，系统代写进程按身份未知渲染 |
+| 提示"加载应用列表失败：…" | logcat / 日志包里 `SrxInventory: retry #N in …ms after <异常类>: <消息>` 说明这一次是瞬时失败、已被重试（消息就是当时的原因）；同 tag 的 `app list load failed` 后面跟的堆栈才是最终原因 |
+| `连接应用查询服务超时（30000ms）` | root 进程 30 秒内没起来：该机 `su` 需要人工授权、root 管理器卡住，或 `su` 被安全软件拦下 |
+| `无法连接应用查询服务：…` | libsu 在 `su` 不可用时抛的 `NoShellException` 一类错误，已被转成可重试的连接失败 |
+| `读取应用清单超时` | 该用户应用太多或 system_server 忙；管道读取上限 30 秒 |
+| `读取应用配置失败 (44)` | 模块 `config/apps` 目录不存在（模块没装好，或刚升级还没重启） |
+| `读取应用配置失败 (1)` | `/data/adb/modules/storage.redirect.x` 不可读：模块未激活或 `su` 拿到的不是 root |
+| 列表只剩包名、日志页中间进程显示"未知来源" | 清单没拿到：按上面判据看是哪一环；应用名与归属都靠这份清单填充 |
+
+### 模块脚本的包清单（`srx_daemon package-query`）
+
+模块脚本这一条链历史上踩过两处独立缺陷，都会表现为"列表空、应用名退化成包名"：
+
+1. **通道会解码 `%XX`**：历史 WebUI 取 stdout 的通道曾把整段输出当 URL 解码一次（KernelSU/APatch 用 `loadUrl("javascript:…")` 回传结果），清单里每一处 `%2F`、`%E7%B3%B%` 这类转义在到达 JS 之前就被还原成裸字节，percent 编码协议随之失效。该 WebUI 通道已移除；当前模块脚本使用纯文本 stdout，不经过这条解码链。现场判据：拿到的文本是 `0	1000	1	android	Android 系统	/system/…`（制表符还在、转义已消失）就是它。
+2. **期限与成本脱钩**：清单要枚举该用户全部应用并逐个解析标签，成本随应用数线性增长（实测旗舰机 467 个应用的冷查询 1.9 秒，且间隔 70 秒后重现），而旧实现给整条连接设的是 2 秒绝对期限，慢就等于失败。现在 `A`/`T` 用 15 秒预算，身份反查类（`P`/`U`/`S`/`L`）仍是 2 秒。
+
+| 现象 | 判据 |
+|------|------|
+| 模块脚本取清单失败 | `[RsWarn] package query failed request=A <user> error=... euid=... budget_ms=...`——优先看 `logs/running.log`；它经 daemon 私有通道落盘，通道拥塞时会退到 logcat |
 | `error=package query deadline` / `error=package connect` | 该机枚举或连接越过期限；按下面命令实测耗时 |
 | `error=... Operation not permitted euid=<非 0>` | 调用方不是 root，与模块无关 |
 
@@ -88,10 +112,10 @@ Provider 请求作用域保留框架校验过的调用包名以及 UID/PID；共
 
 ```sh
 MOD=/data/adb/modules/storage.redirect.x
-time $MOD/bin/srx_daemon package-query A 0 | wc -l          # 纯文本：App 与模块脚本都用这个
+time $MOD/bin/srx_daemon package-query A 0 | wc -l          # 纯文本：模块脚本用这个
 ```
 
-连续几次都是秒级而不是毫秒级，说明 system_server 侧没有复用缓存。实测间隔几十秒后的下一次查询就是冷查询（duchamp 上紧邻两次 69 ms，间隔 70 秒后 1014 ms），所以用户每刷新一次都要付一次冷枚举的代价。日志包里若出现 `SrxPackageQuery: package lookup failed`，按堆栈看服务端异常；没有这一行说明请求根本没到服务端，问题在客户端连接（socket 缺失、SELinux、调用方非 root）。
+连续几次都是秒级而不是毫秒级，说明 system_server 侧没有复用缓存。实测间隔几十秒后的下一次查询就是冷查询（duchamp 上紧邻两次 69 ms，间隔 70 秒后 1014 ms）。日志包里若出现 `SrxPackageQuery: package lookup failed`，按堆栈看服务端异常；没有这一行说明请求根本没到服务端，问题在客户端连接（socket 缺失、SELinux、调用方非 root）。
 
 同一通道还要读 `file_monitor.log` 一类的文本文件（`cat`），那里的 `%XX` 同样会被解码。当前只在路径本身含 `|` 时影响字段划分（`%7C` 被还原成裸 `|`），显示内容不受影响；这是与上面同一类问题的残留，修的时候按同样思路（换承载形式，或让写侧不再依赖 percent 编码）。
 

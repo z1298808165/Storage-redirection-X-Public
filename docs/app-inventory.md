@@ -14,7 +14,29 @@
 
 查询结果通过 reliable `ParcelFileDescriptor` pipe 传输，不把完整应用清单放进 Binder transaction。每条记录包含包名、标签、系统应用标记和 `ApplicationInfo` 的 Parcel 字节；头部携带用户 ID、serial 和记录数，末尾带结束标记。读取端同时校验用户身份、包名、重复项、UID 归属、记录大小、结束标记及 EOF；不完整或附带额外数据的响应都会整体拒绝。
 
-读取端接受的记录数上限为 100,000，单条 Parcel 上限为 1 MiB。服务端写入异常通过 pipe 的错误状态返回，并在写入结束后关闭描述符；客户端连接等待最多 15 秒，管道读取默认最多 30 秒。读取超时或协程取消会关闭 pipe 并等待读取任务结束，避免留下仍阻塞在管道上的协程。相关实现见 [AIDL 接口](../app/src/main/aidl/org/srx/manager/data/IAppInventory.aidl)、[管道协议](../app/src/main/java/org/srx/manager/data/PackageInventory.kt)、[RootService](../app/src/main/java/org/srx/manager/data/AppInventoryService.kt) 和[客户端](../app/src/main/java/org/srx/manager/data/RootInventoryClient.kt)。
+读取端接受的记录数上限为 100,000，单条 Parcel 上限为 1 MiB。服务端写入异常通过 pipe 的错误状态返回，并在写入结束后关闭描述符；客户端连接等待最多 30 秒（必须长于 libsu `Shell.Builder` 默认的 20 秒 su 启动超时，否则慢机上会在 libsu 自己放弃之前先判超时），管道读取默认最多 30 秒。读取超时或协程取消会关闭 pipe 并等待读取任务结束，避免留下仍阻塞在管道上的协程。相关实现见 [AIDL 接口](../app/src/main/aidl/org/srx/manager/data/IAppInventory.aidl)、[管道协议](../app/src/main/java/org/srx/manager/data/PackageInventory.kt)、[RootService](../app/src/main/java/org/srx/manager/data/AppInventoryService.kt) 和[客户端](../app/src/main/java/org/srx/manager/data/RootInventoryClient.kt)。
+
+## 失败重试
+
+清单查询要跨 root 进程、跨 pipe，再用一次 `su -c` 读配置文件，任何一环都可能只是「这一次没读到」
+（su 冷启动慢、root 进程被回收、pipe 被打断、配置目录短暂不可读）。`SrxViewModel.withInventoryRetry` 对这类
+瞬时失败做有界重试，**首屏列表与日志页的应用名补齐共用**同一套策略：
+
+- **次数**：最多 2 次，退避 400ms / 1200ms。次数由退避数组长度派生（`AppListRetryDelaysMs`），
+  加一次重试必须在数组里同时补一个间隔，否则会被截断而不是越界。
+- **判据**：沿 cause 链（最多 8 层）找 `IOException`、`RemoteException`、`IllegalStateException`。
+  Binder 会把服务端异常包一层，只看最外层不够；服务端 `check()` 校验（应用正在安装卸载、用户清单
+  刚好在变）抛的就是 `IllegalStateException`。`CancellationException` 是 `IllegalStateException`
+  的子类，必须显式排除，否则切页/切用户取消掉的加载会被当成瞬时失败反复重试。
+- **上限**：单次尝试耗时超过 5 秒（`AppListSkipRetryAfterMs`）不再重试。慢失败（su 卡住、
+  system_server 忙）退避后再来一遍也很难成功，而单次就可能耗掉 30 秒连接 + 30 秒读取，
+  叠两次会把"加载不出来"从 1 分钟拖到 3 分钟。
+
+重试仍失败才在界面提示，并保留上一次确认过的列表。每次重试记一条
+`SrxInventory: retry #N in <退避>ms after <异常类>: <消息>`；最终失败再记一条带堆栈的日志——
+首屏是 `SrxInventory: app list load failed`，日志页应用名补齐走
+`SrxViewModel: load failed: 读取日志应用`。重试成功的路径不会再打后者，所以前者是日志包里
+唯一能看到当时失败原因的地方。
 
 ## 首屏快照
 

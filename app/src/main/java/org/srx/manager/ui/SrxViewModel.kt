@@ -2,15 +2,19 @@ package org.srx.manager.ui
 
 import android.app.Application
 import android.net.Uri
+import android.os.RemoteException
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import java.io.IOException
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -49,6 +53,43 @@ import org.srx.manager.data.UserProfile
 import org.srx.manager.data.packageUser
 import org.srx.manager.root.RootShell
 import org.srx.manager.root.isSafePackageName
+
+private const val AppListLogTag = "SrxInventory"
+
+/** 通用加载失败日志：`reportLoadFailure` 被多个操作共用，不挂具体功能 tag。 */
+private const val LoadLogTag = "SrxViewModel"
+
+/** 逐次退避间隔；长度即重试次数——加一次重试就在末尾补一个间隔，不用另设计数常量。 */
+private val AppListRetryDelaysMs = longArrayOf(400, 1_200)
+
+/** 单次尝试耗时超过该值就不再重试：慢失败（su 卡住、system_server 忙）退避后再来一遍也很难成功。 */
+private const val AppListSkipRetryAfterMs = 5_000L
+
+/** 沿 cause 链找真实异常类型时的最大深度，防止异常自引用死循环。 */
+private const val MaxAppListCauseDepth = 8
+
+/**
+ * 只有「这一次没读到」类的失败值得重试：root 进程冷启动慢、连接超时、pipe 被打断、 Binder 进程被回收；服务端的 `check()` 校验（应用正在被安装卸载、用户清单刚好在变）
+ * 抛的是 IllegalStateException，重读一次通常就正常。配置内容非法、用户身份不存在这类 错误重试也不会变好，但它们的代价只是多等 1.6 秒。
+ *
+ * 沿 cause 链判断：服务端异常经 Binder 回来时可能被包一层（`ParcelableException` 一类），真正的类型在 cause 里。 另外
+ * `CancellationException` 本身就是 `IllegalStateException` 的子类，必须先排除，否则页面取消 会被当成瞬时失败反复重试。
+ */
+internal fun isTransientAppListError(error: Throwable): Boolean =
+    generateSequence(error) { it.cause?.takeIf { cause -> cause !== it } }
+        .take(MaxAppListCauseDepth)
+        .any { cause ->
+          cause !is CancellationException &&
+              (cause is IOException || cause is RemoteException || cause is IllegalStateException)
+        }
+
+/**
+ * 已经失败 [failures] 次（从 0 起）、本次失败耗时 [elapsedMs] 时，该等多久再重试；null 表示不再重试。
+ *
+ * 慢失败不重试：单次就可能耗掉 30 秒连接 + 30 秒读取，再叠两次会把"加载不出来"从 1 分钟拖到 3 分钟。
+ */
+internal fun appListRetryDelayMs(failures: Int, elapsedMs: Long): Long? =
+    AppListRetryDelaysMs.getOrNull(failures)?.takeIf { elapsedMs <= AppListSkipRetryAfterMs }
 
 data class AppUiState(
     val rootChecked: Boolean = false,
@@ -126,6 +167,8 @@ class SrxViewModel(
   private val _state = MutableStateFlow(AppUiState())
   val state: StateFlow<AppUiState> = _state.asStateFlow()
   private var appsJob: Job? = null
+  // 每次刷新递增；被新一轮取消的旧任务在收尾时据此判断"标志位还归不归自己管"。
+  private var appsLoadGeneration = 0
   private var openAppJob: Job? = null
   private val configWrites = AppConfigWrites(viewModelScope)
   private var logAppsJob: Job? = null
@@ -252,35 +295,19 @@ class SrxViewModel(
     }
   }
 
-  /** 先用匹配用户 ID 与 serial 的缓存预热，再加载清单；用户切换后丢弃过期结果。 */
+  /** 先用匹配用户 ID 与 serial 的缓存预热，再加载清单；用户切换后丢弃过期结果。瞬时失败的重试策略见 docs/app-inventory.md。 */
   fun refreshApps(force: Boolean = false) {
     appsJob?.cancel()
+    val generation = ++appsLoadGeneration
     appsJob =
         viewModelScope.launch {
           _state.value = _state.value.copy(appsRefreshing = true, appsLoadError = null)
           try {
-            val identities = repository.listAndroidUsers()
-            val users = identities.map { it.id.toString() }
-            _state.value = _state.value.copy(users = users)
-            if (_state.value.selectedUser !in users)
-                switchUser(users.first(), cancelRefresh = false)
-            val userId = _state.value.selectedUser
-            val identity = identities.first { it.id.toString() == userId }
-            _state.value = _state.value.copy(selectedUserSerial = identity.serial)
-            if (!_state.value.appsLoaded) {
-              val seed =
-                  AppListMemoryCache.get(userId, identity.serial)
-                      ?: repository.readCachedAppList(userId, identity.serial)
-              if (seed != null && _state.value.selectedUser == userId) {
-                publishApps(userId, identity.serial, seed, refreshing = true)
-              }
-            }
-            val apps = repository.loadInstalledApps(userId, force, identity)
-            if (_state.value.selectedUser != userId) return@launch
-            publishApps(userId, identity.serial, apps, refreshing = false)
+            withInventoryRetry { loadAppsOnce(force) }
           } catch (canceled: CancellationException) {
             throw canceled
           } catch (error: Throwable) {
+            android.util.Log.w(AppListLogTag, "app list load failed", error)
             val message = "加载应用列表失败：${error.message ?: "未知错误"}"
             _state.value =
                 _state.value.copy(
@@ -288,8 +315,69 @@ class SrxViewModel(
                     appsLoadError = message,
                     snackbar = message,
                 )
+          } finally {
+            // 被新一轮刷新取消时不能清标志位：新一轮已经把它重新置为 true。留着 true 会让界面
+            // 一直停在骨架屏（apply 里只按 appsRefreshing 判断），同样是"加载不出来"。
+            // appsRefreshing 为 false 时省掉一次状态发布，避免多一轮整页重组。
+            if (generation == appsLoadGeneration && _state.value.appsRefreshing) {
+              _state.value = _state.value.copy(appsRefreshing = false)
+            }
           }
         }
+  }
+
+  /**
+   * 对清单链上的瞬时失败做有界重试；策略见 docs/app-inventory.md。
+   *
+   * 首屏列表与日志页的应用名补齐共用：两处走同一个 root 绑定、同一次 `su -c` 读配置，失败模式完全一样， 分开实现只会有一个被改到。
+   */
+  private suspend fun <T> withInventoryRetry(block: suspend () -> T): T {
+    var failures = 0
+    while (true) {
+      val startedAt = SystemClock.elapsedRealtime()
+      val failed: Throwable =
+          try {
+            return block()
+          } catch (canceled: CancellationException) {
+            // 上游 withTimeout 抛的也是 CancellationException，但语义是"这一次超时"，
+            // 当成页面取消会把错误提示静默丢掉；转成 IOException 交给下面的重试判定。
+            if (canceled !is TimeoutCancellationException) throw canceled
+            IOException("读取应用清单超时", canceled)
+          } catch (error: Throwable) {
+            error
+          }
+      val delayMs = appListRetryDelayMs(failures, SystemClock.elapsedRealtime() - startedAt)
+      if (delayMs == null || !isTransientAppListError(failed)) throw failed
+      failures++
+      // 带上原因：重试后成功的路径不会再打 load failed，日志包里只剩这条线索。
+      android.util.Log.w(
+          AppListLogTag,
+          "retry #$failures in ${delayMs}ms after ${failed.javaClass.simpleName}: " +
+              (failed.message ?: "-"),
+      )
+      delay(delayMs)
+    }
+  }
+
+  private suspend fun loadAppsOnce(force: Boolean) {
+    val identities = repository.listAndroidUsers()
+    val users = identities.map { it.id.toString() }
+    _state.value = _state.value.copy(users = users)
+    if (_state.value.selectedUser !in users) switchUser(users.first(), cancelRefresh = false)
+    val userId = _state.value.selectedUser
+    val identity = identities.first { it.id.toString() == userId }
+    _state.value = _state.value.copy(selectedUserSerial = identity.serial)
+    if (!_state.value.appsLoaded) {
+      val seed =
+          AppListMemoryCache.get(userId, identity.serial)
+              ?: repository.readCachedAppList(userId, identity.serial)
+      if (seed != null && _state.value.selectedUser == userId) {
+        publishApps(userId, identity.serial, seed, refreshing = true)
+      }
+    }
+    val apps = repository.loadInstalledApps(userId, force, identity)
+    if (_state.value.selectedUser != userId) return
+    publishApps(userId, identity.serial, apps, refreshing = false)
   }
 
   private fun publishApps(
@@ -887,7 +975,7 @@ class SrxViewModel(
             val missing = keys.mapTo(linkedSetOf()) { it.second }
             val apps =
                 loadOrReport("读取日志应用", "读取日志应用失败") {
-                  repository.loadInstalledAppsForPackages(missing, user)
+                  withInventoryRetry { repository.loadInstalledAppsForPackages(missing, user) }
                 } ?: return@launch
             for (app in apps) rows[user to app.packageName] = app
           }
@@ -1117,6 +1205,8 @@ class SrxViewModel(
 
   /** 统一后台读取失败提示，避免各刷新入口重复拼接未知错误文本。 */
   private fun reportLoadFailure(operation: String, error: Throwable, fallback: String) {
+    // 界面只有零食条，日志包要靠这一行才能看出"这次到底成没成、为什么不成"。
+    android.util.Log.w(LoadLogTag, "load failed: $operation", error)
     val detail = error.message?.takeIf { it.isNotBlank() } ?: "未知错误"
     showMessage("${operation}失败：$detail")
   }

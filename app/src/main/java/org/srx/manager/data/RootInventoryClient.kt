@@ -22,6 +22,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** 等待 root 服务绑定完成的预算；必须大于 libsu `Shell.Builder` 默认的 20 秒 su 启动超时。 */
+private const val InventoryConnectTimeoutMs = 30_000L
+
 /** 复用 RootService 绑定，并在 IO dispatcher 上执行 Binder 查询及有界管道读取。 */
 internal class RootInventoryClient(private val context: Context) : PackageInventory {
   // 连接状态只在主线程访问；同一轮并发请求共享同一个绑定。
@@ -48,14 +51,27 @@ internal class RootInventoryClient(private val context: Context) : PackageInvent
       withContext(Dispatchers.Main.immediate) {
         val current =
             connection
-                ?: Connection().also {
-                  RootService.bind(Intent(context, AppInventoryService::class.java), it)
-                  connection = it
+                ?: Connection().also { pending ->
+                  try {
+                    RootService.bind(Intent(context, AppInventoryService::class.java), pending)
+                  } catch (error: RuntimeException) {
+                    // su 不可用/被拒绝时 libsu 抛的是 RuntimeException（NoShellException 等），
+                    // 不转成 IOException 的话上层只会当成"不可重试的错误"，一次失败就定格。
+                    throw IOException(
+                        "无法连接应用查询服务：${error.message ?: error.javaClass.simpleName}",
+                        error,
+                    )
+                  }
+                  connection = pending
                 }
         var connected = false
         try {
+          // 这里的等待必须比 libsu 自己的 su 启动预算长：Shell.Builder 默认超时是 20 秒，
+          // 以前写成 15 秒，慢机上「su 还在起、libsu 还没放弃」时我们先判超时，绑定被解除、
+          // root 进程随后才起来，于是首屏稳定地报"连接应用查询服务超时"。
           val service =
-              withTimeoutOrNull(15000) { current.ready.await() } ?: throw IOException("连接应用查询服务超时")
+              withTimeoutOrNull(InventoryConnectTimeoutMs) { current.ready.await() }
+                  ?: throw IOException("连接应用查询服务超时（${InventoryConnectTimeoutMs}ms）")
           connected = true
           withContext(Dispatchers.IO) { block(service) }
         } catch (error: Exception) {
