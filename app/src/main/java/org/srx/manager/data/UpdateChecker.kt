@@ -60,6 +60,8 @@ class UpdateChecker
 internal constructor(
     private val userAgent: String,
     private val manifestBodyFetcher: ((String) -> String)? = null,
+    /** 每次检查生成的缓存绕过令牌；返回空串表示不追加（测试用）。 */
+    private val cacheBuster: () -> String = { System.currentTimeMillis().toString() },
 ) {
   suspend fun check(
       manifestUrl: String,
@@ -225,7 +227,9 @@ internal constructor(
       }
 
   private fun fetchManifest(manifestUrl: String): UpdateManifestDto {
-    val urls = updateManifestUrls(manifestUrl)
+    // 一次检查用同一个令牌：两个源看到的是同一份快照，排障时也能对上。
+    val token = cacheBuster()
+    val urls = updateManifestUrls(manifestUrl).map { withManifestCacheBuster(it, token) }
     var lastError: Exception? = null
     for (url in urls) {
       try {
@@ -346,6 +350,19 @@ internal constructor(
   private companion object {
     val ManifestJson = Json { ignoreUnknownKeys = true }
   }
+}
+
+/**
+ * 给清单地址追加一次性参数，绕开 CDN 缓存。
+ *
+ * raw.githubusercontent.com 与 jsdelivr 都按完整 URL 做缓存键：raw 边缘缓存约 5 分钟，而 jsdelivr 的 `@branch`
+ * 快照可能滞后数小时。国内设备常被代理把 raw 解析到本地回环（实测 mihomo 下 ping 到 127.0.0.1），连接失败后回落到
+ * jsdelivr，于是「刚发布的新版」在设备上仍提示已是最新。 追加参数后两边都是新 URL，不会再命中旧缓存。
+ */
+internal fun withManifestCacheBuster(url: String, token: String): String {
+  if (url.isBlank() || token.isBlank()) return url
+  val separator = if (url.contains('?')) '&' else '?'
+  return "$url${separator}ts=$token"
 }
 
 internal fun updateManifestUrls(manifestUrl: String): List<String> {

@@ -234,11 +234,15 @@ class UpdateCheckerTest {
   fun rawGitHubManifestUsesJsDelivrAsFallback() = runBlocking {
     val requests = mutableListOf<String>()
     val fallbackChecker =
-        UpdateChecker("SRX-Manager/test") { url ->
-          requests += url
-          if (url.contains("raw.githubusercontent.com")) throw IOException("HTTP 404")
-          manifest
-        }
+        UpdateChecker(
+            "SRX-Manager/test",
+            { url ->
+              requests += url
+              if (url.contains("raw.githubusercontent.com")) throw IOException("HTTP 404")
+              manifest
+            },
+            cacheBuster = { "t0" },
+        )
 
     val availability =
         fallbackChecker.check(
@@ -252,8 +256,8 @@ class UpdateCheckerTest {
     assertEquals("1.2.57", availability.release.versionName)
     assertEquals(
         listOf(
-            "https://raw.githubusercontent.com/example/repo/SRX-R/update.json",
-            "https://cdn.jsdelivr.net/gh/example/repo@SRX-R/update.json",
+            "https://raw.githubusercontent.com/example/repo/SRX-R/update.json?ts=t0",
+            "https://cdn.jsdelivr.net/gh/example/repo@SRX-R/update.json?ts=t0",
         ),
         requests,
     )
@@ -263,10 +267,14 @@ class UpdateCheckerTest {
   fun reportsFailureOnlyAfterBothManifestSourcesFail() = runBlocking {
     val requests = mutableListOf<String>()
     val fallbackChecker =
-        UpdateChecker("SRX-Manager/test") { url ->
-          requests += url
-          throw IOException("HTTP 404")
-        }
+        UpdateChecker(
+            "SRX-Manager/test",
+            { url ->
+              requests += url
+              throw IOException("HTTP 404")
+            },
+            cacheBuster = { "t0" },
+        )
 
     try {
       fallbackChecker.check(
@@ -281,6 +289,29 @@ class UpdateCheckerTest {
       assertFalse(error.message.orEmpty().contains("请确认仓库分支已提交"))
     }
     assertEquals(2, requests.size)
+  }
+
+  @Test
+  fun manifestFetchBypassesCdnCache() {
+    // raw 与 jsdelivr 都按完整 URL 做缓存键；国内设备常被代理劫持 raw 后回落到 jsdelivr，
+    // 那里可能还是几小时前的旧快照。
+    assertEquals(
+        "https://raw.githubusercontent.com/o/r/SRX-R/update.json?ts=42",
+        withManifestCacheBuster("https://raw.githubusercontent.com/o/r/SRX-R/update.json", "42"),
+    )
+    assertEquals(
+        "https://cdn.jsdelivr.net/gh/o/r@SRX-R/update.json?ts=42",
+        withManifestCacheBuster("https://cdn.jsdelivr.net/gh/o/r@SRX-R/update.json", "42"),
+    )
+    assertEquals(
+        "https://example.com/update.json?e=1&ts=42",
+        withManifestCacheBuster("https://example.com/update.json?e=1", "42"),
+    )
+    // 空令牌表示不追加（测试或需要复用缓存时）。
+    assertEquals(
+        "https://example.com/update.json",
+        withManifestCacheBuster("https://example.com/update.json", ""),
+    )
   }
 
   @Test
