@@ -26,6 +26,14 @@
 - 如果版本变更提交需要跳过普通 CI，可以追加空提交 `Releases: 发布 X.Y.Z`，再把 tag 打在该提交上。
 - 正式 Release 的 GitHub Release 正文必须使用中文更新日志，范围为上一版 Release 到本次 `vX.Y.Z` tag。
 - CI 构建必须生成中文更新日志；刷入包和正式发布 zip 内不得打包 `CHANGELOG.md`。
+- CI Build 的 Release 标题由 `.github/scripts/release_title.py` 从**已解析出的两个构件**生成，格式固定为
+  `Storage Redirect X · App <App版本> · 模块 v<模块版本>（本次：App 更新 / 模块更新 / App 与模块更新）`：
+  两侧版本都写实际值（单侧发布时另一侧写它沿用的版本），括号只说明本轮动了哪一侧。禁止在 workflow 里
+  手写 `CI Build <检测版本>`——检测版本走模块线，单侧发布时会把标题说成模块新版本，而模块资产其实是上一版。
+- 正式 Release（`vX.Y.Z`）标题保持 `Storage Redirect X vX.Y.Z`，不套用 CI Build 的格式。
+- `update-manifest` 的 `if` 必须保留 `always()` 与 `needs.create-ci-release.result == 'success'`：它的依赖链
+  经过 `module`，单侧发布时 `module` 被跳过，缺少 `always()` 会跟着跳过，`update.json` 不更新，
+  用户端「检查更新」就永远看不到只改一侧的那次发布。
 
 ## PR 标签规范
 

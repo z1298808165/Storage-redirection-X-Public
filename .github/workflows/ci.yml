@@ -180,7 +180,7 @@ jobs:
           gh release create "$CI_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "CI Build $VERSION" \
+            --title "Storage Redirect X · 构建中（$VERSION）" \
             --notes "构建与测试进行中。" \
             --draft \
             --prerelease \
@@ -349,7 +349,7 @@ jobs:
               gh release create "$CI_TAG" \
                 --repo "$GITHUB_REPOSITORY" \
                 --target "$GITHUB_SHA" \
-                --title "CI Build $VERSION" \
+                --title "Storage Redirect X · 构建中（$VERSION）" \
                 --notes "构建与测试进行中。" \
                 --draft \
                 --prerelease \
@@ -457,7 +457,7 @@ jobs:
               gh release create "$CI_TAG" \
                 --repo "$GITHUB_REPOSITORY" \
                 --target "$GITHUB_SHA" \
-                --title "CI Build ${{ needs.prepare.outputs.version }}" \
+                --title "Storage Redirect X · 构建中（${{ needs.prepare.outputs.version }}）" \
                 --notes "构建与测试进行中。" \
                 --draft \
                 --prerelease \
@@ -837,6 +837,7 @@ jobs:
       ci_tag: ${{ steps.release.outputs.ci_tag }}
       app_asset: ${{ steps.assets.outputs.app_asset }}
       module_asset: ${{ steps.assets.outputs.module_asset }}
+      release_title: ${{ steps.title.outputs.release_title }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -875,6 +876,23 @@ jobs:
             --module-changed "$MODULE_CHANGED" \
             --format github >> "$GITHUB_OUTPUT"
 
+      # 标题由「已解析出的资产名」决定：单侧发布时另一侧沿用上一版构件，标题必须写它真正带的
+      # 版本，不能再拿检测版本冒充两侧版本。规则见 .github/scripts/release_title.py。
+      - name: Resolve release title
+        id: title
+        env:
+          APP_ASSET: ${{ steps.assets.outputs.app_asset }}
+          MODULE_ASSET: ${{ steps.assets.outputs.module_asset }}
+          APP_CHANGED: ${{ needs.prepare.outputs.app_changed }}
+          MODULE_CHANGED: ${{ needs.prepare.outputs.module_changed }}
+        run: |
+          python .github/scripts/release_title.py \
+            --app-asset "$APP_ASSET" \
+            --module-asset "$MODULE_ASSET" \
+            --app-changed "$APP_CHANGED" \
+            --module-changed "$MODULE_CHANGED" \
+            --format github >> "$GITHUB_OUTPUT"
+
       - name: Verify CI release assets before publishing
         env:
           GH_TOKEN: ${{ github.token }}
@@ -898,7 +916,7 @@ jobs:
         run: |
           gh release edit "$CI_TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "CI Build $VERSION" \
+            --title "${{ steps.title.outputs.release_title }}" \
             --notes-file build/CHANGELOG.md \
             --draft=false \
             --prerelease \
@@ -1003,7 +1021,10 @@ jobs:
           done
 
   update-manifest:
-    if: github.event_name == 'push' && needs.prepare.outputs.publish_ci == 'true'
+    # 必须带 always()：本 job 的依赖链经过 module，单侧发布时 module 被跳过，跳过会沿依赖链传播，
+    # 没有 always() 时这里会跟着跳过 —— update.json 不更新，用户端的「检查更新」就永远看不到
+    # 只改一侧的那种发布（历史上 8 次单侧发布全部如此）。只有本轮发布真的没成功才该跳过。
+    if: always() && github.event_name == 'push' && needs.prepare.result == 'success' && needs.create-ci-release.result == 'success' && needs.prepare.outputs.publish_ci == 'true'
     needs:
       - prepare
       - create-ci-release
@@ -1049,7 +1070,7 @@ jobs:
             --repository "$GITHUB_REPOSITORY" \
             --version "$VERSION" \
             --tag "$CI_TAG" \
-            --title "CI Build $VERSION" \
+            --title "${{ needs.create-ci-release.outputs.release_title }}" \
             --apk-asset "$APP_ASSET" \
             --module-asset "$MODULE_ASSET" \
             --app-version "$APP_COMPONENT_VERSION" \

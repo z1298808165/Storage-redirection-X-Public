@@ -958,8 +958,13 @@ class ScenarioConsistencyTest(unittest.TestCase):
             "if: github.event_name == 'push' && !contains(github.event.head_commit.message, '仅验证CI') && needs.prepare.outputs.publish_ci == 'true'",
             ci,
         )
+        # update-manifest 必须带 always()：它的依赖链经过 module，单侧发布时 module 被跳过，
+        # 跳过会沿依赖链传播——历史上 8 次单侧发布的 update.json 全部没更新，用户端的
+        # 「检查更新」因此永远看不到只改一侧的那次发布。
         self.assertIn(
-            "if: github.event_name == 'push' && needs.prepare.outputs.publish_ci == 'true'",
+            "if: always() && github.event_name == 'push' && needs.prepare.result == 'success' "
+            "&& needs.create-ci-release.result == 'success' "
+            "&& needs.prepare.outputs.publish_ci == 'true'",
             ci,
         )
 
@@ -971,6 +976,17 @@ class ScenarioConsistencyTest(unittest.TestCase):
 
         # 失败清理只在本就发布时才尝试删除草稿 Release。
         self.assertIn("PUBLISH_CI: ${{ needs.prepare.outputs.publish_ci }}", ci)
+
+    def test_ci_release_title_uses_resolved_component_versions(self) -> None:
+        # 单侧发布时另一侧沿用上一版构件：标题若写「CI Build <检测版本>」就会出现
+        # 「标题说 ci.11、模块资产其实是 ci.10」的错位。标题统一由 release_title.py
+        # 从已解析的资产名算出，create-ci-release 发布时设置、update-manifest 沿用。
+        ci = read(".github/workflows/ci.yml")
+        self.assertNotIn('--title "CI Build', ci)
+        self.assertIn("python .github/scripts/release_title.py", ci)
+        self.assertIn('--title "${{ steps.title.outputs.release_title }}"', ci)
+        self.assertIn('--title "${{ needs.create-ci-release.outputs.release_title }}"', ci)
+        self.assertIn("release_title: ${{ steps.title.outputs.release_title }}", ci)
 
     def test_ci_release_tag_is_stable_across_rerun_attempts(self) -> None:
         # 失败任务重跑会让 github.run_attempt 递增，而 init-ci-release（唯一创建
