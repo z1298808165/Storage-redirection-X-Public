@@ -13,11 +13,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -31,6 +30,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.srx.manager.CenteredDialog
+import org.srx.manager.GlassCard
 import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
 import org.srx.manager.SectionTitle
@@ -46,6 +46,7 @@ import org.srx.manager.srxSuccessColor
 import org.srx.manager.ui.AppUiState
 import org.srx.manager.ui.component.ShatterRow
 import org.srx.manager.ui.theme.SrxRowMetrics
+import org.srx.manager.ui.theme.SrxShapes
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -228,23 +229,29 @@ internal fun SettingsScreen(
     }
     item {
       SectionTitle("配置模板")
-      SettingGroup(insideMargin = PaddingValues(0.dp)) {
-        item {
+      // 这一格不能走 SettingGroup：分组的 content 是「组合期先把 item{} 收进列表、之后再逐个渲染」
+      // 的写法，模板库又恰好会从空变成非空（分支切换 + 行数变化）。行数一样时分组会被整块跳过，
+      // 于是加完第一条模板后这里还停在「还没有配置模板」，或者只留下一块点得动却看不见的区域。
+      // 改用 GlassCard 直接渲染：内容跟随 state 正常重组；同时去掉内层 LazyColumn——外层页面
+      // 本身就是 LazyColumn，竖直方向再套一层滚动对刷新没有好处，模板多了也应该由页面整体滚动。
+      GlassCard(insideMargin = PaddingValues(0.dp)) {
+        // COUI 的 GlassCard 只画圆角底、不裁剪内容（原来的 CardListGroup 会裁），
+        // 行按压时的高光就会压过卡片圆角。这里自己裁一层，把观感对齐回去。
+        // 副作用是有意的：删除时的破碎粒子也收在卡片内，不再飞落到相邻卡片上。
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(SrxShapes.card))) {
           ConfigGroupHeader(
               "模板库",
               addLabel = "添加配置模板",
               onAdd = { editingTemplate = newTemplateDraft() },
           )
-        }
-        if (state.templates.isEmpty()) {
-          item { EmptyConfigHint("还没有配置模板，可从应用配置页保存当前配置为模板") }
-        } else {
-          item {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
-            ) {
-              itemsIndexed(state.templates, key = { _, template -> template.id }) { index, template
-                ->
+          if (state.templates.isEmpty()) {
+            EmptyConfigHint("还没有配置模板，可从应用配置页保存当前配置为模板")
+          } else {
+            val templates = state.templates
+            templates.forEachIndexed { index, template ->
+              // 每行必须带 key：删掉一条后，后面的行会顶到前一个下标上，没有 key 就会复用
+              // 上一条（已碎掉、进度 0）的组合状态，表现为行还在、点得动，但整行看不见。
+              key(template.id) {
                 ShatterRow(
                     shattering = shatteringTemplateId == template.id,
                     onFinished = {
@@ -258,7 +265,7 @@ internal fun SettingsScreen(
                       onDelete = { deleteTemplate = template },
                   )
                 }
-                if (index != state.templates.lastIndex) ConfigDivider()
+                if (index != templates.lastIndex) ConfigDivider()
               }
             }
           }
