@@ -26,7 +26,7 @@ start_log_collectors() {
   if command -v sync_debug_collectors >/dev/null 2>&1; then
     sync_debug_collectors
   fi
-  if command -v start_app_error_ring_collector >/dev/null 2>&1; then
-    start_app_error_ring_collector
-  fi
+  # 应用崩溃环形副本由 daemon 进程内接管（src/app_error_ring.rs），不再起
+  # `logcat -b crash` 子进程：同一份 ring 只允许一个写者，且模块少一个常驻进程。
+  # 函数本身保留，供排障时手工调用（此时 daemon 未接管才会真正拉起子进程）。
 }

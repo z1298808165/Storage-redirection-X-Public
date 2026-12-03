@@ -3,6 +3,10 @@
     [int]$VersionCode = 0,
     [string]$OutputDir = "build",
 
+    # 目标 ABI：模拟器跑 x86_64（CI 的 test-flow 就是这套），真机跑 arm64。
+    [ValidateSet("arm64", "x86_64")]
+    [string]$Abi = "arm64",
+
     [switch]$SkipBuild,
     [switch]$NoAdb
 )
@@ -11,6 +15,22 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+# ABI 相关常量集中一处：构建目标、zygisk 条目名、NDK 交叉编译器前缀都从这里取，
+# 避免 arm64 与 x86_64 两条链路各自散落字符串。
+switch ($Abi) {
+    "x86_64" {
+        $TargetTriple = "x86_64-linux-android"
+        $ZygiskEntry = "x86_64.so"
+        $ClangPrefix = "x86_64-linux-android29-clang"
+        $LinkerEnv = "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER"
+    }
+    default {
+        $TargetTriple = "aarch64-linux-android"
+        $ZygiskEntry = "arm64-v8a.so"
+        $ClangPrefix = "aarch64-linux-android29-clang"
+        $LinkerEnv = "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+    }
+}
 $BuildVersionBaselinePath = Join-Path $RepoRoot ".github\build-version-baseline.json"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 function Get-GradleProperty {
@@ -107,8 +127,8 @@ function Invoke-WslCargoBuild {
     $wsl = Get-Command wsl.exe -ErrorAction Stop
     Invoke-Checked -FilePath $wsl.Source -Arguments @(
         "--cd", $RepoRoot, "--exec", "bash", "-lc",
-        'ndk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?}}/ndk/$1"; test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" || { echo "Android NDK $1 not found in WSL SDK" >&2; exit 1; }; shift; exec env ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk" CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang" "$@"',
-        "_", $PreferredNdkVersion, "cargo", "build", "--locked", "--target-dir", "target", "--target", "aarch64-linux-android", "--release"
+        'ndk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?}}/ndk/$1"; clang="$2"; test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$clang" || { echo "Android NDK $1 not found in WSL SDK" >&2; exit 1; }; shift 2; exec env ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk" "$1=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$clang" "${@:2}"',
+        "_", $PreferredNdkVersion, $ClangPrefix, $LinkerEnv, "cargo", "build", "--locked", "--target-dir", "target", "--target", $TargetTriple, "--release"
     )
 }
 
@@ -315,7 +335,7 @@ function Build-ModuleZip {
     Copy-Item -LiteralPath (Join-Path $RepoRoot "COPYING") -Destination (Join-Path $PackageDir "COPYING") -Force
 
     New-Item -ItemType Directory -Path (Join-Path $PackageDir "zygisk") -Force | Out-Null
-    Copy-Item -LiteralPath $soFile -Destination (Join-Path $PackageDir "zygisk\arm64-v8a.so") -Force
+    Copy-Item -LiteralPath $soFile -Destination (Join-Path $PackageDir "zygisk\$ZygiskEntry") -Force
 
     New-Item -ItemType Directory -Path (Join-Path $PackageDir "bin") -Force | Out-Null
     Copy-Item -LiteralPath $daemonFile -Destination (Join-Path $PackageDir "bin\srx_daemon") -Force
@@ -359,6 +379,15 @@ function Build-ModuleZip {
                 [System.IO.Compression.CompressionLevel]::Optimal
             }
             $entry = $zip.CreateEntry($relativePath, $compression)
+            # 必须显式写 Unix 权限位：.NET 建条目不写 external attributes，解压后一律 0644，
+            # 于是刷进设备后 `bin/srxctl: can't execute: Permission denied`（场景 27 就是这么挂的）。
+            # CI 用 `zip -0` 打包会保留文件系统上的执行位，这里按同一口径补齐：
+            # 可执行入口与脚本 0755，其余（含 .so、module.prop、META-INF）0644。
+            $isExecutable =
+                $relativePath -match '^bin/(srxctl|srx_daemon)$' -or
+                $_.Extension -eq ".sh"
+            $unixMode = if ($isExecutable) { 0x81ED } else { 0x81A4 }
+            $entry.ExternalAttributes = $unixMode -shl 16
             $entryStream = $entry.Open()
             $fileStream = [System.IO.File]::OpenRead($_.FullName)
             try {
@@ -382,9 +411,21 @@ function Test-ModuleZip {
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     try {
         $names = @($zip.Entries | ForEach-Object { $_.FullName })
-        foreach ($required in @("LICENSE", "COPYING", "module.prop", "customize.sh", "zn_modules.txt", "zygisk/arm64-v8a.so", "bin/srx_daemon")) {
+        foreach ($required in @("LICENSE", "COPYING", "module.prop", "customize.sh", "zn_modules.txt", "zygisk/$ZygiskEntry", "bin/srx_daemon")) {
             if ($names -notcontains $required) {
                 Fail "Zip 文件缺失必需的条目: $required"
+            }
+        }
+        # 权限位守卫：脚本与可执行入口必须是 0755，否则刷进设备后无法执行
+        # （`bin/srxctl: can't execute: Permission denied`，本地场景 27 曾因此失败）。
+        foreach ($entry in $zip.Entries) {
+            $needsExec =
+                $entry.FullName -match '^bin/(srxctl|srx_daemon)$' -or
+                $entry.FullName.EndsWith(".sh", [System.StringComparison]::OrdinalIgnoreCase)
+            if (-not $needsExec) { continue }
+            $mode = ($entry.ExternalAttributes -shr 16) -band 0x1FF
+            if (($mode -band 0x49) -ne 0x49) {
+                Fail ("Zip 条目 {0} 缺少执行位（mode=0{1}），设备上会 Permission denied" -f $entry.FullName, [Convert]::ToString($mode, 8))
             }
         }
         foreach ($entryName in $names) {

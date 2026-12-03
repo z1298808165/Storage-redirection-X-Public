@@ -229,24 +229,132 @@ struct WatchWatcher {
     source: &'static str,
 }
 
+/// 目录树中的不可变路径节点：只存目录名与父链，完整路径按需重建。
+///
+/// 真机有 42,725 个监视目录；若每节点存 `backend`/`display` 两条完整路径
+/// （约 370B/节点）合计 15.8MB。子树内每条路径的相对部分完全相同，只差根前缀，
+/// 因此这里只保留「名字 + 父节点指针 + 共享的根前缀」，完整路径在事件到达或
+/// 属主修复时沿父链重建——频率远低于建树，重建代价可忽略。
+struct PathNode {
+    /// 目录名；根节点为空串（路径就是根前缀本身）。
+    name: Box<str>,
+    parent: Option<std::sync::Arc<PathNode>>,
+    /// 该树的两条根前缀，同树共享。
+    roots: std::sync::Arc<RootPrefixes>,
+}
+
+/// 一棵监视树的根前缀：display 是应用可见路径，backend 是真实文件系统路径。
+struct RootPrefixes {
+    display: String,
+    backend: String,
+}
+
+impl PathNode {
+    fn build(&self, root: &str) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        let mut current = self;
+        loop {
+            if !current.name.is_empty() {
+                names.push(&current.name);
+            }
+            match current.parent.as_deref() {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        let mut out = String::from(root);
+        for name in names.iter().rev() {
+            out = paths::join(&out, name);
+        }
+        out
+    }
+
+    fn display_dir(&self) -> String {
+        self.build(&self.roots.display)
+    }
+
+    fn backend_dir(&self) -> String {
+        self.build(&self.roots.backend)
+    }
+}
+
 /// 单一物理目录的监视条目。
 ///
-/// `watchers` 通常只有一个；同一目录被多个包根覆盖时合并为多个 watcher，
-/// 目录路径串每目录只存一份。同一 wd 上不同 backend_dir（极少见的别名路径
-/// 指向同一 inode）仍是不同节点，保证事件路径推导不串视图。
+/// `watchers` 通常只有一个；同一目录被多个包根覆盖时合并为多个 watcher。
+/// 同一 wd 上不同 backend_dir（极少见的别名路径指向同一 inode）仍是不同节点，
+/// 保证事件路径推导不串视图。
 #[derive(Clone)]
 struct WatchNode {
-    backend_dir: String,
-    display_dir: String,
+    path: std::sync::Arc<PathNode>,
     /// 共享的 watcher 集合：同一棵子树内所有目录的 watcher 集合与根完全一致，
     /// Arc 共享让子节点继承退化为指针拷贝（真机实测：25036 个目录若各自
     /// 克隆 ~20 项 watcher 列表要 30MB，共享后整棵树每根只存一份）。
     watchers: std::sync::Arc<Vec<WatchWatcher>>,
 }
 
+impl WatchNode {
+    fn display_dir(&self) -> String {
+        self.path.display_dir()
+    }
+
+    fn backend_dir(&self) -> String {
+        self.path.backend_dir()
+    }
+
+    /// 由父节点派生一个子目录节点（共享根前缀与 watcher 集合）。
+    fn child(&self, name: &str) -> WatchNode {
+        WatchNode {
+            path: std::sync::Arc::new(PathNode {
+                name: name.into(),
+                parent: Some(std::sync::Arc::clone(&self.path)),
+                roots: std::sync::Arc::clone(&self.path.roots),
+            }),
+            watchers: std::sync::Arc::clone(&self.watchers),
+        }
+    }
+
+    /// 由监视根构造根节点。
+    fn root(
+        backend_dir: String,
+        display_dir: String,
+        watchers: std::sync::Arc<Vec<WatchWatcher>>,
+    ) -> WatchNode {
+        WatchNode {
+            path: std::sync::Arc::new(PathNode {
+                name: "".into(),
+                parent: None,
+                roots: std::sync::Arc::new(RootPrefixes {
+                    display: display_dir,
+                    backend: backend_dir,
+                }),
+            }),
+            watchers,
+        }
+    }
+}
+
 struct WatchStart {
     backend_dir: String,
     display_dir: String,
+}
+
+/// 供 `ebpf_monitor` 调用：把一条内核侧采集的事件按监视记录格式落盘。
+pub(crate) fn emit_ebpf_observation(
+    package_name: &str,
+    display_path: &str,
+    backend_path: &str,
+    operation_name: &str,
+    mask: u32,
+    tgid: u32,
+) {
+    events::emit_ebpf_observation(
+        package_name,
+        display_path,
+        backend_path,
+        operation_name,
+        mask,
+        tgid,
+    );
 }
 
 pub struct RegularAppMonitor {
@@ -353,6 +461,14 @@ impl RegularAppMonitor {
     }
 
     pub fn reconfigure(&mut self, config: &SettingsHub, force: bool) {
+        // 单后端开关：eBPF 可用且声明接管时不建树。刻意不更新 config_version——
+        // 开关关闭后版本差异会自然触发一次重建，不需要额外的失效信号。
+        if crate::ebpf_monitor::authoritative() {
+            return;
+        }
+        // eBPF 曾经接管过、现在退出了：必须强制重建一次目录树，否则"配置没变"的
+        // 捷径会让监视一直空转（eBPF 存活期间树从未建过）。
+        let force = force || crate::ebpf_monitor::take_fallback_request();
         self.refresh_max_watches();
         let version = config.config_version();
         if !force && !self.needs_rebuild && self.config_version == version {
@@ -770,21 +886,21 @@ impl RegularAppMonitor {
         let Some(start) = select_watch_start(root) else {
             return false;
         };
-        let node = WatchNode {
-            backend_dir: start.backend_dir,
-            display_dir: start.display_dir,
-            watchers: intern_watchers(vec![WatchWatcher {
+        let node = WatchNode::root(
+            start.backend_dir,
+            start.display_dir,
+            intern_watchers(vec![WatchWatcher {
                 package_name: intern_shared(&root.package_name),
                 record_display_root: intern_shared(&root.record_display_root),
                 record_from_root: intern_shared(&root.record_from_root),
                 excluded_roots: root.excluded_roots.clone().into(),
                 source: root.source,
             }]),
-        };
+        );
         repair_monitored_backend_owner_for_watchers_dir(
             &node.watchers,
-            &node.display_dir,
-            &node.backend_dir,
+            &node.display_dir(),
+            &node.backend_dir(),
         );
         self.repair_existing_public_tree(&node);
         true
@@ -856,16 +972,16 @@ impl RegularAppMonitor {
             excluded_roots: root.excluded_roots.clone().into(),
             source: root.source,
         };
-        let node = WatchNode {
-            backend_dir: start.backend_dir,
-            display_dir: start.display_dir,
-            watchers: intern_watchers(vec![watcher]),
-        };
+        let node = WatchNode::root(
+            start.backend_dir,
+            start.display_dir,
+            intern_watchers(vec![watcher]),
+        );
 
         repair_monitored_backend_owner_for_watchers_dir(
             &node.watchers,
-            &node.display_dir,
-            &node.backend_dir,
+            &node.display_dir(),
+            &node.backend_dir(),
         );
         if self.add_watch_node(&node) {
             Some(node)
@@ -895,12 +1011,14 @@ impl RegularAppMonitor {
                 log::warn!(
                     "daemon monitor existing tree repair budget reached dirs={} root={}",
                     visited_dirs,
-                    node.backend_dir
+                    node.backend_dir()
                 );
                 break;
             }
 
-            let entries = match std::fs::read_dir(&node.backend_dir) {
+            let parent_display = node.display_dir();
+            let parent_backend = node.backend_dir();
+            let entries = match std::fs::read_dir(&parent_backend) {
                 Ok(entries) => entries,
                 Err(error) => {
                     let _ = error;
@@ -912,8 +1030,8 @@ impl RegularAppMonitor {
                 if !inotify::is_safe_event_name(&name) {
                     continue;
                 }
-                let child_display_dir = paths::join(&node.display_dir, &name);
-                let child_backend_dir = paths::join(&node.backend_dir, &name);
+                let child_display_dir = paths::join(&parent_display, &name);
+                let child_backend_dir = paths::join(&parent_backend, &name);
                 let Ok(file_type) = entry.file_type() else {
                     continue;
                 };
@@ -955,15 +1073,11 @@ impl RegularAppMonitor {
                     self.mark_capacity_limited();
                     break;
                 }
-                let child = WatchNode {
-                    backend_dir: child_backend_dir,
-                    display_dir: child_display_dir,
-                    watchers: node.watchers.clone(),
-                };
+                let child = node.child(&name);
                 repair_monitored_backend_owner_for_watchers_dir(
                     &child.watchers,
-                    &child.display_dir,
-                    &child.backend_dir,
+                    &child_display_dir,
+                    &child_backend_dir,
                 );
                 if self.add_watch_node(&child)
                     && (recurse_existing_tree
@@ -993,7 +1107,8 @@ impl RegularAppMonitor {
         let mut scanned_entries = 0usize;
         self.drain_events();
         while let Some(node) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&node.backend_dir) else {
+            let parent_backend = node.backend_dir();
+            let Ok(entries) = std::fs::read_dir(&parent_backend) else {
                 continue;
             };
             for entry in entries.flatten() {
@@ -1005,7 +1120,7 @@ impl RegularAppMonitor {
                 if repaired >= MAX_PUBLIC_OWNER_REPAIR_DIRS {
                     log::warn!(
                         "daemon public owner repair limit reached root={} limit={}",
-                        root.backend_dir,
+                        root.backend_dir(),
                         MAX_PUBLIC_OWNER_REPAIR_DIRS
                     );
                     return;
@@ -1020,24 +1135,20 @@ impl RegularAppMonitor {
                 if !inotify::is_safe_event_name(&name) {
                     continue;
                 }
-                let child = WatchNode {
-                    backend_dir: paths::join(&node.backend_dir, &name),
-                    display_dir: paths::join(&node.display_dir, &name),
-                    watchers: node.watchers.clone(),
-                };
+                let child = node.child(&name);
                 if !node.watchers.iter().any(|watcher| {
                     should_descend_into_child(
                         watcher.source,
                         watcher.record_display_root.as_ref(),
-                        &child.display_dir,
+                        &child.display_dir(),
                     )
                 }) {
                     continue;
                 }
                 repair_monitored_backend_owner_for_watchers_dir(
                     &child.watchers,
-                    &child.display_dir,
-                    &child.backend_dir,
+                    &child.display_dir(),
+                    &child.backend_dir(),
                 );
                 repaired = repaired.saturating_add(1);
                 stack.push(child);
@@ -1047,7 +1158,7 @@ impl RegularAppMonitor {
         // 长期不变时按心跳补充，避免摘要把挂载与监视日志挤出 tail 窗口。
         let previous_dirs = self
             .public_owner_repair_log_dirs
-            .insert(root.backend_dir.clone(), repaired);
+            .insert(root.backend_dir(), repaired);
         self.public_owner_repair_log_count = self.public_owner_repair_log_count.saturating_add(1);
         if previous_dirs != Some(repaired)
             || self
@@ -1056,14 +1167,16 @@ impl RegularAppMonitor {
         {
             log::info!(
                 "daemon public owner repair scan root={} dirs={}",
-                root.backend_dir,
+                root.backend_dir(),
                 repaired
             );
         }
     }
 
     fn add_watch_node(&mut self, node: &WatchNode) -> bool {
-        let wd = match inotify::add_watch(self.fd, &node.backend_dir) {
+        // 本节点路径只重建一次：下面的合并查找会逐条比较已有节点。
+        let node_backend = node.backend_dir();
+        let wd = match inotify::add_watch(self.fd, &node_backend) {
             Ok(wd) => wd,
             Err(error) => {
                 self.note_add_watch_error(node, error);
@@ -1077,7 +1190,7 @@ impl RegularAppMonitor {
         // 场景仍是不同节点，事件路径推导不串视图。
         if let Some(existing) = entries
             .iter_mut()
-            .find(|existing| existing.backend_dir == node.backend_dir)
+            .find(|existing| existing.backend_dir() == node_backend)
         {
             if existing.watchers.len() == node.watchers.len()
                 && existing
@@ -1116,14 +1229,17 @@ impl RegularAppMonitor {
                          检查 /proc/sys/fs/inotify/max_user_watches",
                         errno,
                         inotify::errno_text(errno),
-                        node.backend_dir
+                        node.backend_dir()
                     );
                 }
                 self.capacity_limited = true;
             }
             inotify::AddWatchError::Missing => {}
             inotify::AddWatchError::InvalidPath => {
-                log::warn!("daemon monitor watch path invalid dir={}", node.backend_dir);
+                log::warn!(
+                    "daemon monitor watch path invalid dir={}",
+                    node.backend_dir()
+                );
             }
             inotify::AddWatchError::Other(errno) => {
                 // 限频：深目录树下同一 errno 可能连续出现上千次。
@@ -1133,7 +1249,7 @@ impl RegularAppMonitor {
                         "daemon monitor add_watch failed errno={} {} dir={} count={}",
                         errno,
                         inotify::errno_text(errno),
-                        node.backend_dir,
+                        node.backend_dir(),
                         self.add_watch_error_count
                     );
                 }
@@ -1227,8 +1343,8 @@ impl RegularAppMonitor {
         let is_dir = inotify::is_dir(mask);
         for node in nodes {
             // 节点级事件路径：display/backend 与 watcher 无关，每事件只算一次。
-            let display_path = paths::normalize(&paths::join(&node.display_dir, &name));
-            let backend_path = paths::join(&node.backend_dir, &name);
+            let display_path = paths::normalize(&paths::join(&node.display_dir(), &name));
+            let backend_path = paths::join(&node.backend_dir(), &name);
 
             // owner 修复按 (source, 作用域包) 去重：修复决策只取决于 source 与
             // redirect_root 的包名，同一目录上多个同源 watcher 的修复目标完全
@@ -1252,8 +1368,8 @@ impl RegularAppMonitor {
                     repair_monitored_backend_owner(
                         watcher.source,
                         &watcher.package_name,
-                        &node.display_dir,
-                        &node.backend_dir,
+                        &node.display_dir(),
+                        &node.backend_dir(),
                     );
                     repair_monitored_backend_owner(
                         watcher.source,
@@ -1279,11 +1395,7 @@ impl RegularAppMonitor {
                     )
                 })
             {
-                let child = WatchNode {
-                    backend_dir: backend_path.clone(),
-                    display_dir: display_path.clone(),
-                    watchers: std::sync::Arc::clone(&node.watchers),
-                };
+                let child = node.child(&name);
                 if self.add_watch_node(&child) {
                     self.expand_watch_tree_from(child, false, true);
                 }
@@ -1428,7 +1540,7 @@ impl RegularAppMonitor {
             let watchers = self.watch_nodes.get(&item.wd).and_then(|nodes| {
                 nodes
                     .iter()
-                    .find(|node| node.backend_dir == item.backend_path)
+                    .find(|node| node.backend_dir() == item.backend_path)
                     .map(|node| std::sync::Arc::clone(&node.watchers))
             });
             let Some(watchers) = watchers else {

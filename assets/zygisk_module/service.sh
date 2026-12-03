@@ -81,6 +81,12 @@ daemon_process_matches() {
   pid="$1"
   [ -n "$pid" ] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
+  # 僵尸进程同样能被 kill -0 命中、comm 也还是 srx_daemon，但它的父进程没回收它：
+  # 把它当作「在运行」会让 start_srx_daemon 永远跳过启动，模块再也起不来
+  # （真机 2026-12-03 复现：守护进程被杀死后僵尸挂在 zygisk companion 下）。
+  if grep -q "^State:.*Z" "/proc/$pid/status" 2>/dev/null; then
+    return 1
+  fi
   # 按 comm 而不是 exe 判定：daemon 的宿主会话（srx_fuse_host）与 scoped FUSE
   # 子进程（srx_fuse）都由 daemon fork 而来、exe 同样是 srx_daemon，只有 comm
   # 被 prctl 改过。若按 exe 判断，daemon 主进程崩溃后这些孤儿子进程会让存活检测
@@ -107,6 +113,9 @@ APP_STATUS_SNAPSHOT_PID_FILE="$LOGS_DIR/.app_status_snapshot.pid"
 STATS_COLLECTOR_PID_FILE="$LOGS_DIR/.stats_collector.pid"
 APP_ERROR_RING_PID_FILE="$LOGS_DIR/.app_error_ring.pid"
 APP_ERROR_RING_LOG_FILE="$LOGS_DIR/app-errors.log"
+# daemon 进程内接管 crash 环形采集后写下的标记（见 src/app_error_ring.rs）；
+# 存在时不再启动外部 logcat 采集器，避免同一份 ring 被两个写者重复写入。
+APP_ERROR_RING_INPROC_MARKER="$LOGS_DIR/.app_error_ring_inproc"
 # 主缓冲「按需窗口采集」的产物与状态（见 debug_collectors.sh）。
 APP_ERROR_WINDOW_PID_FILE="$LOGS_DIR/.app_error_window.pid"
 APP_ERROR_WINDOW_LOG_FILE="$LOGS_DIR/app-errors-window.log"

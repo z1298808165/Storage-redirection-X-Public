@@ -300,7 +300,12 @@ impl Filesystem for FuseRedirectFs {
         // 原值，根因另案处理：子进程不应在 FUSE 路径上做元数据操作。
         let max_background_enabled = config.set_max_background(128).is_ok();
         let congestion_enabled = config.set_congestion_threshold(96).is_ok();
-        let max_write_enabled = config.set_max_write(4 * 1024 * 1024).is_ok();
+        // 128 KiB 是 Linux FUSE 的默认写入上限：内核据 max_write 推导
+        // max_pages（128KiB/4KiB=32 页），每个 worker 的接收缓冲最多只会被
+        // 写满一个请求的量。此前取 4 MiB 时 max_pages=256，宿主 16 个 worker
+        // 各被写满 1 MiB，常驻合计 16.5MB——这是宿主 RES 的主要来源。
+        // 大块 I/O 由 writeback 缓存与 passthrough 直通承担，不依赖这个值。
+        let max_write_enabled = config.set_max_write(128 * 1024).is_ok();
         // 内核写回缓存：小块写先落内核页缓存、按大块回传，砍掉每请求同步往返。
         // 真机 2026-10-15：同步往返模式下 4K 写 6.9MB/s（每请求 ~550μs），远低于系统
         // FUSE 的 353MB/s。注意 writeback_cache 不是 legacy mount data 选项（传了会

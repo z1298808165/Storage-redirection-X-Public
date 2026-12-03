@@ -156,3 +156,26 @@ pub fn is_sqlite_database_or_sidecar_path(path: &str) -> bool {
     .iter()
     .any(|suffix| file_name.ends_with(suffix))
 }
+
+/// `path` 是否为 SQLite 的**边车**（`-shm` / `-wal` / `-journal`），不含主库本体。
+///
+/// 主库与边车的缺失语义不同：主库不存在代表「库还没建」，绝不能补；边车不存在则可能
+/// 只是「名字被绕过 MediaProvider 视图删掉」，补一个 0 字节同名文件就能让名字重新可
+/// 解析（见 `hook::media_fuse::ensure_empty_sqlite_sidecar`）。两类判定必须分开，
+/// 否则补位逻辑会把空库也当成缺边车的库，凭空造出孤儿文件。
+pub fn is_sqlite_sidecar_path(path: &str) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    [
+        ".db-shm",
+        ".db-wal",
+        ".db-journal",
+        ".sqlite-shm",
+        ".sqlite-wal",
+        ".sqlite-journal",
+        ".sqlite3-shm",
+        ".sqlite3-wal",
+        ".sqlite3-journal",
+    ]
+    .iter()
+    .any(|suffix| file_name.ends_with(suffix))
+}

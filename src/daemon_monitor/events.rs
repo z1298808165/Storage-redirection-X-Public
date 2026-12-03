@@ -130,6 +130,74 @@ fn is_exact_provider_caller_identity(identity: &MonitorIdentity) -> bool {
         && !identity.correlation_id.is_empty()
 }
 
+/// eBPF 后端的观察记录入口：归属直接用调用者 uid 解析出的包名，不经 watch 根。
+/// eBPF 后端的观察记录入口：归属优先用调用者 uid 直接解析出的包名
+/// （`identify_method=ebpf_uid`）；解析不出（root/系统进程）或共享 uid 组时，
+/// 沿用与 inotify 完全一致的反查链（path_owner → 请求提示 → owner_uid →
+/// 公共路径归属），不构造伪造包名。
+pub(super) fn emit_ebpf_observation(
+    package_name: &str,
+    display_path: &str,
+    backend_path: &str,
+    operation_name: &str,
+    mask: u32,
+    tgid: u32,
+) {
+    // 总开关优先：inotify 侧在关闭监视时根本不建树，eBPF 也必须停笔，
+    // 否则"关掉文件监控"之后日志还在长。
+    if !SettingsHub::instance().is_file_monitor_enabled() {
+        return;
+    }
+    // 与 inotify 路径共用同一套过滤器：否则 `excluded_operations`（如 `delete*`、
+    // `rename*`）和 `excluded_paths`（如 `Android/data`）对 eBPF 记录不生效，
+    // 用户会看到"明明过滤了却还是冒出来的记录"。
+    if should_filter_display_path(display_path, operation_name) {
+        return;
+    }
+    let identity = if package_name.is_empty() {
+        let resolved = resolve_monitor_identity("", display_path, backend_path, "ebpf");
+        if resolved.package_name.is_empty() {
+            // 反查链也给不出包名（典型：root / 系统进程写公共路径）。此时不要丢弃：
+            // 按执行者身份记录，与 inotify 对特权域的处置一致——记录语义是
+            // 「谁做的、做了什么、哪个路径」，只是主键不是应用包名。
+            let comm = std::fs::read_to_string(format!("/proc/{tgid}/comm"))
+                .map(|text| text.trim().to_string())
+                .unwrap_or_default();
+            if comm.is_empty() {
+                return;
+            }
+            MonitorIdentity {
+                package_name: comm,
+                identify_method: "executor",
+                identify_reliability: "high",
+                correlation_id: String::new(),
+            }
+        } else {
+            resolved
+        }
+    } else {
+        MonitorIdentity {
+            package_name: package_name.to_string(),
+            identify_method: "ebpf_uid",
+            identify_reliability: "high",
+            correlation_id: String::new(),
+        }
+    };
+    let paths = MonitorEventPaths {
+        backend_path: backend_path.to_string(),
+        display_path: display_path.to_string(),
+        from_path: display_path.to_string(),
+    };
+    emit_monitor_event(
+        &identity,
+        &paths,
+        &identity.package_name,
+        "ebpf",
+        mask,
+        operation_name,
+    );
+}
+
 pub(super) fn emit_monitor_event(
     identity: &MonitorIdentity,
     paths: &MonitorEventPaths,

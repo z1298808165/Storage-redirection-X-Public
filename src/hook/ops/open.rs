@@ -275,7 +275,7 @@ where
         final_path.as_ref(),
         flags,
     );
-    if is_system_writer && is_sqlite_shm_sidecar_path(path_for_decision.as_ref()) {
+    if is_system_writer && paths::is_sqlite_sidecar_path(path_for_decision.as_ref()) {
         crate::hook::media_fuse::prepare_private_owner_sqlite_sidecar(path_for_decision.as_ref());
     }
 
@@ -414,7 +414,7 @@ where
         final_path.as_ref(),
         flags,
     );
-    if is_system_writer && is_sqlite_shm_sidecar_path(path_for_decision.as_ref()) {
+    if is_system_writer && paths::is_sqlite_sidecar_path(path_for_decision.as_ref()) {
         crate::hook::media_fuse::prepare_private_owner_sqlite_sidecar(path_for_decision.as_ref());
     }
     let mut result = call_original(call_target.dirfd, call_target.path);
@@ -468,14 +468,6 @@ fn retry_fuse_fix_for_media_provider(hub: &InterceptHub) {
     } else {
         fuse_fix::retry_if_target_enabled();
     }
-}
-
-fn is_sqlite_shm_sidecar_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    (lower.ends_with(".db-shm")
-        || lower.ends_with(".sqlite-shm")
-        || lower.ends_with(".sqlite3-shm"))
-        && crate::platform::paths::is_sqlite_database_or_sidecar_path(path)
 }
 
 struct OpenCallTarget {
