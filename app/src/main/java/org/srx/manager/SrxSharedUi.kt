@@ -1,7 +1,6 @@
 package org.srx.manager
 
-import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
@@ -9,16 +8,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,11 +25,9 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -47,6 +38,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -55,58 +47,59 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.dropShadow
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.kyant.backdrop.Backdrop as KyantBackdrop
 import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import org.srx.manager.ui.component.liquidPressScale
 import org.srx.manager.ui.coui.couiCardFill
 import org.srx.manager.ui.coui.couiPanelEdge
-import org.srx.manager.ui.coui.couiPanelSurface
 import org.srx.manager.ui.liquid.lens
 import org.srx.manager.ui.liquid.vibrancy
+import org.srx.manager.ui.theme.LocalSrxBlurEnabled
 import org.srx.manager.ui.theme.LocalSrxColorScheme
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.SrxRowMetrics
 import org.srx.manager.ui.theme.SrxShapes
-import org.srx.manager.ui.theme.isSrxBlurEffectEnabled
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
 import org.srx.manager.ui.theme.isSrxThemeCoui
+import org.srx.manager.ui.theme.isSrxTopBarProgressiveBlur
 import org.srx.manager.ui.theme.srxAccentColor
 import org.srx.manager.ui.theme.srxPageBackgroundColor
-import org.srx.manager.ui.theme.srxSecondaryTextColor
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
-import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
@@ -114,24 +107,21 @@ import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.basic.TextFieldColors
+import top.yukonga.miuix.kmp.basic.TextFieldDefaults
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.blur.ProgressiveBlur
 import top.yukonga.miuix.kmp.blur.blur
 import top.yukonga.miuix.kmp.blur.drawBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.blur.progressiveBlur
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.glass.GlassDialog
+import top.yukonga.miuix.kmp.glass.GlassDialogButton
+import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Back
-import top.yukonga.miuix.kmp.material.EdgeLightSource
-import top.yukonga.miuix.kmp.material.EdgePeak
-import top.yukonga.miuix.kmp.material.EdgeStroke
-import top.yukonga.miuix.kmp.material.drawEdgeStroke
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.utils.overScrollVertical
+import top.yukonga.miuix.kmp.window.WindowDialog
 
 @Composable
 internal fun srxSuccessColor(): Color =
@@ -150,38 +140,20 @@ internal fun srxDangerColor(): Color =
 private val RoundActionSize = 38.dp
 private val RoundActionIconSize = 19.dp
 
-/** 无障碍要求的最小触控目标尺寸。 */
-internal val MinTouchTargetSize = 48.dp
-
-private val FloatingGlassStroke: EdgeStroke =
-    EdgeStroke(
-        width = 1.dp,
-        bevel = 2.dp,
-        color = Color.White.copy(alpha = 0.12f),
-        primary = EdgeLightSource(0.5f, 0.5f, -0.5f, intensity = 0.4f),
-        secondary = EdgeLightSource(0.5f, 0.6f, -0.5f, intensity = 0.25f),
-        peak = EdgePeak.Axial,
-    )
-
 internal val LocalSrxBackdrop = staticCompositionLocalOf<Backdrop?> { null }
-internal val LocalSrxBlurBackdrop = staticCompositionLocalOf<LayerBackdrop?> { null }
 
 internal val LocalSrxOverlayBackdrop = staticCompositionLocalOf<Backdrop?> { null }
 internal val LocalSrxKyantBackdrop = staticCompositionLocalOf<KyantBackdrop?> { null }
-
-@Composable
-internal fun isSrxBackdropEffectEnabled(): Boolean =
-    (isSrxLiquidGlassEnabled() || isSrxBlurEffectEnabled()) && LocalSrxBackdrop.current != null
 
 @Composable
 internal fun glassSurfaceColor(alpha: Float = 0.7f): Color =
     // COUI 的内部面板（搜索框、胶囊、内层卡片）应取 COUI 卡片色：
     // surfaceContainerHigh 在 Monet 下带壁纸色相，会把面板染上一层取色。
     if (isSrxThemeCoui()) {
-      // COUI 的面板一律是**不透明**的卡片色：带 alpha 的白叠在页面灰底上会偏灰，
-      // 和旁边 GlassCard（纯白）并排就出现"同一页两种面板色"。
-      couiPanelSurface()
-    } else if (isSrxLiquidGlassEnabled() && isSrxBlurEffectEnabled()) {
+      // COUI 的面板一律是**不透明**的卡片色：`couiPanelSurface()` 本身是半透明叠色
+      // （深色下就是「白色 10%」），必须合成到中性底上才不透明，否则深色下面板发脏。
+      couiCardFill()
+    } else if (isSrxLiquidGlassEnabled()) {
       LocalSrxColorScheme.current.surfaceContainerHigh.copy(alpha = alpha.coerceIn(0.3f, 0.9f))
     } else {
       themedSurfaceColor()
@@ -194,11 +166,100 @@ internal fun themedSurfaceColor(): Color =
     // 之前这里 primary@12% 叠 surface，等于给每张卡片都染了一层主题色。
     LocalSrxColorScheme.current.surface
 
+/**
+ * 全项目统一的输入框（弹窗里的路径、模板名称、界面缩放等都用它）。
+ *
+ * 只靠底色区分，不加描边（轮廓留给官方「聚焦画主色边框」）。底色的画法有两层考虑：
+ * 1) 不用官方默认的 `secondaryContainer`：浅色弹窗面板 #EFEFEF、默认底 #F0F0F0，只差 2–4 级灰度过；
+ * 2) 也不能交给 `TextFieldDefaults.backgroundColor`：弹窗是玻璃面板，本身有一段亮度渐变 (#E1~#ED)，半透明底色会被库再压一档，实测 22%
+ *    的墨色只画出了 7% 的效果（Δ14）， 正好落在面板的渐变区间里，看着还是"没有框"。 所以底色由外壳自己画（不透明感更强的墨色叠加），TextField 的背景与边框保持透明。
+ *
+ * 调用方传进来的 `modifier`（含 `weight` 等布局参数）落在**最外层 Box** 上；需要监听焦点的 调用方请用 `onFocusChanged` 参数，它会被直接挂到
+ * TextField 上，不依赖「焦点事件冒泡到祖先」 这种隐式行为（路径映射弹窗靠它切换私有目录徽章与路径建议列表）。
+ */
 @Composable
-internal fun subtleFieldLabelColor(): Color =
-    LocalSrxColorScheme.current.onSurfaceVariantSummary.copy(
-        alpha = if (isSrxDarkTheme()) 0.58f else 0.48f
+private fun SrxFieldShell(
+    modifier: Modifier,
+    content: @Composable (TextFieldColors) -> Unit,
+) {
+  val scheme = LocalSrxColorScheme.current
+  val dark = isSrxDarkTheme()
+  val shape = RoundedCornerShape(TextFieldDefaults.CornerRadius)
+  Box(
+      modifier
+          .clip(shape)
+          .background(scheme.onSurface.copy(alpha = if (dark) 0.10f else 0.07f), shape)
+  ) {
+    content(
+        TextFieldDefaults.textFieldColors(
+            backgroundColor = Color.Transparent,
+            labelColor = scheme.onSurfaceVariantSummary.copy(alpha = if (dark) 0.62f else 0.52f),
+            borderColor = scheme.primary,
+        )
     )
+  }
+}
+
+@Composable
+internal fun SrxTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    insideMargin: DpSize = TextFieldDefaults.InsideMargin,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    singleLine: Boolean = true,
+    onFocusChanged: ((Boolean) -> Unit)? = null,
+) {
+  SrxFieldShell(modifier) { colors ->
+    top.yukonga.miuix.kmp.basic.TextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = Modifier.fillMaxWidth().srxFieldFocus(onFocusChanged),
+        insideMargin = insideMargin,
+        colors = colors,
+        label = label,
+        useLabelAsPlaceholder = true,
+        singleLine = singleLine,
+        leadingIcon = leadingIcon,
+        trailingIcon = trailingIcon,
+    )
+  }
+}
+
+@Composable
+internal fun SrxTextField(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    insideMargin: DpSize = TextFieldDefaults.InsideMargin,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    singleLine: Boolean = true,
+    onFocusChanged: ((Boolean) -> Unit)? = null,
+) {
+  SrxFieldShell(modifier) { colors ->
+    top.yukonga.miuix.kmp.basic.TextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = Modifier.fillMaxWidth().srxFieldFocus(onFocusChanged),
+        insideMargin = insideMargin,
+        colors = colors,
+        label = label,
+        useLabelAsPlaceholder = true,
+        singleLine = singleLine,
+        leadingIcon = leadingIcon,
+        trailingIcon = trailingIcon,
+    )
+  }
+}
+
+/** 只在需要时才挂焦点监听，避免每个输入框都多一个 focus 节点。 */
+private fun Modifier.srxFieldFocus(onFocusChanged: ((Boolean) -> Unit)?): Modifier =
+    if (onFocusChanged == null) this
+    else this.onFocusChanged { state -> onFocusChanged(state.isFocused) }
 
 @Composable
 internal fun capsuleContainerColor(): Color =
@@ -211,11 +272,9 @@ internal fun capsuleSelectedColor(): Color =
 @Composable
 internal fun Modifier.glassPanel(
     shape: Shape,
-    shadowAlpha: Float = 0.08f,
 ): Modifier {
   val dark = isSrxDarkTheme()
   val liquid = isSrxLiquidGlassEnabled()
-  val blurEnabled = isSrxBlurEffectEnabled()
   // COUI 有自己的材质语言（实色 + contour），叠一层 Miuix 液态玻璃会让同一个页面里
   // 「走 COUI Card 的卡片」和「走 glassPanel 的容器（应用列表、概览大卡）」出现两种底色：
   // 一个平涂 cardBackground，一个被模糊/折射染成渐变色，深色模式下对比尤其明显。
@@ -224,64 +283,77 @@ internal fun Modifier.glassPanel(
     return this.background(couiCardFill(), shape)
   }
   val backdrop = LocalSrxBackdrop.current
-  val hasBackdrop = backdrop != null && (liquid || blurEnabled)
-  // 卡片/弹窗表面统一用官方 surface：不再按材质开关在 surfaceContainer 上叠 alpha。
-  // 半透明 + 背后渐变会让浅色卡片看起来"被染色"，与 KernelSU 管理器的原生观感不同。
-  // COUI 下必须取 COUI 自己的卡片色：LocalSrxColorScheme.surface 是「页面底」那一层，
-  // 用它铺列表/大卡就等于把页面灰又涂了一遍，和白色卡片不是同一个色。
-  val surface = if (isSrxThemeCoui()) couiPanelSurface() else LocalSrxColorScheme.current.surface
-  // 顶部柔光收一档：原值在大面积卡片上会把底色"提亮成奶白"，
-  // 与下方列表卡片并排时能看出色差（概览页那两张卡最明显）。
-  val sheen = Color.White.copy(alpha = if (dark) 0.02f else 0.04f)
-  val rim = Color.White.copy(alpha = if (dark) 0.08f else 0.16f)
-  return this.dropShadow(
-          shape = shape,
-          shadow =
-              Shadow(
-                  radius = if (liquid) 18.dp else 10.dp,
-                  color = if (dark) Color.Black else Color(0xFF667895),
-                  alpha = shadowAlpha * if (liquid) 1.1f else 0.8f,
-              ),
+  val hasBackdrop = backdrop != null
+  // 卡片底取官方 Card 的默认色 surfaceContainer：它带一档中性化后的取色相，与官方示例一致；
+  // 直接用 surface（纯白）会把动态取色的那层染色丢掉，再用半透明叠 alpha 又会让卡片"被染色"。
+  val surface = LocalSrxColorScheme.current.surfaceContainer
+  // 卡片不画投影：官方示例的 Card 是纯平（squircle 底 + 玻璃材质），没有 elevation；
+  // 之前用的 dropShadow(shape, Shadow) 在当前 Compose 版本会按矩形边界铺阴影，
+  // 圆角卡片背后就多出一块直角灰色底——这正是反复出现的「灰色直角背景」。
+  return this.then(
+      if (hasBackdrop) {
+        Modifier.clip(shape)
+            .drawBackdrop(
+                backdrop = requireNotNull(backdrop),
+                shape = { shape },
+                effects = {
+                  if (liquid) vibrancy()
+                  blur(32.dp.toPx(), 32.dp.toPx())
+                  if (liquid) {
+                    lens(
+                        refractionHeight = 15.dp.toPx(),
+                        refractionAmount = 16.dp.toPx(),
+                        depthEffect = true,
+                        chromaticAberration = 0.24f,
+                    )
+                  }
+                },
+                onDrawSurface = {
+                  // 只画底色：官方玻璃面板默认不带顶部柔光/白色描边，之前叠的 sheen+rim
+                  // 在深色下会把整块卡片提亮成灰白（用户反馈"卡片泛白"）。
+                  drawGlassShape(shape, surface)
+                },
+                onDrawFront = {},
+            )
+      } else {
+        Modifier.background(surface, shape)
+      },
+  )
+}
+
+/**
+ * 按形状填充（而不是 drawRect）。
+ *
+ * 玻璃材质的 `onDrawSurface`/`onDrawFront` 跑在 drawBackdrop 自己的绘制层里，外层的 `clip(shape)` 不保证作用到这里；直接
+ * `drawRect` 会在圆角卡片背后留下一块**直角矩形** （浅色下就是用户看到的那圈灰色直角底）。这里按 shape 的 outline 填充，圆角/圆形都裁得干净。
+ */
+internal fun DrawScope.drawGlassShape(shape: Shape, color: Color, alpha: Float = 1f) {
+  drawGlassShape(shape, SolidColor(color), alpha)
+}
+
+internal fun DrawScope.drawGlassShape(shape: Shape, brush: Brush, alpha: Float = 1f) {
+  when (val outline = shape.createOutline(size, layoutDirection, this)) {
+    is Outline.Rectangle -> {
+      val r = outline.rect
+      drawRect(
+          brush = brush,
+          topLeft = Offset(r.left, r.top),
+          size = Size(r.width, r.height),
+          alpha = alpha,
       )
-      .then(
-          if (hasBackdrop) {
-            Modifier.clip(shape)
-                .drawBackdrop(
-                    backdrop = requireNotNull(backdrop),
-                    shape = { shape },
-                    effects = {
-                      if (liquid) vibrancy()
-                      if (blurEnabled) blur(32.dp.toPx(), 32.dp.toPx())
-                      if (liquid) {
-                        lens(
-                            refractionHeight = 15.dp.toPx(),
-                            refractionAmount = 16.dp.toPx(),
-                            depthEffect = true,
-                            chromaticAberration = 0.24f,
-                        )
-                      }
-                    },
-                    onDrawSurface = {
-                      drawRect(surface)
-                      if (liquid) {
-                        drawRect(sheen)
-                        drawRect(rim, alpha = 0.35f)
-                      }
-                    },
-                    onDrawFront = {
-                      if (liquid) {
-                        drawEdgeStroke(
-                            shape = shape,
-                            stroke = FloatingGlassStroke,
-                            alpha = if (dark) 0.72f else 0.68f,
-                        )
-                      }
-                    },
-                )
-          } else {
-            Modifier.background(surface, shape)
-          },
+    }
+    is Outline.Rounded -> {
+      val r = outline.roundRect
+      drawRoundRect(
+          brush = brush,
+          topLeft = Offset(r.left, r.top),
+          size = Size(r.width, r.height),
+          cornerRadius = CornerRadius(r.topLeftCornerRadius.x, r.topLeftCornerRadius.y),
+          alpha = alpha,
       )
+    }
+    is Outline.Generic -> drawPath(outline.path, brush, alpha = alpha)
+  }
 }
 
 /**
@@ -341,6 +413,11 @@ internal fun GlassCard(
     cornerRadius: Dp = SrxShapes.card,
     insideMargin: PaddingValues = PaddingValues(0.dp),
     shadowAlpha: Float = 0.1f,
+    /**
+     * 是否撑满可用宽度。COUI 分支是自绘 Column，默认铺满（页面级容器都靠它）； 内容本身很窄的控件（例如应用页的用户切换按钮）要传 false，否则右侧会留一大片空白。 Miuix
+     * 分支用官方 `Card`，它自己按内容取宽，这里不需要额外干预。
+     */
+    fillWidth: Boolean = true,
     content: @Composable () -> Unit,
 ) {
   if (isSrxThemeCoui()) {
@@ -361,7 +438,7 @@ internal fun GlassCard(
     Column(
         modifier =
             modifier
-                .fillMaxWidth()
+                .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
                 .background(couiFill, RoundedCornerShape(cornerRadius))
                 .then(
                     if (shadowAlpha > 0f) Modifier.couiPanelEdge(cornerRadius = cornerRadius)
@@ -373,12 +450,18 @@ internal fun GlassCard(
     }
     return
   }
-  val shape = RoundedCornerShape(cornerRadius)
+  // 与官方示例一致：卡片就是官方 Card（squircle 底 + surfaceContainer），不采样背景、
+  // 没有玻璃材质、没有 elevation。之前每张卡片都叠一层 blur/lens 的 RenderEffect，
+  // 页面里十几张卡就是十几条采样链，滑动与转场都被拖慢。
   Card(
-      modifier = modifier.glassPanel(shape, shadowAlpha),
+      // 行数/内容变化时卡片撑开或收起（现在是纯色卡片，尺寸动画没有额外渲染成本）。
+      modifier =
+          modifier.animateContentSize(
+              animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
+          ),
       cornerRadius = cornerRadius,
       insideMargin = insideMargin,
-      colors = CardDefaults.defaultColors(color = Color.Transparent),
+      colors = CardDefaults.defaultColors(color = LocalSrxColorScheme.current.surfaceContainer),
   ) {
     content()
   }
@@ -407,100 +490,60 @@ internal fun CenteredDialog(
     content: @Composable () -> Unit,
 ) {
   val backdrop = LocalSrxOverlayBackdrop.current ?: LocalSrxBackdrop.current
-  val couiStyle = isSrxThemeCoui()
-  val shape = RoundedCornerShape(SrxShapes.card)
-  val dark = isSrxDarkTheme()
-  val outsideClick = remember { MutableInteractionSource() }
-  val insideClick = remember { MutableInteractionSource() }
-  if (!show) return
-  // 用标准 Compose Dialog 自绘：MiuixPopupUtils.DialogLayout 依赖 Miuix 根 Scaffold，
-  // COUI 主题下没有该宿主会让弹窗完全不渲染（两主题弹窗全部点不开的根因）。
-  Dialog(
-      onDismissRequest = onDismiss,
-      properties =
-          DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-  ) {
-    BackHandler(enabled = show, onBack = onDismiss)
+  // 两个主题的弹窗内容完全一致：跑在自己的 Composition 里，backdrop 与「弹窗内」标记
+  // 必须在内部重新提供，否则弹窗里的卡片/输入框会拿到页面级色板与空采样。
+  val dialogContent: @Composable () -> Unit = {
     CompositionLocalProvider(
         LocalSrxBackdrop provides backdrop,
         LocalSrxInsideDialog provides true,
     ) {
-      Box(
-          modifier =
-              Modifier.fillMaxSize()
-                  .background(Color.Black.copy(alpha = if (dark) 0.5f else 0.3f))
-                  .clickable(
-                      interactionSource = outsideClick,
-                      indication = null,
-                      onClick = onDismiss,
-                  ),
-      ) {
-        // 与 COUI 弹窗一致：手机上贴底对齐但**离开底边**（Alignment.BottomCenter +
-        // outsideMargin），而不是 Miuix OverlayBottomSheet 那种 edge-to-edge 贴死。
-        // imePadding 放在内容层，输入法弹出时整块上移。
-        Box(
-            modifier = Modifier.fillMaxSize().imePadding(),
-            contentAlignment = Alignment.BottomCenter,
-        ) {
-          Card(
-              modifier =
-                  modifier
-                      .padding(
-                          start = outsideMargin.width,
-                          end = outsideMargin.width,
-                          bottom = outsideMargin.height,
-                      )
-                      .widthIn(max = maxWidth)
-                      .fillMaxWidth()
-                      .dropShadow(
-                          shape = shape,
-                          shadow =
-                              Shadow(
-                                  radius = 18.dp,
-                                  color = Color.Black,
-                                  alpha = if (dark) 0.28f else 0.12f,
-                              ),
-                      )
-                      .clickable(interactionSource = insideClick, indication = null) {},
-              cornerRadius = SrxShapes.card,
-              insideMargin =
-                  PaddingValues(
-                      horizontal = insideMargin.width,
-                      vertical = insideMargin.height,
-                  ),
-              // Miuix Card 默认色是 surfaceContainer（动态色板下偏暖），与卡片用的
-              // surface 不一致会显粉，统一取 surface。
-              colors =
-                  CardDefaults.defaultColors(
-                      color =
-                          // COUI 的 cardBackground 是「白色 10%」这类叠色，
-                          // 先在页面底上合成成实色再用，否则面板半透明会透出页面。
-                          if (couiStyle) couiCardFill()
-                          // Miuix 侧同样要分层次：面板取 surface 往黑压一档，
-                          // 里面的玻璃卡片（固定用 surface + 投影）才会浮起来。
-                          // 不分档时两者同色，深色下完全看不出弹窗边界。
-                          else srxElevatedSurfaceColor()
-                  ),
-          ) {
-            Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-              if (title != null) {
-                Text(title, fontWeight = FontWeight.Black, fontSize = 17.sp, lineHeight = 21.sp)
-              }
-              if (summary != null) {
-                Text(
-                    summary,
-                    color = srxSecondaryTextColor(),
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                )
-              }
-              content()
-            }
-          }
-        }
-      }
+      Column(verticalArrangement = Arrangement.spacedBy(16.dp)) { content() }
     }
   }
+  if (!isSrxThemeCoui()) {
+    // Miuix 主题：官方 GlassDialog（miuix-glass）。布局、进出场、遮罩、玻璃材质与
+    // 尺寸档位全部由库提供；backdrop 为 null（关闭模糊 / 设备不支持 RuntimeShader）时
+    // 库自动用 containerColor 画不透明表面。
+    // 注意：不能用 if (show) 包住调用——离场动画期间组合必须保留，由库按 show 自行收尾。
+    GlassDialog(
+        show = show,
+        onDismissRequest = onDismiss,
+        backdrop = backdrop,
+        modifier = modifier,
+        title = title,
+        titleColor = LocalSrxColorScheme.current.onSurface,
+        summary = summary,
+        summaryColor = LocalSrxColorScheme.current.onSurfaceVariantSummary,
+        cornerRadius = SrxShapes.card,
+        maxWidth = maxWidth,
+        outsideMargin = outsideMargin,
+        insideMargin = insideMargin,
+        containerColor = top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.background,
+        content = dialogContent,
+    )
+    return
+  }
+  if (!show) return
+  // COUI 主题：官方窗口级对话框。COUI 的主题树里没有 Miuix Scaffold 宿主，
+  // GlassDialog 不会渲染；这里保留独立的 Window 承载，两套主题的关闭逻辑保持一致。
+  WindowDialog(
+      show = show,
+      title = title,
+      // 弹窗跑在独立 Window 里，DialogDefaults 取的是那个窗口的默认（浅色）Miuix 主题，
+      // 深色模式下标题会变成黑字看不清。这里显式从当前页面色板取值。
+      titleColor = LocalSrxColorScheme.current.onSurface,
+      summary = summary,
+      summaryColor = LocalSrxColorScheme.current.onSurfaceVariantSummary,
+      modifier = modifier,
+      maxWidth = maxWidth,
+      outsideMargin = outsideMargin,
+      insideMargin = insideMargin,
+      cornerRadius = SrxShapes.card,
+      // COUI 下库默认的 surface 是「页面底」那一层，压在卡片上会发灰；弹窗面板与 COUI 卡片同色。
+      backgroundColor = couiCardFill(),
+      onDismissRequest = onDismiss,
+      content = dialogContent,
+  )
 }
 
 /**
@@ -599,152 +642,6 @@ internal fun Modifier.srxPanelSurface(
 /** 标记当前位于 GlassTopAppBar 内：顶栏按钮要继承玻璃材质（库里的 context 是 internal）。 */
 internal val LocalSrxGlassTopBar = androidx.compose.runtime.compositionLocalOf { false }
 
-/** Eta 的有向边缘光：只有上下两个峰值，向左右连续衰减到透明。 抽成共享函数，玻璃按钮和"无采样玻璃"（关于页）用同一套，避免一边是圆环一边是弧光。 */
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSrxEdgeLight(
-    dark: Boolean,
-    shape: Shape? = null,
-    inset: Float = 1.dp.toPx(),
-    // 上下峰值不要拉太开：Eta 的 lit band 上下是对称的，
-    // 之前 top 0.78 / bottom 0.38 会让顶部显得过亮、底部像没光。
-    topPeak: Float = if (dark) 0.30f else 0.62f,
-    bottomPeak: Float = if (dark) 0.24f else 0.44f,
-) {
-  // 非圆形（行内 +/X 是 10dp 圆角矩形）：用轮廓描边 + 竖向渐变，
-  // 顶边白、中间透明、底边白，左右竖边自然是透明的。
-  if (shape != null && shape != CircleShape) {
-    val outline = shape.createOutline(size, layoutDirection, this)
-    val path =
-        when (outline) {
-          is androidx.compose.ui.graphics.Outline.Generic -> outline.path
-          is androidx.compose.ui.graphics.Outline.Rounded ->
-              Path().apply { addRoundRect(outline.roundRect) }
-          is androidx.compose.ui.graphics.Outline.Rectangle ->
-              Path().apply { addRect(outline.rect) }
-        }
-    drawPath(
-        path = path,
-        brush =
-            Brush.verticalGradient(
-                listOf(
-                    Color.White.copy(alpha = topPeak),
-                    Color.Transparent,
-                    Color.White.copy(alpha = bottomPeak),
-                )
-            ),
-        style = Stroke(width = 1.1.dp.toPx()),
-    )
-    return
-  }
-  val center = Offset(size.width / 2f, size.height / 2f)
-  // 之前用 5 个等距色标，alpha 要在 90° 里从 0 爬到峰值，绝大多数角度都只是半亮，
-  // 所以怎么调峰值都不显眼。这里按角度逐点采样（每 5° 一个色标），
-  // 峰值附近形成一小段"平台"，再向左右余弦衰减——这才是 Eta 的 dot(n,L)^2 布光观感。
-  fun intensity(angle: Float, peak: Float): Float {
-    val d = ((angle - 270f + 540f) % 360f) - 180f // 到顶部的角距（-180..180）
-    val t = (kotlin.math.abs(d) / 90f).coerceIn(0f, 1f)
-    val falloff = (0.5f * (1f + kotlin.math.cos(Math.PI * t))).toFloat()
-    return peak * falloff * falloff
-  }
-
-  fun bottomIntensity(angle: Float, peak: Float): Float {
-    val d = ((angle - 90f + 540f) % 360f) - 180f
-    val t = (kotlin.math.abs(d) / 90f).coerceIn(0f, 1f)
-    val falloff = (0.5f * (1f + kotlin.math.cos(Math.PI * t))).toFloat()
-    return peak * falloff * falloff
-  }
-
-  val stops =
-      (0..72).map { i ->
-        val fraction = i / 72f
-        val angle = fraction * 360f
-        val alpha =
-            maxOf(intensity(angle, topPeak), bottomIntensity(angle, bottomPeak)).coerceIn(0f, 1f)
-        fraction to Color.White.copy(alpha = alpha)
-      }
-  drawCircle(
-      brush = Brush.sweepGradient(*stops.toTypedArray(), center = center),
-      radius = (size.minDimension / 2f - inset).coerceAtLeast(1f),
-      style = Stroke(width = 1.3.dp.toPx()),
-  )
-}
-
-/**
- * 全项目统一的「玻璃圆钮」材质：Eta 的 puredThinGlass 同款 —— backdrop 采样 + 模糊 + 折射/色散 + 低透明填充 + 细高光描边。顶栏按钮、行内
- * +/X、关于页返回都用它， 只通过 [fillAlpha] 调透明度；[progressive] 用于顶栏那种上糊下清的渐进模糊。 没有 backdrop
- * 的场合（例如某些弹窗）由调用方回落到原来的实心面板。
- */
-@Composable
-internal fun Modifier.srxGlassButtonSurface(
-    backdrop: top.yukonga.miuix.kmp.blur.Backdrop,
-    shape: Shape = CircleShape,
-    fillAlpha: Float,
-    blurRadius: Dp = 24.dp,
-    progressive: Boolean = false,
-    edgeLight: Boolean = true,
-): Modifier {
-  val dark = isSrxDarkTheme()
-  val layer =
-      backdrop as? LayerBackdrop
-          ?: return this.background(
-              Color.White.copy(alpha = fillAlpha * 0.6f),
-              shape,
-          )
-  return this.clip(shape)
-      .drawBackdrop(
-          backdrop = layer,
-          shape = { shape },
-          effects = {
-            vibrancy()
-            // Eta 的顶栏按钮用的是渐进模糊：上边最糊、往下逐渐变清晰，
-            // 比均匀 blur 更有玻璃层次/质感。
-            if (progressive)
-                progressiveBlur(
-                    blurRadius.toPx(),
-                    blurRadius.toPx(),
-                    gradient = ProgressiveBlur.Top.copy(curve = 0.25f),
-                )
-            else blur(blurRadius.toPx(), blurRadius.toPx())
-            lens(
-                refractionHeight = 10.dp.toPx(),
-                refractionAmount = 10.dp.toPx(),
-                depthEffect = true,
-                chromaticAberration = 0.18f,
-            )
-          },
-          onDrawSurface = {
-            // 玻璃体做上亮下暗的极淡竖向渐变：浅色页面本身接近纯白，
-            // 若整体同色，白色边缘光就没有对比、看着"不亮"；压一点底部才有凸起感。
-            // 深色下白色填充要按比例收：同样的 0.14+0.05 在暗底上会糊成一块白光。
-            val whiteTone = if (dark) 0.35f else 1f
-            drawRect(
-                Brush.verticalGradient(
-                    listOf(
-                        Color.White.copy(alpha = (fillAlpha + 0.05f) * whiteTone),
-                        Color.Black.copy(alpha = if (dark) 0.10f else 0.045f),
-                    )
-                )
-            )
-            // 顶部偏上的径向高光：模拟玻璃受光面，让圆钮看起来是凸的而不是平片。
-            drawCircle(
-                brush =
-                    Brush.radialGradient(
-                        listOf(
-                            Color.White.copy(alpha = if (dark) 0.05f else 0.12f),
-                            Color.Transparent,
-                        ),
-                        center = Offset(this.size.width / 2f, this.size.height * 0.40f),
-                        radius = this.size.minDimension * 0.62f,
-                    ),
-                radius = this.size.minDimension / 2f,
-            )
-          },
-          onDrawFront = { if (edgeLight) drawSrxEdgeLight(dark, shape = shape) },
-      )
-}
-
-/** 没有 backdrop 但有渐变背景的页面（例如关于页）：用无采样版玻璃按钮。 */
-internal val LocalSrxGlassFallbackButton = androidx.compose.runtime.compositionLocalOf { false }
-
 @Composable
 internal fun RoundIconAction(
     icon: ImageVector,
@@ -753,186 +650,94 @@ internal fun RoundIconAction(
     modifier: Modifier = Modifier,
     danger: Boolean = false,
     enabled: Boolean = true,
+    /** 页内按钮的触控尺寸；玻璃顶栏内忽略（由 `GlassTopAppBar.buttonSize` 统一）。 */
     size: Dp = RoundActionSize,
     iconSize: Dp = RoundActionIconSize,
+    /**
+     * 只要图标、不要底色。
+     *
+     * 只在页内位置（关于页返回、弹窗标题栏关闭）保证成立；玻璃顶栏里的按钮底色由 `GlassTopAppBar` 按折叠进度统一控制（未滚动时无底色，折叠后出玻璃圆），
+     * 这是官方行为，调用方无法也不应该逐页覆盖。
+     */
+    plain: Boolean = false,
 ) {
-  val color = if (danger) LocalSrxColorScheme.current.error else LocalSrxColorScheme.current.primary
-  val glassBackdrop = LocalSrxBackdrop.current
-  if (LocalSrxGlassTopBar.current && glassBackdrop != null) {
-    // Eta 的顶栏按钮是「有轮廓的模糊玻璃圆」：这里保留我们自己的圆钮材质，
-    // 靠低填充 + 模糊 + 一圈淡描边形成透明圆；顶层 GlassTopAppBar 不再叠第二层胶囊。
-    val interaction = remember { MutableInteractionSource() }
-    Box(
-        modifier = modifier.sizeIn(minWidth = MinTouchTargetSize, minHeight = MinTouchTargetSize),
-        contentAlignment = Alignment.Center,
-    ) {
-      // 玻璃材质本身 inner.alpha = 1（库把采样到的 backdrop 整块画成不透明），
-      // 所以只在 fill 上给透明度没用——必须把整层玻璃的图层 alpha 降下来，
-      // 页面底才会真正透出来。图标单独放在上层，保持全不透明。
-      val darkTop = isSrxDarkTheme()
-      val glassLayerAlpha = if (darkTop) 0.62f else 0.50f
-      // 玻璃圆必须和图标一样是 size(38dp)；之前 matchParentSize 撑到 48dp 命中区，
-      // 所以看起来"变大了"。48dp 只用于点击区域，视觉尺寸不跟着变。
-      Box(
-          modifier =
-              Modifier.size(size)
-                  .graphicsLayer { alpha = glassLayerAlpha * if (enabled) 1f else 0.45f }
-                  // 用完整材质（vibrancy + lens + sheen/rim）而不是 light 模式：
-                  // 整体 alpha 已经负责通透，材质负责 Eta 那种玻璃质感。
-                  .srxGlassButtonSurface(
-                      backdrop = glassBackdrop,
-                      fillAlpha = 0.05f,
-                      blurRadius = 24.dp,
-                      progressive = true,
-                      edgeLight = false,
-                  )
-      )
-      // 边缘光必须画在降 alpha 的玻璃层**外面**：Eta 的 lit band 是满强度叠加，
-      // 之前放在 alpha 图层里会被 0.5 乘掉一半，所以怎么调都"不亮"。
-      Box(
-          modifier =
-              Modifier.size(size).drawWithContent {
-                drawContent()
-                // 顶栏按钮背后是顶栏自己的模糊带，玻璃本体又降过 alpha，
-                // 同一组峰值在设置/主题页会明显比关于页暗——这里按页面底独立提亮。
-                drawSrxEdgeLight(
-                    darkTop,
-                    topPeak = if (darkTop) 0.52f else 0.80f,
-                    bottomPeak = if (darkTop) 0.40f else 0.62f,
-                )
-              }
-      )
-      Box(
-          modifier =
-              Modifier.size(size)
-                  .liquidPressScale(interaction)
-                  .alpha(if (enabled) 1f else 0.45f)
-                  .clickable(
-                      enabled = enabled,
-                      interactionSource = interaction,
-                      indication = null,
-                      onClick = onClick,
-                  ),
-          contentAlignment = Alignment.Center,
-      ) {
-        Icon(
-            icon,
-            contentDescription = contentDescription,
-            tint = color,
-            modifier = Modifier.size(iconSize),
-        )
+  val scheme = LocalSrxColorScheme.current
+  val tint =
+      if (enabled) {
+        if (danger) scheme.error else scheme.primary
+      } else {
+        scheme.disabledOnSurface
       }
+  // 官方写法分两种，二者都不自绘圆底：
+  // 1) 玻璃顶栏内 —— GlassIconButton + inheritTopBarMaterial，尺寸/填充/描边/投影由
+  //    GlassTopAppBar 的 buttonSize / buttonFill / buttonStroke / buttonShadow 统一下发；
+  //    之前在外面再铺一层实心圆，等于把官方材质盖掉一层，浅色页面上还会出现"双圈"。
+  // 2) 页内位置（行内删除 X、弹窗标题栏关闭、关于页返回）—— 官方 IconButton。
+  if (LocalSrxGlassTopBar.current) {
+    // 官方 GlassIconButton 没有 enabled 参数：禁用态用无障碍 semantics + 半透明表面表达，
+    // 并在回调里拦住点击——否则"删除配置"这类按钮在禁用时仍会打开确认弹窗。
+    top.yukonga.miuix.kmp.glass.GlassIconButton(
+        onClick = { if (enabled) onClick() },
+        modifier = modifier.semantics { if (!enabled) disabled() },
+        inheritTopBarMaterial = true,
+        surfaceAlpha = if (enabled) 1f else 0.45f,
+    ) {
+      Icon(
+          imageVector = icon,
+          contentDescription = contentDescription,
+          tint = tint,
+          modifier = Modifier.size(iconSize),
+      )
     }
     return
   }
-  // 关于页优先：即使 BgEffectBackground 提供了 backdrop 也不能用它采样
-  // （之前叠层触发过 libhwui 崩溃），所以无条件走无采样玻璃。
-  if (LocalSrxGlassFallbackButton.current) {
-    val fallbackDark = isSrxDarkTheme()
-    // 关于页：BgEffectBackground 自带渐变背景，不能再叠一层 layerBackdrop（会触发
-    // libhwui pinImages native 崩溃）。这里用无采样版：低透明填充 + 亮边 + 内阴影，
-    // 叠在渐变背景上观感和玻璃一致。
-    val interaction = remember { MutableInteractionSource() }
-    Box(
-        modifier = modifier.sizeIn(minWidth = MinTouchTargetSize, minHeight = MinTouchTargetSize),
-        contentAlignment = Alignment.Center,
-    ) {
-      Box(
-          modifier =
-              Modifier.size(size)
-                  .clip(CircleShape)
-                  .graphicsLayer { alpha = if (enabled) 0.50f else 0.24f }
-                  .background(Color.White.copy(alpha = 0.16f), CircleShape)
-      )
-      Box(
-          modifier =
-              Modifier.size(size).drawWithContent {
-                drawContent()
-                drawSrxEdgeLight(fallbackDark)
-              }
-      )
-      // 图标不能跟着玻璃层一起降 alpha，否则箭头会淡到看不见。
-      Box(
-          modifier =
-              Modifier.size(size)
-                  .liquidPressScale(interaction)
-                  .alpha(if (enabled) 1f else 0.45f)
-                  .clickable(
-                      enabled = enabled,
-                      interactionSource = interaction,
-                      indication = null,
-                      onClick = onClick,
-                  ),
-          contentAlignment = Alignment.Center,
-      ) {
-        Icon(
-            icon,
-            contentDescription = contentDescription,
-            tint = color,
-            modifier = Modifier.size(iconSize),
-        )
-      }
-    }
-    return
-  }
-  Box(
-      modifier =
-          modifier
-              // 圆形按钮视觉尺寸小于无障碍基线的 48dp，这里把可点击区域撑到基线大小，
-              // 内层保持原有视觉尺寸，外观不变。
-              .sizeIn(minWidth = MinTouchTargetSize, minHeight = MinTouchTargetSize),
-      contentAlignment = Alignment.Center,
+  // 页内动作（行内删除 X、弹窗标题栏关闭、关于页返回）：官方 IconButton，底色、圆角、
+  // 按压缩放交给库；plain 只保留图标本身。
+  top.yukonga.miuix.kmp.basic.IconButton(
+      onClick = onClick,
+      modifier = modifier.semantics { if (!enabled) disabled() },
+      enabled = enabled,
+      backgroundColor = if (plain) Color.Transparent else tint.copy(alpha = 0.10f),
+      cornerRadius = size / 2,
+      minWidth = size,
+      minHeight = size,
   ) {
-    RoundIconActionSurface(
-        icon = icon,
+    Icon(
+        imageVector = icon,
         contentDescription = contentDescription,
-        onClick = onClick,
-        color = color,
-        danger = danger,
-        enabled = enabled,
-        size = size,
-        iconSize = iconSize,
+        tint = tint,
+        modifier = Modifier.size(iconSize),
     )
   }
 }
 
+/**
+ * 输入框/搜索框内的小尺寸强调色开关（32dp）。
+ *
+ * 这些位置不该用顶栏的玻璃材质：它们贴在输入框里、背景是输入框自己的底色，套玻璃会显得 比输入框还"重"。统一成「强调色淡底 + 强调色图标」的轻量形态。
+ */
 @Composable
-private fun RoundIconActionSurface(
+internal fun SrxInlineToggleIcon(
     icon: ImageVector,
     contentDescription: String,
+    active: Boolean,
     onClick: () -> Unit,
-    color: Color,
-    danger: Boolean,
-    enabled: Boolean,
-    size: Dp,
-    iconSize: Dp,
+    modifier: Modifier = Modifier,
 ) {
-  // 用「实心面板 + 投影 + 顶高光」而不是半透明填充：14% 的色块在浅色页面上
-  // 和背景几乎同色，看起来就是一块平的圆（用户反馈"没有质感和立体感"）。
-  // 面板取 surface 系颜色保持与卡片同族，靠投影和高光给出厚度。
-  val interactionSource = remember { MutableInteractionSource() }
-  val dark = isSrxDarkTheme()
-  val seed = LocalSrxColorScheme.current
-  val tint = if (danger) seed.error else color
-  Box(
-      modifier =
-          Modifier.size(size)
-              .srxPanelSurface(shape = CircleShape)
-              .liquidPressScale(interactionSource)
-              .alpha(if (enabled) 1f else 0.45f)
-              .clickable(
-                  enabled = enabled,
-                  interactionSource = interactionSource,
-                  indication = null,
-                  onClick = onClick,
-              ),
-      contentAlignment = Alignment.Center,
+  val accent = srxAccentColor()
+  top.yukonga.miuix.kmp.basic.IconButton(
+      onClick = onClick,
+      modifier = modifier,
+      minWidth = 32.dp,
+      minHeight = 32.dp,
+      cornerRadius = 16.dp,
+      backgroundColor = accent.copy(alpha = if (active) 0.2f else 0.1f),
   ) {
     Icon(
-        icon,
+        imageVector = icon,
         contentDescription = contentDescription,
-        tint = tint,
-        modifier = Modifier.size(iconSize),
+        tint = accent,
+        modifier = Modifier.size(18.dp),
     )
   }
 }
@@ -950,14 +755,36 @@ internal fun GlassTextButton(
     danger: Boolean = false,
     enabled: Boolean = true,
 ) {
+  if (!isSrxThemeCoui()) {
+    // Miuix：官方弹窗动作按钮，普通/主操作/危险三种角色、填充色、按压缩放与 16dp 圆角都由库给定。
+    // 高度仍按 48dp（库默认 50dp），与页面里其它 48dp 控件对齐；宽度由外层 weight/fillMaxWidth 决定。
+    GlassDialogButton(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        role =
+            when {
+              danger -> GlassDialogButtonRole.Destructive
+              primary -> GlassDialogButtonRole.Primary
+              else -> GlassDialogButtonRole.Normal
+            },
+        minHeight = 48.dp,
+    ) {
+      Text(
+          text = text,
+          style = top.yukonga.miuix.kmp.theme.MiuixTheme.textStyles.button,
+          maxLines = 1,
+      )
+    }
+    return
+  }
   val tint =
       when {
         danger -> srxColorScheme.error
         primary -> srxPrimaryColor()
         else -> srxColorScheme.onSurface
       }
-  // 自绘容器：Miuix TextButton 会按自己的 size 画内层底色，导致"外层 48dp、内层更矮"，
-  // 不同弹窗里看着高矮不一。这里整块就是按钮，尺寸完全由我们决定。
+  // COUI：保持 Eta 的「卡片色实底 + 极淡描边」胶囊按钮。
   Box(
       modifier =
           modifier
@@ -982,65 +809,10 @@ internal fun GlassTextButton(
   }
 }
 
-private data class SrxMeshPalette(
-    val dark: Boolean,
-    val primary: Color,
-    val success: Color,
-    val base: Color,
-    val elevated: Color,
-)
-
+/** 每页单独创建的 backdrop：先铺页面底色再录内容，模糊层只采到"页面底色 + 内容"， 不会把渐变/网格重复叠进去。关闭模糊时返回 null，各栏走不透明回落。 */
 @Composable
-private fun rememberSrxMeshPalette(): SrxMeshPalette {
-  val dark = isSrxDarkTheme()
-  val success = srxSuccessColor()
-  // 两个主题共用同一份按用户偏好算出的色板：切换主题只换组件，不改变页面配色。
-  // 若各读各库的默认色板，COUI 会拿到写死的灰底，与 Miuix 的取色结果不一致。
-  val colors = LocalSrxColorScheme.current
-  val primary = colors.primary
-  val base = colors.surface
-  val elevated = colors.surfaceContainerHigh
-  return remember(dark, primary, success, base, elevated) {
-    SrxMeshPalette(dark, primary, success, base, elevated)
-  }
-}
-
-private fun DrawScope.drawSrxMeshBackground(palette: SrxMeshPalette, w: Float, h: Float) {
-  drawRect(palette.base)
-  drawRect(
-      Brush.linearGradient(
-          listOf(
-              palette.elevated.copy(alpha = if (palette.dark) 0.32f else 0.72f),
-              palette.base.copy(alpha = 0.18f),
-              palette.elevated.copy(alpha = if (palette.dark) 0.22f else 0.58f),
-          ),
-          start = Offset.Zero,
-          end = Offset(w, h),
-      ),
-  )
-  drawRect(
-      Brush.linearGradient(
-          listOf(
-              palette.primary.copy(alpha = if (palette.dark) 0.22f else 0.16f),
-              Color.Transparent,
-              palette.success.copy(alpha = if (palette.dark) 0.12f else 0.10f),
-          ),
-          start = Offset(0f, 0f),
-          end = Offset(w, h),
-      ),
-  )
-  drawRect(
-      Brush.linearGradient(
-          listOf(
-              Color.Transparent,
-              palette.primary.copy(alpha = if (palette.dark) 0.035f else 0.024f),
-              Color.Transparent,
-          ),
-          start = Offset(w * 0.92f, 0f),
-          end = Offset(w * 0.08f, h * 0.82f),
-      ),
-  )
-}
+internal fun rememberBlurBackdrop(): LayerBackdrop? =
+    rememberBlurBackdrop(LocalSrxBlurEnabled.current)
 
 @Composable
 internal fun rememberBlurBackdrop(enableBlur: Boolean): LayerBackdrop? {
@@ -1054,13 +826,13 @@ internal fun rememberBlurBackdrop(enableBlur: Boolean): LayerBackdrop? {
 }
 
 /**
- * OS4 顶栏：直接复用 Miuix GlassTopAppBar 的 progressiveBlur。
+ * OS4 顶栏：直接复用 Miuix `GlassTopAppBar`（含官方渐进模糊）。
  *
- * 0.9.5-beta04 起组件内部按 scrollBehavior 自己算模糊带的折叠进度（移除了 visualContentOffset 参数）， 这里只需透传 backdrop
- * 与滚动状态；bandBrush 保持透明，避免出现独立 surface 色块。
+ * 关闭「模糊效果」时**不换组件、不换布局**，只把 `backdrop` 置空：官方的语义就是 「没有可采样的背景 → 不画模糊，只保留 bandBrush 的栏底色」，所以栏的高度、标题折叠、
+ * 按钮材质都不变（此前这里是退回普通 `TopAppBar` + 透明底，观感与官方相反）。
  */
 @Composable
-private fun SrxProgressiveBlurTopBar(
+private fun SrxGlassTopBar(
     title: String,
     subtitle: String,
     scrollBehavior: ScrollBehavior,
@@ -1069,41 +841,40 @@ private fun SrxProgressiveBlurTopBar(
     actions: @Composable RowScope.() -> Unit,
     bottomContent: @Composable () -> Unit,
 ) {
+  // 动作按钮之间留 8dp：两个玻璃圆贴在一起时，圆角会互相顶住、看着像一整块。
+  val spacedActions: @Composable RowScope.() -> Unit = {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
+  }
   val navigationIcon: @Composable () -> Unit = {
     if (onBack != null) {
-      RoundIconAction(MiuixIcons.Glass.Back, "返回", onBack)
+      RoundIconAction(SrxIcons.BackChevron, "返回", onBack, plain = true)
     }
   }
-  if (backdrop != null) {
-    androidx.compose.runtime.CompositionLocalProvider(LocalSrxGlassTopBar provides true) {
+  val progressive = isSrxTopBarProgressiveBlur()
+  androidx.compose.runtime.CompositionLocalProvider(LocalSrxGlassTopBar provides true) {
+    // 用 backdrop 实例做 key：页面每次重新进入都会创建一个新的 LayerBackdrop，
+    // 顶栏内部的渐进模糊层如果沿用旧引用，收缩态下就会采样到空纹理（表现为"模糊没了"）。
+    // key 变化会重建整条顶栏及其内部图层，保证采样源和当前页面一致。
+    androidx.compose.runtime.key(backdrop) {
       GlassTopAppBar(
           title = title,
           subtitle = subtitle,
+          // null 表示关闭了模糊（或设备不支持）：库会跳过模糊层，只画 band 底色。
           backdrop = backdrop,
-          progressiveBlur = true,
-          // 未收缩的顶栏必须和页面同色，否则大标题会和页面出现一条色带。
-          // 玻璃质感全部放在按钮上（按钮自己采样 backdrop），不依赖顶栏 band。
-          bandBrush = Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent)),
+          // 顶栏样式（设置里可切「模糊 / 渐进模糊」）直接对应官方的同名校验开关。
+          progressiveBlur = progressive,
+          // band 与官方示例一致：始终用 GlassTopAppBarDefaults.bandBrush(surface)。
+          // 无 backdrop 时它就是顶栏唯一的背景，不能再传全透明。
+          bandBrush =
+              top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults.bandBrush(
+                  top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.surface
+              ),
           scrollBehavior = scrollBehavior,
           navigationIcon = navigationIcon,
-          actions = actions,
+          actions = spacedActions,
           bottomContent = bottomContent,
       )
     }
-  } else {
-    TopAppBar(
-        title = title,
-        subtitle = subtitle,
-        modifier = Modifier.srxTopBarMeshBackground(),
-        // 关闭材质模糊时不能回落成不透明单色：内容层是网格渐变，顶栏会变成一条
-        // 与页面割裂的色带，深色模式下就是用户看到的「顶栏变黑」。这里用与页面
-        // 同一套全屏网格渐变绘制顶栏背景，颜色连续且能遮住滚动内容。
-        color = Color.Transparent,
-        scrollBehavior = scrollBehavior,
-        navigationIcon = navigationIcon,
-        actions = actions,
-        bottomContent = bottomContent,
-    )
   }
 }
 
@@ -1118,10 +889,10 @@ internal fun SrxProgressivePage(
     onBack: (() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
     bottomContent: @Composable () -> Unit = {},
+    scrollBehavior: ScrollBehavior = MiuixScrollBehavior(),
     content: @Composable (Modifier, PaddingValues, Modifier) -> Unit,
 ) {
-  val scrollBehavior = MiuixScrollBehavior()
-  val backdrop = rememberBlurBackdrop(isSrxBlurEffectEnabled())
+  val backdrop = rememberBlurBackdrop()
   val state = scrollBehavior.state
   val onOffsetChanged: (Float) -> Unit = remember(state) { { state.overscrollOffset = it } }
 
@@ -1135,7 +906,7 @@ internal fun SrxProgressivePage(
               .add(WindowInsets.displayCutout)
               .only(WindowInsetsSides.Horizontal),
       topBar = {
-        SrxProgressiveBlurTopBar(
+        SrxGlassTopBar(
             title = title,
             subtitle = subtitle,
             scrollBehavior = scrollBehavior,
@@ -1177,12 +948,21 @@ internal fun SrxProgressiveListPage(
     verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(SrxRowMetrics.groupSpacing()),
     content: LazyListScope.() -> Unit,
 ) {
+  val scrollBehavior: ScrollBehavior = MiuixScrollBehavior()
+  // 列表带着旧位置回来时（跨主题切换、重新进入二级页），把顶栏直接放到收缩态：
+  // 否则标题会展开盖在内容上，渐进模糊带也停在 0 透明度。
+  LaunchedEffect(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
+    if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+      scrollBehavior.state.heightOffset = -10_000f
+    }
+  }
   SrxProgressivePage(
       title = title,
       subtitle = subtitle,
       onBack = onBack,
       actions = actions,
       bottomContent = bottomContent,
+      scrollBehavior = scrollBehavior,
   ) { pageModifier, innerPadding, scrollModifiers ->
     val layoutDirection = LocalLayoutDirection.current
     LazyColumn(
@@ -1209,10 +989,9 @@ internal fun SectionTitle(text: String) {
     Text(
         text = text,
         modifier = Modifier.padding(start = 6.dp, bottom = 8.dp),
-        color = srxAccentColor().copy(alpha = 0.9f),
-        fontSize = 14.sp,
-        lineHeight = 18.sp,
-        fontWeight = FontWeight.Black,
+        color = srxAccentColor(),
+        // 统一走 SrxCouiType：分组标题 13sp Medium，与行标题/副标题同一把尺子。
+        style = org.srx.manager.ui.coui.SrxCouiType.section(),
     )
     return
   }
@@ -1316,14 +1095,7 @@ internal fun BusyOverlay(message: String, progress: Float? = null) {
   Column(
       modifier =
           Modifier.widthIn(min = 220.dp, max = 320.dp)
-              .dropShadow(
-                  shape,
-                  Shadow(
-                      radius = 24.dp,
-                      color = if (isSrxDarkTheme()) Color.Black else Color(0xFF8EA4C8),
-                      alpha = 0.18f,
-                  ),
-              )
+              // 不用 dropShadow：当前 Compose 版本会按矩形边界铺阴影，圆角面板后面会露出直角。
               .clip(shape)
               .background(LocalSrxColorScheme.current.surface, shape)
               .padding(horizontal = 24.dp, vertical = 22.dp),
@@ -1391,23 +1163,14 @@ internal fun SrxProgressRing(progress: Float, size: Dp, strokeWidth: Dp) {
           style = Stroke(width = stroke, cap = StrokeCap.Round),
       )
     }
-    // 中心百分比：数字变化时纵向滚动切换（里程表效果）。
+    // 中心百分比：直接显示当前值，不做滚动切换（用户反馈数字滚动反而像卡顿）。
     val percent = (shown * 100f).roundToInt().coerceIn(0, 100)
-    AnimatedContent(
-        targetState = percent,
-        transitionSpec = {
-          (slideInVertically { it } + fadeIn()) togetherWith
-              (slideOutVertically { -it } + fadeOut())
-        },
-        label = "ringPercent",
-    ) { value ->
-      Text(
-          text = "$value%",
-          color = LocalSrxColorScheme.current.onSurface,
-          fontSize = 11.sp,
-          fontWeight = FontWeight.Black,
-      )
-    }
+    Text(
+        text = "$percent%",
+        color = LocalSrxColorScheme.current.onSurface,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Black,
+    )
   }
 }
 
@@ -1460,39 +1223,12 @@ internal fun SrxWaveProgressBar(progress: Float, modifier: Modifier = Modifier) 
 }
 
 @Composable
-private fun DeterminateProgressRing(progress: Float) {
-  val percentText = "${(progress * 100f).roundToInt().coerceIn(0, 100)}%"
-  Box(
-      modifier = Modifier.size(44.dp),
-      contentAlignment = Alignment.Center,
-  ) {
-    CircularProgressIndicator(
-        progress = progress.coerceIn(0f, 1f),
-        modifier = Modifier.size(44.dp),
-        strokeWidth = 4.dp,
-        size = 44.dp,
-    )
-    RingSweep(Modifier.size(44.dp), srxAccentColor(), strokeWidth = 4.dp)
-    Text(
-        text = percentText,
-        color = LocalSrxColorScheme.current.onSurface,
-        fontSize = 10.sp,
-        fontWeight = FontWeight.Black,
-        textAlign = TextAlign.Center,
-    )
-  }
-}
-
-@Composable
 internal fun ToastPill(text: String, modifier: Modifier = Modifier) {
   val shape = CircleShape
   Text(
       text = text,
       modifier =
-          modifier
-              .glassPanel(shape, shadowAlpha = 0.12f)
-              .clip(shape)
-              .padding(horizontal = 18.dp, vertical = 11.dp),
+          modifier.glassPanel(shape).clip(shape).padding(horizontal = 18.dp, vertical = 11.dp),
       color = LocalSrxColorScheme.current.onSurface,
       fontWeight = FontWeight.SemiBold,
       fontSize = 13.sp,
@@ -1502,20 +1238,10 @@ internal fun ToastPill(text: String, modifier: Modifier = Modifier) {
 @Composable
 internal fun Modifier.appMeshBackground(): Modifier {
   // 改为纯色背景：网格渐变会让浅色卡片看起来像被染色，也让两个主题的观感互相比出冷暖差。
-  // 名字保留 appMeshBackground，避免改动 4 处调用点与既有测试。
+  // 名字是历史遗留（3 处调用点），改名的收益不如留住调用点稳定。
   // 页面底色比卡片暗一档，卡片（surface）才能"浮"起来。
   val background = srxPageBackgroundColor()
   return background(background)
-}
-
-/**
- * 顶栏专用的不透明网格背景：用整屏渐变参数绘制，只裁到顶栏高度，因此顶栏显示的 恰好是页面渐变的顶部一段，颜色严格连续；同时能遮住滚动到顶栏下方的内容。 关闭材质模糊时没有 backdrop
- * 可做玻璃遮罩，纯透明顶栏会让列表文字穿透重叠。
- */
-@Composable
-internal fun Modifier.srxTopBarMeshBackground(): Modifier {
-  // 顶栏同样使用页面底色，保证与页面严格一致（原先靠"整屏渐变裁到顶栏高度"对齐）。
-  return background(srxPageBackgroundColor())
 }
 
 /** 两主题共用的确认弹窗：与页面里手写的 CenteredDialog + 两个 GlassTextButton 完全同构。 */
@@ -1542,22 +1268,6 @@ internal fun SrxConfirmDialog(
           primary = !danger,
           danger = danger,
       )
-    }
-  }
-}
-
-/** 两主题共用的信息弹窗（单按钮）。 */
-@Composable
-internal fun SrxInfoDialog(
-    show: Boolean,
-    summary: String,
-    onDismiss: () -> Unit,
-    title: String? = null,
-    confirmText: String = "知道了",
-) {
-  CenteredDialog(title = title, summary = summary, show = show, onDismiss = onDismiss) {
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-      GlassTextButton(confirmText, onDismiss, modifier = Modifier.weight(1f), primary = true)
     }
   }
 }
@@ -1589,7 +1299,60 @@ internal val LocalSrxScrollCache = staticCompositionLocalOf<SrxScrollCache?> { n
 internal fun srxRememberListState(key: String): LazyListState {
   // 先用 rememberSaveable 建一份（Activity 重建可恢复），
   // 再让主题之外的缓存持有同一个实例（主题切换不会丢位置）。
+  // 跨主题/深色切换仍用 SrxScrollCache 保住位置（切换会 dispose 整棵子树）；
+  // 重新进入二级页时列表会带着旧位置回来，顶栏由 SrxProgressiveListPage 主动同步成收缩态，
+  // 两者一致，不会再出现"标题不收缩 + 模糊带透明"。
   val saveable = rememberSaveable(key, saver = LazyListState.Saver) { LazyListState() }
   val cache = LocalSrxScrollCache.current ?: return saveable
   return cache.get(key) { saveable }
+}
+
+/**
+ * 「标题 + 当前值 + 下拉」设置行，按主题分派：
+ * - COUI：官方 `OverlayDropdownMenu`——行布局、弹层面板、进出场、选中态全由库负责；
+ * - Miuix：官方 `GlassDropdownPreference`（玻璃弹层）。
+ *
+ * 之前两套主题都用 Miuix 的玻璃下拉：在 COUI 主题下它要在 COUI 的录制层里再录一次 backdrop， RenderNode 递归到几百层，点开就栈溢出闪退。
+ *
+ * 官方 COUI 下拉行没有「行尾显示当前值」的槽位，当前值放在它的 summary 位（标题下方小灰字）。
+ */
+@Composable
+internal fun SrxDropdownRow(
+    title: String,
+    items: List<String>,
+    selectedIndex: Int,
+    onSelectedIndexChange: (Int) -> Unit,
+    startAction: (@Composable () -> Unit)? = null,
+) {
+  if (isSrxThemeCoui()) {
+    val entry =
+        remember(items, selectedIndex) {
+          io.github.suqi8.coui.kmp.basic.DropdownEntry(
+              items =
+                  items.mapIndexed { index, text ->
+                    io.github.suqi8.coui.kmp.basic.DropdownItem(
+                        text = text,
+                        selected = index == selectedIndex,
+                        onClick = { onSelectedIndexChange(index) },
+                    )
+                  }
+          )
+        }
+    io.github.suqi8.coui.kmp.menu.OverlayDropdownMenu(
+        entry = entry,
+        title = title,
+        summary = items.getOrNull(selectedIndex),
+        startAction = startAction,
+    )
+    return
+  }
+  val backdrop = LocalSrxOverlayBackdrop.current ?: LocalSrxBackdrop.current
+  top.yukonga.miuix.kmp.glass.GlassDropdownPreference(
+      onSelectedIndexChange = onSelectedIndexChange,
+      items = items,
+      selectedIndex = selectedIndex,
+      title = title,
+      backdrop = backdrop,
+      startAction = startAction,
+  )
 }

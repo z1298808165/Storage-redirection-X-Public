@@ -16,6 +16,15 @@
 
 读取端接受的记录数上限为 100,000，单条 Parcel 上限为 1 MiB。服务端写入异常通过 pipe 的错误状态返回，并在写入结束后关闭描述符；客户端连接等待最多 30 秒（必须长于 libsu `Shell.Builder` 默认的 20 秒 su 启动超时，否则慢机上会在 libsu 自己放弃之前先判超时），管道读取默认最多 30 秒。读取超时或协程取消会关闭 pipe 并等待读取任务结束，避免留下仍阻塞在管道上的协程。相关实现见 [AIDL 接口](../app/src/main/aidl/org/srx/manager/data/IAppInventory.aidl)、[管道协议](../app/src/main/java/org/srx/manager/data/PackageInventory.kt)、[RootService](../app/src/main/java/org/srx/manager/data/AppInventoryService.kt) 和[客户端](../app/src/main/java/org/srx/manager/data/RootInventoryClient.kt)。
 
+## 图标配色覆盖
+
+除清单查询外，同一 AIDL 还承担应用图标的配色改写：
+
+- `applyIconOverlay(packageName, colors)`：用 `cmd overlay fabricate` 把目标包图标的四个颜色资源写成传入的 ARGB 值（顺序 `ic_tile` / `ic_bar` / `ic_dot_top` / `ic_dot_bottom`），写完回读 `cmd overlay lookup` 校验，解析值不等于目标值时返回 `false`，调用方据此重试。已启用状态下只重新 fabricate、不再 disable/enable——disable 会让目标包自身的资源被判失效，正在运行的界面会跟着重建。
+- `restartLauncher()`：结束桌面进程，让桌面重新读取图标。只由用户在「主题与外观 → 视觉效果 → 刷新桌面图标」显式触发，不参与自动流程。
+
+命令行需要 `u:r:su:s0` 域：RootService 自身跑在 `u:r:ksu:s0`，直接 exec `/system/bin/cmd` 改不了 overlay，实际执行时再套一层 `su`。失败原因（root 被拒、服务断开、超时）统一通过 logcat 的 `SrxIconOverlay` 标签输出。
+
 ## 失败重试
 
 清单查询要跨 root 进程、跨 pipe，再用一次 `su -c` 读配置文件，任何一环都可能只是「这一次没读到」

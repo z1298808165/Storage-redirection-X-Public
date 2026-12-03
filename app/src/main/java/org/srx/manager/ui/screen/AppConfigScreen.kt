@@ -18,19 +18,14 @@ import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
 import org.srx.manager.SettingGroup
 import org.srx.manager.SrxProgressiveListPage
+import org.srx.manager.SrxTextField
 import org.srx.manager.data.AppConfig
 import org.srx.manager.data.ConfigTemplate
 import org.srx.manager.data.InstalledApp
 import org.srx.manager.data.UiPreferences
 import org.srx.manager.data.UserProfile
-import org.srx.manager.subtleFieldLabelColor
 import org.srx.manager.ui.AppUiState
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.basic.TextFieldDefaults
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Delete
-import top.yukonga.miuix.kmp.icon.glass.Ok
-import top.yukonga.miuix.kmp.icon.glass.Tune
+import org.srx.manager.ui.theme.SrxIcons
 
 @Composable
 private fun TemplateNameDialog(
@@ -48,12 +43,10 @@ private fun TemplateNameDialog(
       onDismiss = onDismiss,
   ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-      TextField(
+      SrxTextField(
           value = name,
           onValueChange = { name = it.take(48) },
           label = "模板名称",
-          colors = TextFieldDefaults.textFieldColors(labelColor = subtleFieldLabelColor()),
-          useLabelAsPlaceholder = true,
           singleLine = true,
           modifier = Modifier.fillMaxWidth(),
       )
@@ -122,12 +115,12 @@ internal fun AppConfigScreen(
       topSpacing = 8.dp,
       actions = {
         RoundIconAction(
-            icon = MiuixIcons.Glass.Tune,
+            icon = SrxIcons.Tune,
             contentDescription = "配置模板",
             onClick = { showTemplateActions = true },
         )
         RoundIconAction(
-            icon = MiuixIcons.Glass.Delete,
+            icon = SrxIcons.Delete,
             contentDescription = "删除配置",
             onClick = { confirmDelete = true },
             danger = true,
@@ -135,7 +128,7 @@ internal fun AppConfigScreen(
         )
         if (!state.dashboard.globalConfig.appConfigAutoSave) {
           RoundIconAction(
-              icon = MiuixIcons.Glass.Ok,
+              icon = SrxIcons.Ok,
               contentDescription = "保存配置",
               onClick = onSave,
           )
@@ -234,6 +227,8 @@ internal fun AppConfigScreen(
       MappingEditorCard(
           mappings = profile.pathMappings,
           userId = app.userId,
+          // 私有目录按钮要拼 /data/user/<用户>/<包名>/，这里把当前应用的包名传下去。
+          packageName = app.packageName,
           onListDirectories = onListDirectories,
           onAdd = onAddMapping,
           onUpdate = onUpdateMapping,

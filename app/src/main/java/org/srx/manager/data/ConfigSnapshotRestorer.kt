@@ -23,6 +23,8 @@ internal class ConfigSnapshotRestorer(
     val rollback = "/data/local/tmp/srx_restore_rollback_$token"
     val stageApps = "$stage/apps"
     try {
+      // 先清掉上次中断留下的同类目录：token 每次都不同，残留不会被 removeTree 覆盖到。
+      fileStore.removeStaleRestoreStages()
       fileStore.removeTree(stage, rollback)
       if (!fileStore.prepareCleanDir(stageApps)) return false
       val stagedFiles = buildMap {

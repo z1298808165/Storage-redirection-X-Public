@@ -512,15 +512,15 @@ class SrxConfigNormalizerTest {
                     predictiveBack = true,
                     floatingBottomBar = false,
                     liquidGlass = true,
-                    blurEffect = false,
                     dynamicColor = true,
                     accentColor = -14575885,
-                    colorStyle = UiColorStyle.Vibrant,
-                    colorSpec = UiColorSpec.Spec2021,
-                    themeMode = UiThemeMode.Dark,
+                    colorStyle = UiColorStyle.Vibrant.name,
+                    colorSpec = UiColorSpec.Spec2021.name,
+                    themeMode = UiThemeMode.Dark.name,
                     pageScale = 1.1f,
+                    logsGroupedByApp = true,
                     autoCheckUpdates = false,
-                    updateChannel = UpdateChannel.Beta,
+                    updateChannel = UpdateChannel.Beta.name,
                 ),
         )
 
@@ -608,9 +608,9 @@ class SrxConfigNormalizerTest {
     assertTrue(canonical.contains("\"update_channel\":\"Beta\""))
     assertTrue(canonical.contains("\"floating_bottom_bar\":false"))
     assertTrue(canonical.contains("\"liquid_glass\":true"))
-    assertTrue(canonical.contains("\"blur_effect\":false"))
     assertTrue(canonical.contains("\"dynamic_color\":true"))
     assertTrue(canonical.contains("\"accent_color\":-14575885"))
+    assertTrue(canonical.contains("\"logs_grouped_by_app\":true"))
     assertTrue(canonical.contains("\"color_style\":\"Vibrant\""))
     assertTrue(canonical.contains("\"color_spec\":\"Spec2021\""))
     assertTrue(canonical.contains("\"theme_mode\":\"Dark\""))

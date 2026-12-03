@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -32,6 +33,10 @@ import org.srx.manager.capsuleSelectedColor
 import org.srx.manager.srxPrimaryColor
 import org.srx.manager.ui.theme.LocalSrxColorScheme
 import org.srx.manager.ui.theme.isSrxDarkTheme
+import org.srx.manager.ui.theme.isSrxThemeCoui
+import top.yukonga.miuix.kmp.basic.TabRow
+import top.yukonga.miuix.kmp.basic.TabRowDefaults
+import top.yukonga.miuix.kmp.basic.TabRowWithContour
 import top.yukonga.miuix.kmp.basic.Text
 
 private val SegmentContainerShape = RoundedCornerShape(18.dp)
@@ -39,12 +44,10 @@ private val SegmentItemShape = RoundedCornerShape(14.dp)
 private const val SEGMENT_ANIM_MS = 260
 
 /**
- * 分段控件的统一实现（Miuix / COUI 共用）：等宽分项 + 一块会横移的选中胶囊。
- *
- * 之前两个主题各写一份，选中态是"直接换背景色"，切换时生硬且两边样式会漂移；改成同一个 实现后外观与动画天然一致：胶囊用 [capsuleSelectedColor]，文字选中色走统一真值源
- * [LocalSrxColorScheme]，因此在 COUI 分支里也不会读到 Miuix 的默认色板。
- *
- * [itemMinWidth] 为 null 时按可用宽度等分（主题模式选择器），非 null 时每项固定该宽度 （应用列表的"用户/系统/已配置"，不铺满整行）。
+ * 分段控件（应用列表筛选、主题模式）。
+ * - Miuix：直接用官方 [TabRow]——选中指示块的位置/尺寸动画、滚动居中、主题色（ `surface` 底 + `surfaceContainer` 选中块 +
+ *   主题色文字）全部由库负责；我们只把 圆角调大（默认 12dp → 16dp），保持项目原有的“大圆角胶囊”观感。
+ * - COUI：保持项目自绘的分段控件（COUI 側没有等价组件，样式按 Eta 对齐）。
  */
 @Composable
 internal fun SrxSegmentedControl(
@@ -58,8 +61,70 @@ internal fun SrxSegmentedControl(
     itemGap: Dp = 4.dp,
 ) {
   if (labels.isEmpty()) return
-  val scheme = LocalSrxColorScheme.current
   val index = selectedIndex.coerceIn(0, labels.lastIndex)
+  if (!isSrxThemeCoui()) {
+    val scheme = LocalSrxColorScheme.current
+    // 官方 TabRow 内部硬编码 `.fillMaxWidth()`：从外面加 width 会被它的固定约束吃掉，
+    // 所以定宽场景必须用一层**父容器**限制可用宽度，TabRow 的 fillMaxWidth 就会填满这层容器。
+    val fixedWidth =
+        if (itemMinWidth != null) {
+          itemMinWidth * labels.size + itemGap * (labels.size - 1) + 10.dp
+        } else {
+          null
+        }
+    val tabRow: @Composable () -> Unit = {
+      TabRowWithContour(
+          tabs = labels,
+          selectedTabIndex = index,
+          onTabSelected = onSelect,
+          colors =
+              TabRowDefaults.tabRowColors(
+                  backgroundColor = capsuleContainerColor(),
+                  contentColor = scheme.onSurfaceVariantSummary,
+                  selectedBackgroundColor = capsuleSelectedColor(),
+                  selectedContentColor = srxPrimaryColor(),
+              ),
+          minWidth = itemMinWidth ?: 0.dp,
+          maxWidth = if (itemMinWidth != null) itemMinWidth else 400.dp,
+          // WithContour 版是「一个胶囊容器 + 只有选中项有底色」的形态：height 是外层高度，
+          // 内部还要留 5dp 轮廓内边距，所以要 +10dp 才能让选中块保持原来的 itemHeight。
+          height = itemHeight + 10.dp,
+          cornerRadius = 14.dp,
+          itemSpacing = itemGap,
+      )
+    }
+    if (fixedWidth != null) {
+      Box(modifier.width(fixedWidth)) { tabRow() }
+    } else {
+      Box(modifier.fillMaxWidth()) { tabRow() }
+    }
+    return
+  }
+  SrxCouiSegmentedControl(
+      labels = labels,
+      index = index,
+      onSelect = onSelect,
+      modifier = modifier,
+      itemMinWidth = itemMinWidth,
+      itemHeight = itemHeight,
+      containerPadding = containerPadding,
+      itemGap = itemGap,
+  )
+}
+
+/** COUI 側的分段控件：等宽分项 + 会横移的选中胶囊（与改动前的实现一致）。 */
+@Composable
+private fun SrxCouiSegmentedControl(
+    labels: List<String>,
+    index: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier,
+    itemMinWidth: Dp?,
+    itemHeight: Dp,
+    containerPadding: Dp,
+    itemGap: Dp,
+) {
+  val scheme = LocalSrxColorScheme.current
   BoxWithConstraints(
       modifier =
           modifier

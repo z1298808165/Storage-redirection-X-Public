@@ -17,11 +17,8 @@ import org.srx.manager.SectionTitle
 import org.srx.manager.SrxProgressiveListPage
 import org.srx.manager.data.formatCompactRuntimeActivationCount
 import org.srx.manager.ui.AppUiState
+import org.srx.manager.ui.theme.SrxIcons
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Info
-import top.yukonga.miuix.kmp.icon.glass.Refresh
-import top.yukonga.miuix.kmp.icon.glass.Update
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -73,11 +70,11 @@ internal fun DashboardScreen(
       ) {
         ActionRow(
             "重新挂载运行中应用",
-            MiuixIcons.Glass.Refresh,
+            SrxIcons.Refresh,
             { pendingMediaProviderRestart = true },
         )
-        ActionRow("检查更新", MiuixIcons.Glass.Update, onOpenUpdate)
-        ActionRow("关于与开源协议", MiuixIcons.Glass.Info, onOpenAbout)
+        ActionRow("检查更新", SrxIcons.Update, onOpenUpdate)
+        ActionRow("关于与开源协议", SrxIcons.Info, onOpenAbout)
       }
     }
   }

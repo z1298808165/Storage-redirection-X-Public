@@ -43,7 +43,9 @@ fun SrxCouiDialog(
   // 取不到 backdrop 只是没有模糊层，颜色仍应与选择器弹窗一致。
   // 面板色与卡片一致：直接用 COUI 官方 backgroundWithCard，不在这里做合成/染色。
   // （COUI 库禁止渲染在 backdrop 内的 popup 模糊页面，这是库的设计，不是配置问题。）
-  val panelSurface = couiPanelSurface()
+  // 必须用合成后的不透明卡片色：`cardBackground` 在深色下是「白色 10%」这类半透明叠色，
+  // 直接当弹窗底会透出下面的页面（表现为弹窗"透明"）。
+  val panelSurface = couiCardFill()
   OverlayDialog(
       show = show,
       title = title,

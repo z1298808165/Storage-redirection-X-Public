@@ -3,6 +3,8 @@ package org.srx.manager.data
 import java.time.Instant
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 
 /**
  * 备份载荷编解码边界。
@@ -37,13 +39,40 @@ internal object BackupPayloadCodec {
     return json.encodeToString(payload) + "\n"
   }
 
+  /**
+   * 校验摘要：先比对"文件里 data 对象本身"的摘要，再退回按当前模型重算的候选集合。
+   *
+   * 快路径一个哈希就命中——写备份时摘要覆盖的就是那份 data，本版本写出的文件两者必然一致； 只有历史版本写出的文件（模型里已删字段、或旧默认值不同）才需要枚举候选（最多几十次序列化）。
+   */
+  private fun digestMatches(
+      json: Json,
+      root: JsonElement,
+      data: BackupData,
+      expected: String,
+  ): Boolean {
+    val fileData = (root as? JsonObject)?.get("data")
+    if (fileData != null && SrxConfigNormalizer.dataElementDigest(json, fileData) == expected) {
+      return true
+    }
+    return expected in SrxConfigNormalizer.backupDigestCandidates(json, data)
+  }
+
   fun decode(json: Json, text: String): BackupData {
     if (text.toByteArray(Charsets.UTF_8).size > BackupMaxBytes) {
       throw IllegalArgumentException("备份文件过大")
     }
+    // 只解析一次：先解析成 JsonElement，再从它反序列化模型。原来"字符串解析两遍"对大备份是白花一倍时间。
+    val root =
+        try {
+          json.parseToJsonElement(text)
+        } catch (_: SerializationException) {
+          throw IllegalArgumentException("备份文件不是有效 JSON")
+        } catch (_: IllegalArgumentException) {
+          throw IllegalArgumentException("备份文件不是有效 JSON")
+        }
     val payload =
         try {
-          json.decodeFromString<BackupPayload>(text)
+          json.decodeFromJsonElement(BackupPayload.serializer(), root)
         } catch (_: SerializationException) {
           throw IllegalArgumentException("备份文件不是有效 JSON")
         } catch (_: IllegalArgumentException) {
@@ -53,10 +82,9 @@ internal object BackupPayloadCodec {
     if (payload.schema !in 1..SchemaVersion) throw IllegalArgumentException("备份格式版本不支持")
     if (payload.module.id != ModuleId) throw IllegalArgumentException("备份属于其它模块")
     val data = SrxConfigNormalizer.normalizeBackupData(payload.data)
-    val expected = SrxConfigNormalizer.backupDigestCandidates(json, data)
     if (
         !payload.integrity.algorithm.equals("SHA-256", ignoreCase = true) ||
-            payload.integrity.value !in expected
+            !digestMatches(json, root, data, payload.integrity.value)
     ) {
       throw IllegalArgumentException("备份校验失败，文件可能被改动")
     }

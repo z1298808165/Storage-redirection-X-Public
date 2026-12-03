@@ -139,6 +139,9 @@ pub struct Session<FS: Filesystem> {
     /// The field is set to `Some` when the init message is received.
     pub(crate) proto_version: Option<Version>,
     pub(crate) config: Config,
+    /// INIT 握手时与内核确定的写入上限。数据面接收缓冲按它分配（见
+    /// `run_with_startup`）；握手前取协议上限。
+    pub(crate) negotiated_max_write: usize,
 }
 
 impl<FS: Filesystem> AsFd for Session<FS> {
@@ -184,6 +187,7 @@ impl<FS: Filesystem> Session<FS> {
             session_owner: geteuid(),
             proto_version: None,
             config: options.clone(),
+            negotiated_max_write: MAX_WRITE_SIZE,
         };
 
         session.handshake()?;
@@ -212,6 +216,7 @@ impl<FS: Filesystem> Session<FS> {
             session_owner: geteuid(),
             proto_version: None,
             config,
+            negotiated_max_write: MAX_WRITE_SIZE,
         };
 
         session.handshake()?;
@@ -314,6 +319,7 @@ impl<FS: Filesystem> Session<FS> {
             session_owner,
             proto_version: _,
             config,
+            negotiated_max_write,
         } = self;
 
         let n_threads = config.n_threads.unwrap_or(1);
@@ -373,6 +379,13 @@ impl<FS: Filesystem> Session<FS> {
 
         let mut threads = Vec::with_capacity(n_threads);
 
+        // 数据面接收缓冲按协商出的 max_write 分配：内核不会发出更大的写请求，
+        // 按协议上限 16 MiB 分配会让每个 worker 常驻十几 MB（宿主 16 个 worker
+        // 实测因此多出约 16 MB 匿名页）。+4096 覆盖请求头与对齐。
+        let read_buf_size = negotiated_max_write
+            .saturating_add(4096)
+            .clamp(64 * 1024, MAX_WRITE_SIZE + 4096);
+
         for (i, ch) in channels.into_iter().enumerate() {
             let thread_name = format!("fuser-{i}");
             let event_loop = SessionEventLoop {
@@ -381,6 +394,7 @@ impl<FS: Filesystem> Session<FS> {
                 ch,
                 allowed,
                 session_owner,
+                read_buf_size,
             };
             match thread::Builder::new()
                 .name(thread_name)
@@ -519,6 +533,9 @@ impl<FS: Filesystem> Session<FS> {
                 return Err(error);
             }
 
+            // 记住内核接受的写入上限：后续 worker 按它分配接收缓冲。
+            self.negotiated_max_write = config.max_write as usize;
+
             // Remember the ABI version supported by kernel and mark the session initialized.
             self.proto_version = Some(v);
 
@@ -632,13 +649,15 @@ pub(crate) struct SessionEventLoop<FS: Filesystem> {
     pub(crate) filesystem: Arc<FilesystemHolder<FS>>,
     pub(crate) allowed: SessionACL,
     pub(crate) session_owner: Uid,
+    /// 本 worker 的接收缓冲大小，按会话协商的 `max_write` 计算（见 `run_with_startup`）。
+    pub(crate) read_buf_size: usize,
 }
 
 impl<FS: Filesystem> SessionEventLoop<FS> {
     fn event_loop(&self) -> io::Result<()> {
         // Buffer for receiving requests from the kernel. Only one is allocated and
         // it is reused immediately after dispatching to conserve memory and allocations.
-        let mut buf = FuseReadBuf::new();
+        let mut buf = FuseReadBuf::with_size(self.read_buf_size);
         let buf = buf.as_mut();
         // 每请求延迟分解（诊断用）：接收（内核→用户）与分发（handler+应答）分开累计，
         // debug 级按 128 请求窗口输出平均与峰值，仅当日志启用时才计时。

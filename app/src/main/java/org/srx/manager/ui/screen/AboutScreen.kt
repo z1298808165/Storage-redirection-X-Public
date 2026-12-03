@@ -28,9 +28,8 @@ import org.srx.manager.GlassCard
 import org.srx.manager.RoundIconAction
 import org.srx.manager.srxRememberListState
 import org.srx.manager.ui.effect.BgEffectBackground
+import org.srx.manager.ui.theme.SrxIcons
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Back
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
@@ -44,36 +43,34 @@ internal fun AboutScreen(onBack: () -> Unit) {
   val listState = srxRememberListState("about")
   val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
   val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-  androidx.compose.runtime.CompositionLocalProvider(
-      org.srx.manager.LocalSrxGlassFallbackButton provides true
+  BgEffectBackground(
+      dynamicBackground = effectBackground,
+      modifier = Modifier.fillMaxSize(),
+      isFullSize = true,
+      effectBackground = effectBackground,
   ) {
-    BgEffectBackground(
-        dynamicBackground = effectBackground,
-        modifier = Modifier.fillMaxSize(),
-        isFullSize = true,
-        effectBackground = effectBackground,
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize().overScrollVertical(),
+        contentPadding =
+            PaddingValues(
+                top = topInset + 72.dp,
+                bottom = bottomInset + 56.dp,
+                start = 16.dp,
+                end = 16.dp,
+            ),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      LazyColumn(
-          state = listState,
-          modifier = Modifier.fillMaxSize().overScrollVertical(),
-          contentPadding =
-              PaddingValues(
-                  top = topInset + 72.dp,
-                  bottom = bottomInset + 56.dp,
-                  start = 16.dp,
-                  end = 16.dp,
-              ),
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-      ) {
-        item { AboutTitle("开源协议引用") }
-        items(LicenseItems) { item -> LicenseCard(item, uriHandler::openUri) }
-      }
-      Box(
-          modifier =
-              Modifier.align(Alignment.TopStart).padding(start = 16.dp, top = topInset + 12.dp),
-      ) {
-        RoundIconAction(MiuixIcons.Glass.Back, "返回", onBack)
-      }
+      item { AboutTitle("开源协议引用") }
+      items(LicenseItems) { item -> LicenseCard(item, uriHandler::openUri) }
+    }
+    // 与其它页同一个 RoundIconAction：页内位置走官方 IconButton（plain 只要图标），
+    // 不再维护单独的一套玻璃兜底样式。
+    Box(
+        modifier =
+            Modifier.align(Alignment.TopStart).padding(start = 16.dp, top = topInset + 12.dp),
+    ) {
+      RoundIconAction(SrxIcons.BackChevron, "返回", onBack, plain = true)
     }
   }
 }
@@ -216,6 +213,8 @@ private fun LicenseCard(item: LicenseItem, onOpen: (String) -> Unit) {
       ) {
         Text(
             text = item.name,
+            // 不显式给色会落到 LocalContentColor 的默认黑色，深色模式下整行标题看不见。
+            color = org.srx.manager.ui.theme.srxPrimaryTextColor(),
             fontSize = 16.sp,
             lineHeight = 19.sp,
             fontWeight = FontWeight.Black,

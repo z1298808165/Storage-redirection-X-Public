@@ -18,7 +18,7 @@
 }
 ```
 
-- `file_monitor_enabled`：启用文件创建监控；覆盖已配置的普通应用，以及 MediaProvider、DownloadProvider 等系统代写链路。普通应用即使关闭“启用重定向”，也会由 `srx_daemon` 在进程外通过 inotify 监控公共存储写入；这类公共根记录只在文件 owner uid 能明确反查到同一个包名时写入，避免误归因。启用重定向的普通应用会监控隔离根、放行路径、`read_only_paths` 和路径映射目标。普通应用不安装进程内 monitor/PLT hook；这是为了避免普通应用因 native/图形/加固运行时兼容问题出现无法打开或闪退。真实 MediaProvider/FUSE 服务端仍使用进程内 hook 保留调用方识别；DownloadProvider、ExternalStorageProvider、MTP、DocumentsUI、PhotoPicker 和厂商文件管理 UI 不再安装进程内 PLT hook，避免安装应用、设置、文件管理器和导出日志等系统存储链路被卡住。缺失、格式错误或不可读时，沿用历史默认值 `false`。开启监视后，**完全没有配置**的普通应用会被 daemon 在 reconcile 时以 monitor-only 会话接入模块视图（只旁路、不改后端，因此根目录内容仍与系统视图一致；接入时机是配置变化或周期兜底，不是应用启动）；显式 `enabled:false` 的应用不接入，保持系统视图。
+- `file_monitor_enabled`：启用文件创建监控；覆盖已配置的普通应用，以及 MediaProvider、DownloadProvider 等系统代写链路。普通应用即使关闭“启用重定向”，也会由 `srx_daemon` 在进程外监控公共存储写入（eBPF 与 inotify 双跑、同一写入短窗去重；eBPF 不可用时 inotify 照常工作，见 [eBPF 文件访问采集](ebpf-file-monitor.md)）；这类公共根记录只在文件 owner uid 能明确反查到同一个包名时写入，避免误归因。启用重定向的普通应用会监控隔离根、放行路径、`read_only_paths` 和路径映射目标。普通应用不安装进程内 monitor/PLT hook；这是为了避免普通应用因 native/图形/加固运行时兼容问题出现无法打开或闪退。真实 MediaProvider/FUSE 服务端仍使用进程内 hook 保留调用方识别；DownloadProvider、ExternalStorageProvider、MTP、DocumentsUI、PhotoPicker 和厂商文件管理 UI 不再安装进程内 PLT hook，避免安装应用、设置、文件管理器和导出日志等系统存储链路被卡住。缺失、格式错误或不可读时，沿用历史默认值 `false`。开启监视后，**完全没有配置**的普通应用会被 daemon 在 reconcile 时以 monitor-only 会话接入模块视图（只旁路、不改后端，因此根目录内容仍与系统视图一致；接入时机是配置变化或周期兜底，不是应用启动）；显式 `enabled:false` 的应用不接入，保持系统视图。
 - `fuse_fix_enabled`：启用 SRX 内置的 FuseFixer 兼容保护，用于处理 MediaProvider FUSE 路径检查中的默认可忽略 Unicode 码点。缺失、格式错误或不可读时，默认值为 `true`。
 - `storage_backend_mode`：保留为配置格式字段，运行时固定为 `auto`。native 根据设备能力、规则复杂度与共享宿主会话的健康状态选择共享宿主 FUSE 或 mount namespace（per-app scoped FUSE 已退役，见 [共享宿主架构](shared-fuse-daemon-architecture.md)）。旧版 `fuse_daemon_redirect_enabled` 不再读取；管理端和测试流始终写入 `auto`。最终选择与不可用原因写入 `backend_effective` 日志，并进入诊断摘要。
 - `verbose_logging_enabled`：启用详细日志。打开后，普通 native 日志通过 `srx_daemon` 的私有 datagram 通道写入 `running.log`，并启动 Java/崩溃上下文和 MediaProvider/应用状态采集。关闭后运行日志只保留告警与错误、文件监视记录、概览计数和低频状态事件，逐请求的诊断轨迹（挂载视图、别名绑定、资源根展开、扫描未命中命名空间等）不再写入；私有日志接收侧对仍在按旧判定发送的陈旧进程同样只放行告警与错误。文件监视记录由 `file_monitor_enabled` 和文件监视过滤配置单独控制，概览页的轻量运行时生效计数始终启用。缺失、格式错误或不可读时，默认值为 `false`。
@@ -81,7 +81,8 @@
 | daemon 周期 reconcile | 0.003 Hz | 外部 umount 没有可订阅事件，只能长周期自愈（5 分钟） |
 | 配置指纹兜底 | **0** | 事件通道在线时永不复查（队列溢出本身就是事件，见下）；「在线」要求 config 与 apps 两个 watch 都在位，`apps/` 晚创建时会补挂 |
 | 包事件收集器 | **0** | 常驻 inotifyd 阻塞读；30 分钟一次自愈复查只兜「receiver 静默死亡」 |
-| 应用崩溃环形采集器 | **0** | logcat 只订阅 `crash` 缓冲（实测 0.000% CPU、0 字节落盘）；主缓冲日志改为按需窗口采集 |
+| 文件监视 eBPF 消费线程 | **0** | 阻塞在 ringbuf 上，只有内核投递事件才醒；eBPF 不可用时该线程不启动，仅 inotify 目录树覆盖 |
+| 应用崩溃环形采集器 | **0** | 由 daemon 进程内读 `crash` 缓冲（取代原先独立的 `logcat` 子进程，模块少一个常驻进程）；crash 只在真崩溃时有内容（实测 0.000% CPU、0 字节落盘），主缓冲日志改为按需窗口采集 |
 
 ### 无事件源时的四条替代原则
 
@@ -169,6 +170,11 @@
   （`start_app_error_window_capture [分钟]`，诊断包字段 `app_error_window_present`），
   成本与「确实要看日志」严格对齐。另外 `reap_stale_logcat_collectors` 只回收 debug 采集器
   自己的孤儿——把常驻 crash ring 纳入回收会让「verbose 开关翻转」静默杀掉它且不再重建。
+  实现上这段常驻读取已搬到 `srx_daemon` 进程内（`src/app_error_ring.rs`，liblog 直读，
+  文件、过滤器与 `-r 4096 -n 5` 轮转参数和原来的 `logcat` 子进程逐项对齐）：daemon 启动即接管
+  并写下 `logs/.app_error_ring_inproc`，`service.d` 的 `start_app_error_ring_collector` 见到该
+  标记只清理旧 pid 文件，不再拉起子进程——这也是模块少一个常驻进程（真机实测 4108 KB RSS）的
+  原因。
 - **关闭详细日志时的停止动作必须是「先杀子 shell、再收管道」，且子 shell 用 SIGKILL**：
   采集器是 `( logcat | awk | while read ) &`，子 shell 是 mksh 且阻塞在管道的 `read` 上，
   `SigCgt` 里带 SIGTERM，因此 SIGTERM 会被延后到该次读返回才处理——verbose 关掉后 SRX 行
@@ -320,7 +326,7 @@ storage-redirect-x-backup-YYYYMMDD-HHMMSS.srxbak.zip
 - `apps`：全部 `apps/<package>.json` 应用配置。
 - `templates`：配置模板。
 - `monitor_filters`：文件监控过滤配置。
-- `ui`：管理界面本地偏好，例如预测性返回手势。
+- `ui`：管理界面本地偏好——主题模式与主题风格、强调色与动态取色、顶栏/底栏样式、界面缩放、返回与页面切换手势、监视页分组、更新检查与通道。缺省字段按"没设过"处理，旧备份里被移除的字段（如材质模糊）会被忽略。
 
 还原时会先校验 ZIP 中是否存在 `backup.json`，再校验模块 id、schema、配置字段和完整性摘要。旧版 `.srxbak.json` 文件仍可导入，用于兼容历史备份。
 
@@ -332,6 +338,8 @@ storage-redirect-x-backup-YYYYMMDD-HHMMSS.srxbak.zip
 - `running.log`：默认 2 MiB。
 - `media_provider_state.log`：默认 10 MiB。
 - `app_status.log`：默认 10 MiB。
+- `app-errors.log`：崩溃取证环形副本，4096 KiB × 5 份（与 `logcat -r 4096 -n 5` 对齐），由 daemon 进程内读取 `crash` 缓冲写入。
+- `logs/.ebpf_state`：不参与轮转，记录文件监视后端的选择结果（`ok hooks=N` / `unavailable reason=...`）；判读方式见 [eBPF 文件访问采集](ebpf-file-monitor.md)。
 
 设置页右上角的文件图标会导出一个 `storage-redirect-x-logs-YYYYMMDD-HHMMSS.tar.gz` 日志包。点击导出后会先立即截取 logcat，再执行可能耗时几十秒的进程、挂载和 dumpsys 采集，最后补抓导出期间的新日志。
 

@@ -29,24 +29,17 @@ import org.srx.manager.CenteredDialog
 import org.srx.manager.GlassCard
 import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
+import org.srx.manager.SrxTextField
 import org.srx.manager.data.AppConfig
 import org.srx.manager.data.ConfigTemplate
 import org.srx.manager.data.SrxConfigNormalizer
 import org.srx.manager.data.UserProfile
-import org.srx.manager.subtleFieldLabelColor
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.SrxRowMetrics
 import org.srx.manager.ui.theme.SrxShapes
 import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.basic.TextFieldDefaults
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Close
-import top.yukonga.miuix.kmp.icon.glass.Delete
-import top.yukonga.miuix.kmp.icon.glass.LockOutline
-import top.yukonga.miuix.kmp.icon.glass.Tune
-import top.yukonga.miuix.kmp.icon.glass.Update
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 
@@ -65,7 +58,7 @@ internal fun TemplateManageRow(
       horizontalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     Icon(
-        MiuixIcons.Glass.Tune,
+        SrxIcons.Tune,
         contentDescription = null,
         tint = MiuixTheme.colorScheme.primary,
         modifier = Modifier.size(19.dp),
@@ -85,7 +78,7 @@ internal fun TemplateManageRow(
       )
     }
     RoundIconAction(
-        MiuixIcons.Glass.Delete,
+        SrxIcons.Delete,
         "删除模板",
         onDelete,
         danger = true,
@@ -148,12 +141,13 @@ internal fun TemplateEditorDialog(
       ) {
         Text(
             "编辑模板",
+            color = org.srx.manager.ui.theme.srxPrimaryTextColor(),
             modifier = Modifier.weight(1f),
             fontSize = 18.sp,
             fontWeight = FontWeight.Black,
         )
         RoundIconAction(
-            MiuixIcons.Glass.Close,
+            SrxIcons.Close,
             "关闭",
             onDismiss,
             size = 36.dp,
@@ -180,12 +174,10 @@ internal fun TemplateEditorDialog(
                 modifier = Modifier.fillMaxWidth(),
             )
           } else {
-            TextField(
+            SrxTextField(
                 value = nameField,
                 onValueChange = { next -> if (next.text.length <= 48) nameField = next },
                 label = "模板名称",
-                colors = TextFieldDefaults.textFieldColors(labelColor = subtleFieldLabelColor()),
-                useLabelAsPlaceholder = true,
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -200,13 +192,13 @@ internal fun TemplateEditorDialog(
           ) {
             CompactSwitchRow(
                 title = "启用重定向",
-                icon = MiuixIcons.Glass.Update,
+                icon = SrxIcons.Update,
                 checked = profile.enabled,
                 onCheckedChange = { checked -> updateProfile { it.copy(enabled = checked) } },
             )
             CompactSwitchRow(
                 title = "仅映射模式",
-                icon = MiuixIcons.Glass.Tune,
+                icon = SrxIcons.Tune,
                 checked = profile.mappingModeOnly,
                 onCheckedChange = { checked ->
                   updateProfile { it.copy(mappingModeOnly = checked) }
@@ -214,7 +206,7 @@ internal fun TemplateEditorDialog(
             )
             CompactSwitchRow(
                 title = "只读模式",
-                icon = MiuixIcons.Glass.LockOutline,
+                icon = SrxIcons.Lock,
                 checked = readOnlyEditorEnabled || profile.readOnlyPaths.isNotEmpty(),
                 onCheckedChange = { checked ->
                   readOnlyEditorEnabled = checked
@@ -364,6 +356,8 @@ internal fun TemplateEditorDialog(
           MappingEditorCard(
               mappings = profile.pathMappings,
               userId = userId,
+              // 模板不属于某个具体应用，拼不出私有目录：传空串，按钮不显示。
+              packageName = "",
               onListDirectories = onListDirectories,
               onAdd = { from, to ->
                 val cleanFrom = SrxConfigNormalizer.sanitizeEditableMappingPath(from, true)

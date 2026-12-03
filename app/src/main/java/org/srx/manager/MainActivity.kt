@@ -64,6 +64,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -78,6 +79,7 @@ import io.github.suqi8.coui.kmp.basic.InfiniteProgressIndicator as CouiInfiniteP
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import org.srx.manager.data.AppFilter
+import org.srx.manager.data.BottomBarStyle
 import org.srx.manager.data.ConfigTemplate
 import org.srx.manager.data.UiPreferences
 import org.srx.manager.data.UiThemeMode
@@ -88,25 +90,22 @@ import org.srx.manager.ui.coui.CouiAppBatchActionBar
 import org.srx.manager.ui.coui.SrxRootScaffold
 import org.srx.manager.ui.liquid.liveGlassBackgroundLayer
 import org.srx.manager.ui.liquid.liveGlassContentLayer
-import org.srx.manager.ui.liquid.rememberBlurBackdrop
 import org.srx.manager.ui.liquid.rememberLiveGlassBackdropScene
 import org.srx.manager.ui.screen.AboutScreen
 import org.srx.manager.ui.screen.AppConfigScreen
 import org.srx.manager.ui.screen.AppsScreen
 import org.srx.manager.ui.screen.DashboardScreen
 import org.srx.manager.ui.screen.LogsScreen
+import org.srx.manager.ui.screen.OnboardingScreen
 import org.srx.manager.ui.screen.SettingsScreen
+import org.srx.manager.ui.screen.SrxOnboarding
 import org.srx.manager.ui.screen.ThemeSettingsScreen
 import org.srx.manager.ui.screen.UpdateFoundDialog
 import org.srx.manager.ui.screen.UpdateScreen
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.SrxTheme
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.GridView
-import top.yukonga.miuix.kmp.icon.glass.ListView
-import top.yukonga.miuix.kmp.icon.glass.NotesOutline
-import top.yukonga.miuix.kmp.icon.glass.SettingsOutline
 import top.yukonga.miuix.kmp.material.isRenderEffectSupported
 import top.yukonga.miuix.kmp.nav.core.NavBackStack
 import top.yukonga.miuix.kmp.nav.core.NavDisplay
@@ -123,13 +122,34 @@ import top.yukonga.miuix.kmp.utils.springAnimateToPage
 class MainActivity : ComponentActivity() {
   private val viewModel: SrxViewModel by viewModels()
 
+  override fun onStop() {
+    super.onStop()
+    // 只写 overlay（闪屏、下次安装时的图标都靠它），**不重启桌面**：重启桌面交给用户点「刷新桌面图标」。
+    // 写入本身不 disable overlay，所以不会让正在运行的界面重建。
+    SrxIconPalette.currentTile?.let { SrxThemeOverlay.syncLauncherIcon(this, it) }
+  }
+
   private companion object {
+    /** 闪屏最短停留：略大于 AVD 入场动画的 818ms，保证合拢与回弹都播得完。 */
+    const val SPLASH_MIN_VISIBLE_MS = 900L
+
     /** 自检入口的 intent extra 名与取值。 */
     const val DIAG_EXTRA = "srx_diag"
     const val DIAG_STORAGE_SHAPE = "storage_shape"
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    // 必须早于 super.onCreate，闪屏才会接管启动窗口并播放 AVD 动画
+    val splash = installSplashScreen()
+    // 闪屏窗口一直显示到"应用画出第一帧"为止，跟动画时长无关：
+    // 我们首帧来得快，818ms 的入场动画常在合拢那一刻就被切掉，看起来"一闪就过去"。
+    // 这里补一个最短停留，保证动画播得完；只在冷启动生效，旋转/切主题重建时不要重播。
+    if (savedInstanceState == null) {
+      val splashStartedAt = android.os.SystemClock.uptimeMillis()
+      splash.setKeepOnScreenCondition {
+        android.os.SystemClock.uptimeMillis() - splashStartedAt < SPLASH_MIN_VISIBLE_MS
+      }
+    }
     super.onCreate(savedInstanceState)
     // 零 UI 自检入口：`am start … --es srx_diag storage_shape` 只打印存储形态后立即退出，
     // 不进入界面。用途见 StorageShapeDiag（应用域才能量出真实视角）。
@@ -141,6 +161,7 @@ class MainActivity : ComponentActivity() {
     enableEdgeToEdge()
     setContent {
       val prefs by viewModel.uiPreferences.collectAsStateWithLifecycle()
+
       val systemDensity = LocalDensity.current
       val pageScale = prefs.pageScale.coerceIn(0.8f, 1.1f)
       val scaledDensity =
@@ -183,8 +204,25 @@ class MainActivity : ComponentActivity() {
               themeStyle = prefs.themeStyle,
               liquidGlass = prefs.liquidGlass,
               blurEffect = prefs.blurEffect,
+              topBarStyle = prefs.topBarStyle,
           ) {
-            appContent()
+            // 首次启动先看引导页：背景和「关于」同款流彩，看完写一个独立标记（不进模块配置）。
+            val context = androidx.compose.ui.platform.LocalContext.current
+            var onboardingDone by remember { mutableStateOf(SrxOnboarding.isDone(context)) }
+            if (onboardingDone) {
+              appContent()
+            } else {
+              val uiState by viewModel.state.collectAsStateWithLifecycle()
+              OnboardingScreen(
+                  rootGranted = uiState.rootGranted,
+                  rootChecked = uiState.rootChecked,
+                  onRetryRoot = { viewModel.refreshRootAndAll() },
+                  onFinish = {
+                    SrxOnboarding.markDone(context)
+                    onboardingDone = true
+                  },
+              )
+            }
           }
         }
       }
@@ -371,10 +409,10 @@ private fun UiThemeMode.isDark(systemDark: Boolean): Boolean =
     }
 
 internal enum class Page(val label: String, val icon: ImageVector) {
-  Dashboard("概览", MiuixIcons.Glass.GridView),
-  Apps("应用", MiuixIcons.Glass.ListView),
-  Logs("监视", MiuixIcons.Glass.NotesOutline),
-  Settings("设置", MiuixIcons.Glass.SettingsOutline),
+  Dashboard("概览", SrxIcons.Grid),
+  Apps("应用", SrxIcons.List),
+  Logs("监视", SrxIcons.Notes),
+  Settings("设置", SrxIcons.Settings),
 }
 
 // miuix-nav 的回栈依赖 kotlinx.serialization 做状态恢复，路由必须可序列化。
@@ -597,10 +635,16 @@ private fun SrxManagerApp(
   }
 
   val blurAvailable = isRenderEffectSupported()
-  val backdropEnabled = blurAvailable && (prefs.blurEffect || prefs.liquidGlass)
-  val blurBackdrop = rememberBlurBackdrop(prefs.blurEffect && blurAvailable)
+  // 官方示例的 "Enable Blur Effect"：设备支持 + 用户开启，才录制 backdrop。
+  // 关闭后所有玻璃组件都拿不到采样源，按官方语义自动回落为不透明表面。
+  val backdropEnabled = blurAvailable && prefs.blurEffect
+  val blurBackdrop = rememberBlurBackdrop(prefs.blurEffect)
   val glassScene = rememberLiveGlassBackdropScene(enabled = backdropEnabled)
-  val kyantEnabled = prefs.liquidGlass && blurAvailable
+  // 液态玻璃管线由**底栏样式**驱动：`liquidGlass` 的写入口已随三档样式删除，只剩历史只读值，
+  // 拿它当门控会让"样式选了 iOS 液态玻璃、但旧值 false"的机器跑不进液态渲染（表现为底栏既不像
+  // 液态也不跟主题色）。样式是 Liquid 时必须进；其余样式沿用旧值，保持两套观感都可用。
+  val kyantEnabled =
+      backdropEnabled && (prefs.bottomBarStyle == BottomBarStyle.Liquid || prefs.liquidGlass)
   val kyantBackgroundBackdrop = rememberKyantLayerBackdrop()
   val kyantContentBackdrop = rememberKyantLayerBackdrop()
   val kyantBackdrop = rememberKyantCombinedBackdrop(kyantBackgroundBackdrop, kyantContentBackdrop)
@@ -719,8 +763,7 @@ private fun SrxManagerApp(
                     onSelectAll = { selectedAppPackages = filteredAppPackagesForSelection(state) },
                     onCancel = { selectedAppPackages = emptyList() },
                     prefs = prefs,
-                    backdrop = glassScene.backdrop,
-                    kyantBackdrop = activeKyantBackdrop,
+                    backdrop = glassScene.activeBackdrop,
                 )
               } else {
                 AppBatchActionBar(
@@ -732,7 +775,7 @@ private fun SrxManagerApp(
                     onCancel = { selectedAppPackages = emptyList() },
                     prefs = prefs,
                     blurBackdrop = blurBackdrop,
-                    backdrop = glassScene.backdrop,
+                    backdrop = glassScene.activeBackdrop,
                     dialogBackdrop = glassScene.activeBackdrop,
                     kyantBackdrop = activeKyantBackdrop,
                 )
@@ -745,7 +788,9 @@ private fun SrxManagerApp(
                   enabled = !state.busy,
                   prefs = prefs,
                   blurBackdrop = blurBackdrop,
-                  backdrop = glassScene.backdrop,
+                  // 与批量工具条用同一份组合 backdrop：只采样静态背景层会让玻璃底栏
+                  // 显得"薄、没有模糊透感"（用户反馈和官方质感差一档）。
+                  backdrop = glassScene.activeBackdrop,
                   kyantBackdrop = activeKyantBackdrop,
               )
             }
@@ -863,16 +908,12 @@ private fun SrxManagerApp(
                       if (kyantEnabled) Modifier.kyantLayerBackdrop(kyantBackgroundBackdrop)
                       else Modifier
                   )
-                  .then(
-                      if (blurBackdrop != null) Modifier.layerBackdrop(blurBackdrop) else Modifier
-                  )
                   .appMeshBackground()
                   .liveGlassBackgroundLayer(glassScene)
       )
       Box(modifier = Modifier.fillMaxSize()) {
         CompositionLocalProvider(
             LocalSrxBackdrop provides glassScene.activeBackgroundBackdrop,
-            LocalSrxBlurBackdrop provides blurBackdrop,
             LocalSrxOverlayBackdrop provides glassScene.activeBackdrop,
             LocalSrxKyantBackdrop provides kyantBackgroundBackdrop.takeIf { kyantEnabled },
         ) {
@@ -883,6 +924,12 @@ private fun SrxManagerApp(
                           if (kyantEnabled) Modifier.kyantLayerBackdrop(kyantContentBackdrop)
                           else Modifier
                       )
+                      // 经典底栏的模糊采样：必须挂在**内容层**上，才会把滚动到栏下面的内容
+                      // 一起录进去。之前挂在背景层，模糊的是一块纯色，等于没有模糊。
+                      .then(
+                          if (blurBackdrop != null) Modifier.layerBackdrop(blurBackdrop)
+                          else Modifier
+                      )
                       .liveGlassContentLayer(glassScene),
           ) {
             NavDisplay(
@@ -890,10 +937,21 @@ private fun SrxManagerApp(
                 modifier = Modifier.fillMaxSize(),
                 onBack = { if (!state.busy) popNavBackStack() },
                 transition = NavTransitions.MiuixDefault,
+                // 官方默认 effects 的 cornerClipRadius 是 0.dp，页面滑入时就是直角边；
+                // 这里换成设备屏幕圆角（rememberNavSystemCornerRadius），和系统返回动画一致。
+                effects =
+                    top.yukonga.miuix.kmp.nav.core.NavDisplayEffects(
+                        cornerClipRadius =
+                            top.yukonga.miuix.kmp.nav.core.rememberNavSystemCornerRadius(),
+                        cornerClipMode = top.yukonga.miuix.kmp.nav.core.NavCornerClipMode.All,
+                        backdropColor = org.srx.manager.ui.theme.srxPageBackgroundColor(),
+                    ),
             ) {
               entry<SrxRoute.Main> {
                 HorizontalPager(
                     state = mainPagerState,
+                    // 预组合相邻页：页面首次滑入时不再现场组合整棵子树（切换卡顿的主因之一）。
+                    beyondViewportPageCount = 1,
                     modifier = Modifier.fillMaxSize().then(pagerGestureModifier),
                     userScrollEnabled = pageGestureEnabled && !interceptPagerGestures,
                     pageNestedScrollConnection =
@@ -954,8 +1012,8 @@ private fun SrxManagerApp(
                 ThemeSettingsScreen(
                     prefs = prefs,
                     onBack = ::popNavBackStack,
-                    onFloating = viewModel::setFloatingBottomBar,
-                    onLiquid = viewModel::setLiquidGlass,
+                    onBottomBarStyle = viewModel::setBottomBarStyle,
+                    onTopBarStyle = viewModel::setTopBarStyle,
                     onBlurEffect = viewModel::setBlurEffect,
                     onDynamicColor = viewModel::setDynamicColor,
                     onAccentColor = viewModel::setAccentColor,

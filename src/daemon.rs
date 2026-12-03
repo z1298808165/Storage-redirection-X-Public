@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self as std_fs, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -472,11 +472,15 @@ impl DaemonInstanceLock {
         if let Some(parent) = lock_path.parent() {
             std_fs::create_dir_all(parent)?;
         }
+        // O_CLOEXEC：宿主会话、看门狗、media hook 等子进程都是 fork+exec 出来的，
+        // 不设这个标志时它们会继承锁 fd——daemon 死后锁仍被这些进程持有，
+        // 新 daemon 会以 already_running 静默退出（真机实测过一次）。
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
+            .custom_flags(libc::O_CLOEXEC)
             .open(crate::platform::module_paths::DAEMON_INSTANCE_LOCK_FILE)?;
         // SAFETY: as_raw_fd() 来源于 file 持有的有效文件描述符；非阻塞独占锁的持有
         // 时间与 DaemonInstanceLock 生命周期一致。
@@ -625,6 +629,15 @@ fn install_daemon_panic_hook() {
 }
 
 pub fn main_entry() -> i32 {
+    // daemon 可能由 zygisk companion fork+exec 而来，而 companion 为了回收自己的
+    // 子进程设置了 SIGCHLD=SIG_IGN（内核自动回收）。这个设置会被继承，导致 daemon
+    // 自己 waitpid 子进程时返回 ECHILD（真机日志：`waitpid failed ... No child processes`），
+    // 宿主进程的退出状态就收不到了。入口处显式恢复默认语义。
+    // SAFETY: 只改本进程的信号处置，不接触调用方内存。
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    // 整个 daemon 生命周期只做一次分配器策略设置：常驻进程优先低 RSS，
+    // 空闲页当轮归还。宿主会话稍后从这里 fork，继承同一策略。
+    crate::platform::allocator::prefer_immediate_release();
     Logger::init(Some("srx_daemon"));
     install_daemon_panic_hook();
     let _instance_lock = match DaemonInstanceLock::acquire() {
@@ -645,8 +658,17 @@ pub fn main_entry() -> i32 {
     // 尽早孵化自守护看门狗（pidfd 事件驱动）：之后任何路径的退出/崩溃都能被
     // 立即感知并按退避拉起，取代 service.sh 的 20 秒 pidof 轮询看门狗。
     crate::daemon_watchdog::spawn_self_watchdog();
+    // 崩溃环形副本改为进程内读取 crash 缓冲，取代 service.d 常驻的 `logcat`
+    // 子进程（真机实测那个进程常驻 4.1MB RSS）。接管成功会留下标记，
+    // 让 `start_app_error_ring_collector` 跳过启动外部采集器。
+    crate::app_error_ring::start();
     write_daemon_pid_file();
     log::info!("daemon start");
+
+    // eBPF 采集：能挂上就与 inotify 并行跑（同一写入会被日志层的短窗去重合并），
+    // 挂不上（无 BTF / tracefs 不可写 / bpf() 被拒）则完全不启动，退回 inotify。
+    // 绑定在 main_entry 栈上：提前退出时 Drop 负责摘 perf 事件并删除 kprobe。
+    let _ebpf_session = crate::ebpf_monitor::start();
 
     // legacy scoped 会话清理不依赖运行开关：即使模块停用，历史泄漏的 srx_fuse 仍会占用 pid 与线程预算，启动阶段能清就清。
     let legacy_scoped_retired = retire_legacy_scoped_sessions();

@@ -5,7 +5,6 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -17,17 +16,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -40,9 +35,6 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.boundsInWindow
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -50,29 +42,25 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupProperties
 import io.github.suqi8.coui.kmp.basic.DropdownImpl
 import io.github.suqi8.coui.kmp.basic.DropdownItem
 import io.github.suqi8.coui.kmp.basic.ListPopupColumn
 import io.github.suqi8.coui.kmp.basic.PopupPositionProvider
 import io.github.suqi8.coui.kmp.overlay.OverlayListPopup
-import kotlin.math.roundToInt
 import org.srx.manager.CenteredDialog
 import org.srx.manager.data.ConfigTemplate
 import org.srx.manager.glassSurfaceColor
-import org.srx.manager.srxPrimaryColor
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.SrxShapes
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
 import org.srx.manager.ui.theme.isSrxThemeCoui
+import top.yukonga.miuix.kmp.basic.DropdownImpl as MiuixDropdownImpl
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.ListPopupColumn as MiuixListPopupColumn
+import top.yukonga.miuix.kmp.basic.PopupPositionProvider as MiuixPopupPositionProvider
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.ChevronForward
-import top.yukonga.miuix.kmp.icon.glass.File
-import top.yukonga.miuix.kmp.icon.glass.Ok
-import top.yukonga.miuix.kmp.icon.glass.Tune
+import top.yukonga.miuix.kmp.overlay.OverlayListPopup as MiuixOverlayListPopup
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -182,7 +170,7 @@ internal fun AutoRedirectTemplateStatusRow(
     ) {
       // 二级行用同一套圆角底座，但小一号（22dp/7dp）并整体右缩进，
       // 既与一级行同一语言，又能一眼看出层级；之前的 34dp 圆形既不一致又偏大。
-      SettingsRowIcon(MiuixIcons.Glass.Tune, size = 22.dp, radius = 7.dp)
+      SettingsRowIcon(SrxIcons.Widget, size = 22.dp, radius = 7.dp)
       Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(
             "自动配置模板",
@@ -203,7 +191,7 @@ internal fun AutoRedirectTemplateStatusRow(
             overflow = TextOverflow.Ellipsis,
         )
       }
-      AutoTemplateChevron(
+      SrxRowChevron(
           tint = if (missingTemplate) accentColor else MiuixTheme.colorScheme.onSurface,
       )
     }
@@ -220,9 +208,6 @@ internal fun SettingSelectRow(
     onClick: () -> Unit,
     showDivider: Boolean = true,
     leading: @Composable (() -> Unit)? = null,
-    // 需要"点哪弹哪"时，用落点回调替代普通点击：子组件的 clickable 会吃掉点击，
-    // 所以落点必须在行内部采集。
-    onClickPosition: ((androidx.compose.ui.geometry.Offset) -> Unit)? = null,
 ) {
   if (isSrxThemeCoui()) {
     // 文档规则 4：行本身交给官方 ArrowPreference；值文本走 endActions。
@@ -234,9 +219,8 @@ internal fun SettingSelectRow(
           Text(
               text = value,
               color = org.srx.manager.ui.theme.LocalSrxColorScheme.current.onSurfaceVariantSummary,
-              fontSize = 13.sp,
-              lineHeight = 17.sp,
-              fontWeight = FontWeight.Bold,
+              // 行尾值与行标题同源（14sp 常规），不再单独加粗/缩小。
+              style = org.srx.manager.ui.coui.SrxCouiType.rowValue(),
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
           )
@@ -245,63 +229,37 @@ internal fun SettingSelectRow(
     )
     return
   }
+  // Miuix：与开关行、下拉行同一个官方容器 BasicComponent——标题字号/字重、行高、
+  // 右侧值文本的排版全部由库给，不会出现「同一屏里有的行加粗有的行不加粗」。
   Column(Modifier.fillMaxWidth()) {
-    Row(
-        modifier =
-            Modifier.fillMaxWidth()
-                .heightIn(min = 56.dp)
-                .then(
-                    if (onClickPosition != null) {
-                      Modifier.pointerInput(Unit) {
-                        detectTapGestures { offset -> onClickPosition(offset) }
-                      }
-                    } else {
-                      Modifier.clickable(onClick = onClick)
-                    }
-                )
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-      leading?.invoke()
-      Column(
-          modifier = Modifier.weight(1f),
-          verticalArrangement = Arrangement.spacedBy(4.dp),
-      ) {
-        Text(
-            text = title,
-            fontSize = 16.sp,
-            lineHeight = 20.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (summary != null) {
+    top.yukonga.miuix.kmp.basic.BasicComponent(
+        title = title,
+        summary = summary,
+        startAction = leading,
+        endActions = {
           Text(
-              text = summary,
-              color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-              fontSize = 13.sp,
-              lineHeight = 18.sp,
-              maxLines = 2,
+              text = value,
+              color = org.srx.manager.ui.theme.LocalSrxColorScheme.current.onSurfaceVariantSummary,
+              fontSize = MiuixTheme.textStyles.body2.fontSize,
+              maxLines = 1,
               overflow = TextOverflow.Ellipsis,
+              textAlign = TextAlign.End,
+              // 官方 endActions 的 Row 是顶对齐的，值文本比右侧箭头矮，会看起来偏上；
+              // 显式按行高中线对齐。
+              modifier = Modifier.widthIn(max = 108.dp).align(Alignment.CenterVertically),
           )
-        }
-      }
-      Text(
-          text = value,
-          // 值文本用次级文字色：之前取 MiuixTheme.colorScheme.primary，而 COUI 分支
-          // 没有 MiuixTheme 外壳，拿到的是库默认蓝色 —— 这就是"系统取色/100% 还是蓝的"。
-          color = org.srx.manager.ui.theme.LocalSrxColorScheme.current.onSurfaceVariantSummary,
-          fontSize = 13.sp,
-          lineHeight = 17.sp,
-          fontWeight = FontWeight.Bold,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          textAlign = TextAlign.End,
-          modifier = Modifier.widthIn(max = 108.dp),
-      )
-      AutoTemplateChevron(tint = MiuixTheme.colorScheme.onSurface)
-    }
+          SrxRowChevron(
+              tint = MiuixTheme.colorScheme.onSurface,
+              modifier = Modifier.align(Alignment.CenterVertically),
+          )
+        },
+        onClick = onClick,
+        insideMargin =
+            androidx.compose.foundation.layout.PaddingValues(
+                horizontal = 16.dp,
+                vertical = 9.dp,
+            ),
+    )
     if (showDivider) {
       ConfigDivider(startInset = if (leading != null) RowTextInset else 16.dp, endInset = 16.dp)
     }
@@ -309,12 +267,10 @@ internal fun SettingSelectRow(
 }
 
 /**
- * 与 [SettingSelectRow] 同外观，点击后在**点击位置**下方弹出二级菜单。
- *
- * 材质与动画都交给各自主题自己的实现：
- * - COUI：走 COUI 原生 OverlayListPopup + ListPopupColumn + DropdownImpl， 与 Eta 的 CouiMenu
- *   一致，带库自带的弹出动画与材质；
- * - Miuix：用 Popup + scale/alpha 入场动画 + 中性表面 + 描边。
+ * 与 [SettingSelectRow] 同外观的二级菜单行。
+ * - Miuix：整行直接用官方 `GlassDropdownPreference` —— 行的排版、值文本、箭头、`popupViewGlass` 弹层材质、 4dp→24dp
+ *   圆角形变与弧形位移、进出场与宿主生命周期全部由库负责，和「底栏样式」那一行完全同源。
+ * - COUI：官方 `ArrowPreference` 行 + COUI 自己的 `OverlayListPopup`。
  */
 @Composable
 internal fun <T> SettingMenuRow(
@@ -326,50 +282,57 @@ internal fun <T> SettingMenuRow(
     showDivider: Boolean = true,
     leading: @Composable (() -> Unit)? = null,
 ) {
-  var expanded by remember { mutableStateOf(false) }
-  var tapX by remember { mutableFloatStateOf(0f) }
-  var rowHeightPx by remember { mutableIntStateOf(0) }
-  val bounds = remember { mutableStateOf<androidx.compose.ui.unit.IntRect?>(null) }
-  val coui = isSrxThemeCoui()
-  val anchorPos = remember(bounds) { CouiMenuAnchor(bounds) }
-
-  Box(
-      Modifier.onGloballyPositioned {
-        rowHeightPx = it.size.height
-        val b = it.boundsInWindow()
-        bounds.value =
-            androidx.compose.ui.unit.IntRect(
-                b.left.roundToInt(),
-                b.top.roundToInt(),
-                b.right.roundToInt(),
-                b.bottom.roundToInt(),
-            )
+  // 当前值可能不在选项里（例如强调色被设成非预设色）：补成一个显式选项，
+  // 否则 indexOfFirst 返回 -1，下拉会把第一项当成已选中。
+  val (menuOptions, selectedIndex) = optionsWithCurrent(options, selected, value)
+  if (!isSrxThemeCoui()) {
+    val backdrop =
+        org.srx.manager.LocalSrxOverlayBackdrop.current ?: org.srx.manager.LocalSrxBackdrop.current
+    Column(Modifier.fillMaxWidth()) {
+      top.yukonga.miuix.kmp.glass.GlassDropdownPreference(
+          onSelectedIndexChange = { index ->
+            menuOptions.getOrNull(index)?.first?.takeIf { it != selected }?.let(onSelect)
+          },
+          items = menuOptions.map { it.second },
+          selectedIndex = selectedIndex,
+          title = title,
+          backdrop = backdrop,
+          startAction = leading,
+      )
+      if (showDivider) {
+        ConfigDivider(startInset = if (leading != null) RowTextInset else 16.dp, endInset = 16.dp)
       }
-  ) {
-    SettingSelectRow(
-        title = title,
-        value = value,
-        // 兜底：COUI 的官方行拿不到落点，靠这个回调打开菜单。
-        onClick = { expanded = true },
-        showDivider = showDivider,
-        leading = leading,
-        onClickPosition = { offset ->
-          tapX = offset.x
-          expanded = true
-        },
-    )
-
-    SrxAnchoredOptionMenu(
-        expanded = expanded,
-        onDismiss = { expanded = false },
-        options = options,
-        selected = selected,
-        onSelect = onSelect,
-        bounds = bounds.value,
-        anchorHeightPx = rowHeightPx,
-        popupOffsetX = tapX.roundToInt().coerceAtLeast(0),
-    )
+    }
+    return
   }
+
+  // COUI：走统一下拉行（官方 BasicComponent 行 + 官方 OverlayListPopup + 触摸点锚定），
+  // 与主题页的顶栏/底栏样式行同一个实现，弹层跟随手指位置。
+  org.srx.manager.SrxDropdownRow(
+      title = title,
+      items = menuOptions.map { it.second },
+      selectedIndex = selectedIndex,
+      onSelectedIndexChange = { index ->
+        menuOptions.getOrNull(index)?.first?.takeIf { it != selected }?.let(onSelect)
+      },
+      startAction = leading,
+  )
+}
+
+/**
+ * 把「当前值不在选项里」补成一个显式选项。
+ *
+ * 选中这个追加项时回调的正是当前值（调用方用 `takeIf { it != selected }` 过滤掉），等于什么都不改， 但下拉不会再错误地把第一项高亮成已选中。
+ */
+private fun <T> optionsWithCurrent(
+    options: List<Pair<T, String>>,
+    selected: T,
+    currentLabel: String,
+): Pair<List<Pair<T, String>>, Int> {
+  if (options.any { it.first == selected }) {
+    return options to options.indexOfFirst { it.first == selected }
+  }
+  return (options + (selected to currentLabel)) to options.size
 }
 
 /** COUI 下拉位置：以行的窗口坐标为锚，交给库的 DropdownPositionProvider。 */
@@ -411,7 +374,7 @@ private fun TemplatePickRow(
       onClick = onClick,
       leading = {
         SelectableDialogIcon(
-            icon = MiuixIcons.Glass.File,
+            icon = SrxIcons.File,
             selected = selected,
             shape = RoundedCornerShape(SrxShapes.inner),
         )
@@ -428,7 +391,7 @@ private fun AutoTemplateDefaultRow(selected: Boolean, onClick: () -> Unit) {
       onClick = onClick,
       leading = {
         SelectableDialogIcon(
-            icon = MiuixIcons.Glass.Ok,
+            icon = SrxIcons.Ok,
             selected = selected,
             shape = CircleShape,
         )
@@ -601,7 +564,7 @@ private fun SelectionCheckMark(selected: Boolean) {
           contentAlignment = Alignment.Center,
       ) {
         Icon(
-            MiuixIcons.Glass.Ok,
+            SrxIcons.Ok,
             contentDescription = null,
             tint = Color.White,
             modifier = Modifier.size(14.dp),
@@ -611,28 +574,7 @@ private fun SelectionCheckMark(selected: Boolean) {
   }
 }
 
-@Composable
-private fun AutoTemplateChevron(tint: Color) {
-  Box(
-      modifier =
-          Modifier.size(24.dp)
-              .clip(CircleShape)
-              .background(
-                  if (isSrxLiquidGlassEnabled()) glassSurfaceColor(0.5f) else Color.Transparent,
-                  CircleShape,
-              ),
-      contentAlignment = Alignment.Center,
-  ) {
-    Icon(
-        imageVector = MiuixIcons.Glass.ChevronForward,
-        contentDescription = null,
-        tint = tint,
-        modifier = Modifier.size(18.dp),
-    )
-  }
-}
-
-/** 通用「锚定选项菜单」：点触发器后在它下方弹出，COUI 用官方 OverlayListPopup， Miuix 用自绘 Popup。用户切换和主题风格共用，避免两套定位与动效实现。 */
+/** 通用「锚定选项菜单」：点触发器后在它下方弹出，两个主题都走官方容器。 */
 @Composable
 internal fun <T> SrxAnchoredOptionMenu(
     expanded: Boolean,
@@ -641,20 +583,15 @@ internal fun <T> SrxAnchoredOptionMenu(
     selected: T,
     onSelect: (T) -> Unit,
     bounds: androidx.compose.ui.unit.IntRect?,
-    anchorHeightPx: Int,
-    popupOffsetX: Int = 0,
 ) {
   val coui = isSrxThemeCoui()
-  // COUI 的 OverlayListPopup 自带与触发点之间的间距，Miuix 自绘没有，补 6dp。
-  val gapPx = with(androidx.compose.ui.platform.LocalDensity.current) { 6.dp.roundToPx() }
   val boundsState = remember(bounds) { mutableStateOf(bounds) }
-  val anchorPos = remember(bounds) { CouiMenuAnchor(boundsState) }
   if (coui) {
     // COUI：交还给它自己的 Popup，动画与材质由库保证。
     OverlayListPopup(
         show = expanded,
         onDismissRequest = onDismiss,
-        popupPositionProvider = anchorPos,
+        popupPositionProvider = CouiMenuAnchor(boundsState),
     ) {
       ListPopupColumn {
         options.forEach { (option, label) ->
@@ -677,85 +614,66 @@ internal fun <T> SrxAnchoredOptionMenu(
         }
       }
     }
-  } else if (expanded) {
-    // Miuix 侧自绘菜单：当前依赖版本（0.9.5-beta02）还没有官方的
-    // WindowDropdownPopup，故按 Miuix 的视觉与动效自行实现——
-    // 中性 surface + 1dp 描边 + 阴影，入场 缩放(0.92→1)+淡入，
-    // 曲线用 spring(0.82, 620) 接近 Miuix 的弹出节奏。
-    Popup(
-        alignment = Alignment.TopStart,
-        offset = IntOffset(popupOffsetX, anchorHeightPx + gapPx),
-        onDismissRequest = onDismiss,
-        properties = PopupProperties(focusable = true),
-    ) {
-      var shown by remember { mutableStateOf(false) }
-      val progress by
-          animateFloatAsState(
-              targetValue = if (shown) 1f else 0f,
-              animationSpec = spring(dampingRatio = 0.82f, stiffness = 620f),
-              label = "srxMenuAppear",
-          )
-      LaunchedEffect(Unit) { shown = true }
-      val shape = RoundedCornerShape(SrxShapes.inner)
-      Column(
-          modifier =
-              Modifier.width(180.dp)
-                  .graphicsLayer {
-                    val p = progress.coerceIn(0f, 1f)
-                    scaleX = 0.92f + 0.08f * p
-                    scaleY = 0.92f + 0.08f * p
-                    alpha = p
-                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0f, 0f)
-                  }
-                  .dropShadow(shape, Shadow(radius = 12.dp, color = Color.Black, alpha = 0.16f))
-                  .clip(shape)
-                  // 深色下 surface 与页面底几乎同色，菜单会糊在一起；
-                  // 提到 surfaceContainerHigh 这一档，再加重描边和投影，层次才出来。
-                  .background(org.srx.manager.srxElevatedSurfaceColor())
-                  .border(
-                      1.dp,
-                      MiuixTheme.colorScheme.outline.copy(
-                          alpha = if (org.srx.manager.ui.theme.isSrxDarkTheme()) 0.30f else 0.18f
-                      ),
-                      shape,
-                  )
-                  .padding(vertical = 6.dp),
-      ) {
-        options.forEach { (option, label) ->
-          val isSelected = option == selected
-          Row(
-              modifier =
-                  Modifier.fillMaxWidth()
-                      .clickable {
-                        onDismiss()
-                        if (!isSelected) onSelect(option)
-                      }
-                      .padding(horizontal = 14.dp, vertical = 10.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Text(
-                text = label,
-                modifier = Modifier.weight(1f),
-                color =
-                    if (isSelected) srxPrimaryColor()
-                    else org.srx.manager.ui.theme.LocalSrxColorScheme.current.onSurface,
-                fontSize = 14.sp,
-                lineHeight = 18.sp,
-                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (isSelected) {
-              Text(
-                  text = "\u2713",
-                  color = srxPrimaryColor(),
-                  fontSize = 14.sp,
-                  fontWeight = FontWeight.Bold,
-              )
-            }
+    return
+  }
+
+  // Miuix：官方 `OverlayListPopup` + `ListPopupColumn` + `DropdownImpl`，材质与进出场动画由库提供。
+  // 定位用调用点量好的锚点（窗口坐标），下方放不下时向上翻，避免贴边被裁。
+  val gapPx = with(androidx.compose.ui.platform.LocalDensity.current) { 6.dp.roundToPx() }
+  val edgePx = with(androidx.compose.ui.platform.LocalDensity.current) { 12.dp.roundToPx() }
+  val positionProvider =
+      remember(bounds, gapPx, edgePx) {
+        object : MiuixPopupPositionProvider {
+          override fun calculatePosition(
+              anchorBounds: androidx.compose.ui.unit.IntRect,
+              windowBounds: androidx.compose.ui.unit.IntRect,
+              layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+              popupContentSize: androidx.compose.ui.unit.IntSize,
+              popupMargin: androidx.compose.ui.unit.IntRect,
+              alignment: MiuixPopupPositionProvider.Align,
+          ): androidx.compose.ui.unit.IntOffset {
+            val anchor = bounds ?: anchorBounds
+            // 官方弹层离屏幕边缘有留白，之前用 popupMargin（可能为 0）就贴到边上了。
+            val margin = maxOf(popupMargin.left, edgePx)
+            val maxX =
+                (windowBounds.right - popupContentSize.width - margin).coerceAtLeast(
+                    windowBounds.left + margin
+                )
+            val x = anchor.left.coerceIn(windowBounds.left + margin, maxX)
+            val below = anchor.bottom + gapPx
+            val above = anchor.top - popupContentSize.height - gapPx
+            val maxY =
+                (windowBounds.bottom - popupContentSize.height).coerceAtLeast(windowBounds.top)
+            val y =
+                if (below <= maxY) below.coerceAtLeast(windowBounds.top)
+                else above.coerceIn(windowBounds.top, maxY)
+            return androidx.compose.ui.unit.IntOffset(x, y)
           }
+
+          override fun getMargins(): PaddingValues = PaddingValues(0.dp)
         }
+      }
+  MiuixOverlayListPopup(
+      show = expanded,
+      onDismissRequest = onDismiss,
+      popupPositionProvider = positionProvider,
+      // 关掉压暗后列表弹层连底色都没有（选项直接浮在列表上），所以保留官方默认的
+      // 窗口压暗——这是 Miuix 列表弹层的标准形态。
+      // 不再给 popupModifier 套 glassPanel：这个 modifier 作用在**全屏根**上，
+      // 结果是整页被模糊（官方 rc03 没有暴露独立的玻璃下拉弹层）。
+  ) {
+    MiuixListPopupColumn {
+      options.forEachIndexed { index, (option, label) ->
+        MiuixDropdownImpl(
+            text = label,
+            optionSize = options.size,
+            isSelected = option == selected,
+            index = index,
+            onSelectedIndexChange = {
+              onDismiss()
+              if (option != selected) onSelect(option)
+            },
+        )
       }
     }
   }

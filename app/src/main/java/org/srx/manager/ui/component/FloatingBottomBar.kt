@@ -63,12 +63,11 @@ import com.kyant.backdrop.shadow.Shadow as KyantShadow
 import kotlin.math.abs
 import kotlin.math.sign
 import kotlinx.coroutines.launch
-import org.srx.manager.ui.coui.couiPanelSurface
+import org.srx.manager.drawGlassShape
 import org.srx.manager.ui.theme.isSrxDarkTheme
-import org.srx.manager.ui.theme.isSrxThemeCoui
 import org.srx.manager.ui.theme.srxAccentColor
+import org.srx.manager.ui.theme.srxBarSurfaceColor
 import org.srx.manager.ui.theme.srxGlassSupported
-import org.srx.manager.ui.theme.srxSurfaceColor
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.blur
 import top.yukonga.miuix.kmp.blur.drawBackdrop
@@ -121,16 +120,19 @@ fun FloatingBottomBar(
 ) {
   val isDark = isSrxDarkTheme()
   val effectsSupported = srxGlassSupported()
-  // COUI 底栏是实心面板胶囊（不带折射/玻璃），Miuix 才是液态玻璃浮条。
-  val couiStyle = isSrxThemeCoui()
-  val liquid = !couiStyle && isLiquidGlassEnabled && effectsSupported && kyantBackdrop != null
+  // 两套主题共用同一份液态玻璃实现：COUI 下也允许折射/玻璃，
+  // 否则"iOS 液态玻璃"在 COUI 里会退化成实心胶囊，跟 Miuix 完全不同。
+  val liquid = isLiquidGlassEnabled && effectsSupported && kyantBackdrop != null
   val blurEnabled = isBlurEnabled && effectsSupported
   val pillShape = CircleShape
   // 强调色 / 表面色统一走 SrxThemeTokens，不再按主题分支取两套色。
   val accent = srxAccentColor()
   // 底栏与卡片取同一个表面色：之前用 surfaceContainer 再叠 0.82~0.9 的 alpha，
   // 既比卡片暖、又半透明透出页面渐变，看起来就是"底栏被染色了"。
-  val container = if (couiStyle) couiPanelSurface() else srxSurfaceColor()
+  // 两套主题取同一个表面色，液态档的观感才能一致；用带色相的容器档，底栏才会跟着强调色走。
+  val container = srxBarSurfaceColor()
+  // 液态/模糊档的表面必须半透明，否则会把下面的模糊与折射整块盖住，看起来就是个实心胶囊。
+  val surfaceAlpha = if (isDark) 0.42f else 0.32f
   val tabsBackdrop = rememberKyantLayerBackdrop()
   val density = LocalDensity.current
   val barHeight = 64.dp
@@ -263,14 +265,18 @@ fun FloatingBottomBar(
                         scaleX = s
                         scaleY = s
                       },
-                      onDrawSurface = { drawRect(container) },
+                      onDrawSurface = {
+                        drawGlassShape(pillShape, container.copy(alpha = surfaceAlpha))
+                      },
                   )
                 } else if (blurEnabled) {
                   Modifier.drawBackdrop(
                       backdrop = backdrop,
                       shape = { pillShape },
                       effects = { if (blurEnabled) blur(4.dp.toPx(), 4.dp.toPx()) },
-                      onDrawSurface = { drawRect(container) },
+                      onDrawSurface = {
+                        drawGlassShape(pillShape, container.copy(alpha = surfaceAlpha))
+                      },
                   )
                 } else {
                   Modifier.background(container, pillShape)

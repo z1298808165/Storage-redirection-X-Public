@@ -151,6 +151,10 @@ pub unsafe extern "C" fn zygisk_companion_entry(client: libc::c_int) {
 }
 
 unsafe fn companion_entry_impl(client: libc::c_int) {
+    // 子进程退出后由内核自动回收：companion 不关心子进程的退出码，但若保持默认，
+    // 被信号杀死的子进程会以僵尸形态挂在它名下（真机可见一个 0 MB RSS 的
+    // `[srx_daemon]`，PID 一直被占着，进程列表里很扎眼）。
+    libc::signal(libc::SIGCHLD, libc::SIG_IGN);
     Logger::init(None);
     if !runtime_control::is_module_runtime_enabled() {
         // 早退也要给对端一个字节组：否则应用侧等到的是一次静默 EOF，与"执行方明确失败"

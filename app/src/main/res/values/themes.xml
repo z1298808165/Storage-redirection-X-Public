@@ -6,4 +6,12 @@
         <item name="android:windowLightNavigationBar">true</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
     </style>
+
+    <!-- 启动闪屏：AVD 挂在主题属性上，绘制首帧后自动切回 Theme.SrxManager -->
+    <style name="Theme.SrxManager.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/ic_launcher_splash_background</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_launcher_splash</item>
+        <item name="windowSplashScreenAnimationDuration">818</item>
+        <item name="postSplashScreenTheme">@style/Theme.SrxManager</item>
+    </style>
 </resources>

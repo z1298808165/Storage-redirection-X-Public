@@ -263,6 +263,12 @@
       "config_mode": "auto",
       "bash_title": "监视接管：未配置规则的应用在他人规则变更后被接入模块视图，其根条目集合仍与系统视图逐项一致",
       "powershell_title": "monitor-captured app: after another app's rule change the app is attached to the module view and its root listing still matches the system view"
+    },
+    {
+      "id": 45,
+      "config_mode": "auto",
+      "bash_title": "SQLite 边车幽灵节点：-journal 名字被绕过视图删除后仍可重新创建，无需重启 MediaProvider",
+      "powershell_title": "sqlite sidecar ghost node: journal name stays creatable after backend-only removal without restarting MediaProvider"
     }
   ]
 }

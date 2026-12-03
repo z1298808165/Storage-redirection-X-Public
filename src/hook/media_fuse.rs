@@ -445,11 +445,18 @@ pub fn should_force_userspace_for_private_owner_sqlite_path(path: &str) -> bool 
 /// 判定本次 open 是否**必须**由 MediaProvider 用户态接管，返回 true 表示需要清掉
 /// FUSE 直通。
 ///
+/// 副作用（对 `-shm`/`-wal`/`-journal` 三类边车一致）：缺失时补一个 0 字节同名
+/// 后端文件，维持「边车名字始终可解析」这一不变量（见
+/// [`ensure_empty_sqlite_sidecar`]）。
+///
 /// 只有两种情况值得把原生直通摘掉：
 /// 1. 本次发现 `-shm` 边车毒化并已删除——必须让 MP 重新解析路径，由应用随后的
 ///    `O_CREAT` 拿到新 inode（沿用既有删除式自愈链）；
 /// 2. 该后端文件 MP 自己打得开（组位齐全，即模块与 MP 原生创建口径产出的常规入口）
 ///    ——用户态接管才可能真正承担这次 IO，拦截与自愈也才有意义。
+///
+/// 以上两条都只针对 `-shm`：`-wal`/`-journal` 没有需要拦截的写入探针，补位之后
+/// 一律保持原生直通。
 ///
 /// 其余情况（健康但 owner-only、不可判定）一律保持直通：MP 的 FuseDaemon 用自己的
 /// 身份打开下层文件，owner-only 入口它必然 EACCES，硬拉回用户态等于把 EACCES 透传
@@ -471,16 +478,23 @@ pub fn prepare_private_owner_sqlite_sidecar(path: &str) -> bool {
     // 边车名字必须始终可解析：`-wal`/`-journal`/`-shm` 缺失时先补 0 字节同名文件。
     // 不依赖 WAL：rollback journal 模式的库没有 `-shm`/`-wal`，但它同样会因为
     // 「后端被绕过视图删除 → MP 记成不可创建」而卡在 `-journal` 的 O_CREAT 上。
+    // 2026-12-02 真机复现：经视图建出 `XRadiant.db-journal` 后从 f2fs 后端 `rm`，
+    // 同名 `O_CREAT` 恒 ENOENT、换名字即成功，只有重启 MediaProvider 才恢复；
+    // 后端补 0 字节同名文件后立刻恢复，且随后经视图 `rm` 也回到一致状态。
     //
-    // 覆盖前提（有意为之）：本函数只在 `should_force_private_owner_sqlite_for_owner`
-    // 命中时被调用，也就是「跨属主/共享库」这一子集。模块自己制造的名字缺失只发生在
-    // `-shm` 毒化自愈上，而它同样只针对该子集，所以覆盖面与风险面一致。若将来有别的
-    // 路径也开始在后端删除边车，必须把补位提到这个闸门之前。
+    // 覆盖面：调用闸门（`hook::ops::open`）已覆盖 `-shm`/`-wal`/`-journal` 三类边车
+    // 与 `open`/`openat` 两个入口，因此补位不再只服务 `-shm` 毒化自愈。补位本身只
+    // 在「同级 `.db` 存在且边车缺失」时落文件，不会给尚未建库的目录造孤儿。
     ensure_empty_sqlite_sidecar(&backend_path);
 
-    if is_sqlite_shm_sidecar_path(&normalized_path)
-        && prepare_sqlite_shm_backend(&normalized_path, &backend_path)
-    {
+    // 只有 `-shm` 需要把 FUSE 直通摘掉：它的 ftruncate/write 必须由用户态拦截，才能
+    // 识别并自愈尺寸与内容毒化。`-wal`/`-journal` 没有这类拦截需求——补位让名字重新
+    // 可解析之后保持原生直通，避免把它们的每次打开都拉进用户态多付一次 FUSE 往返。
+    if !is_sqlite_shm_sidecar_path(&normalized_path) {
+        return false;
+    }
+
+    if prepare_sqlite_shm_backend(&normalized_path, &backend_path) {
         return true;
     }
 

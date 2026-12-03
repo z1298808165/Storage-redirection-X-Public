@@ -129,6 +129,18 @@ class RootFileStore(
     shell.exec("rm -rf ${paths.joinToString(" ") { shellQuote(it) }}")
   }
 
+  /**
+   * 清掉上次被中断的还原残留。
+   *
+   * 还原会把 config 快照写到 `/data/local/tmp/srx_restore_{stage,rollback}_<token>`，正常路径在 finally 里删掉；
+   * 但进程被杀时这段不会执行，残留会一直堆着，而且里面是明文配置。前缀是写死的常量、不含任何入参，不存在注入面。
+   */
+  suspend fun removeStaleRestoreStages() {
+    shell.exec(
+        "rm -rf /data/local/tmp/srx_restore_stage_* /data/local/tmp/srx_restore_rollback_*",
+    )
+  }
+
   suspend fun prepareCleanDir(path: String): Boolean {
     if (!isManagedTempPath(path)) return false
     val result = shell.exec("rm -rf ${shellQuote(path)}; mkdir -p ${shellQuote(path)}")

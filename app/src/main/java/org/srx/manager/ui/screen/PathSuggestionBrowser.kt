@@ -51,6 +51,8 @@ internal fun PathSuggestionBrowser(
     value: String,
     userId: String,
     onListDirectories: (String, String, (List<String>) -> Unit) -> Unit,
+    /** 私有目录模式下隐藏 ".."：从私有根往上走会落到别的命名空间，和徽章语义冲突。 */
+    showParentEntry: Boolean = true,
     onPick: (String) -> Unit,
 ) {
   val absolutePath = value.trim().startsWith('/')
@@ -62,7 +64,9 @@ internal fun PathSuggestionBrowser(
       } else {
         rememberStorageBrowserState(userId, value, onListDirectories)
       }
-  val suggestions = browserState.suggestions
+  val suggestions =
+      if (showParentEntry) browserState.suggestions
+      else browserState.suggestions.filterNot { it.isParent }
   val shape = RoundedCornerShape(20.dp)
   Box(
       modifier =

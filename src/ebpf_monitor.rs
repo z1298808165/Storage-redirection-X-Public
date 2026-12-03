@@ -1,0 +1,1137 @@
+//! 进程内 eBPF 文件访问采集：kprobe 一组 syscall，读用户态路径后经 ringbuf 上送。
+//!
+//! 设计目标：替代 `daemon_monitor` 的 inotify 目录树（真机 1.7 万个目录、约 8MB）。
+//! eBPF 在内核侧直接拿到 {pid, tgid, uid, flags, path}，用户态不需要保存任何目录表。
+//!
+//! 能力梯度：本机或目标机不满足条件时（无 BTF、tracefs 不可写、`bpf()` 被拒），
+//! `probe()` 返回 false，调用方继续使用 inotify 后端——两条路径互不影响。
+//!
+//! 已知内核约束（都是真机踩出来的）：
+//! - tracefs 新建的 kprobe 事件默认关闭，必须写 `enable=1`，否则 perf 不会回调 BPF；
+//! - 删除 kprobe 前必须 `enable=0`，否则 `EBUSY`；
+//! - ringbuf 数据区对用户态只读，mmap 必须分两段（consumer 页 RW、数据区 RO）；
+//! - map 指针只能以 `ld_imm64 + BPF_PSEUDO_MAP_FD` 传入，32 位立即数会被当标量拒绝。
+
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// 由 `assets/ebpf/events.c` 用 NDK clang 编译、`llvm-objcopy` 抽出的 `.text`。
+/// 重新生成见 `assets/ebpf/README.md`。
+///
+/// 指令块按架构分开：syscall 包装函数的符号名与 pt_regs 寄存器序号都不同
+/// （arm64 用 x0..x2，x86_64 用 di/si/dx），编译时见 `assets/ebpf/README.md`。
+#[cfg(target_arch = "aarch64")]
+mod insns {
+    pub const OPENAT: &[u8] = include_bytes!("../assets/ebpf/ev_openat_arm64.bin");
+    pub const OPENAT2: &[u8] = include_bytes!("../assets/ebpf/ev_openat2_arm64.bin");
+    pub const UNLINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_unlinkat_arm64.bin");
+    pub const RENAMEAT2: &[u8] = include_bytes!("../assets/ebpf/ev_renameat2_arm64.bin");
+    pub const MKDIRAT: &[u8] = include_bytes!("../assets/ebpf/ev_mkdirat_arm64.bin");
+    pub const UNLINK: &[u8] = include_bytes!("../assets/ebpf/ev_unlink_arm64.bin");
+    pub const RMDIR: &[u8] = include_bytes!("../assets/ebpf/ev_rmdir_arm64.bin");
+    pub const MKDIR: &[u8] = include_bytes!("../assets/ebpf/ev_mkdir_arm64.bin");
+    pub const RENAME: &[u8] = include_bytes!("../assets/ebpf/ev_rename_arm64.bin");
+    pub const RENAMEAT: &[u8] = include_bytes!("../assets/ebpf/ev_renameat_arm64.bin");
+    pub const FCHMODAT: &[u8] = include_bytes!("../assets/ebpf/ev_fchmodat_arm64.bin");
+    pub const FCHOWNAT: &[u8] = include_bytes!("../assets/ebpf/ev_fchownat_arm64.bin");
+    pub const UTIMENSAT: &[u8] = include_bytes!("../assets/ebpf/ev_utimensat_arm64.bin");
+    pub const TRUNCATE: &[u8] = include_bytes!("../assets/ebpf/ev_truncate_arm64.bin");
+    pub const LINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_linkat_arm64.bin");
+    pub const SYMLINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_symlinkat_arm64.bin");
+    pub const SYSCALL_PREFIX: &str = "__arm64_sys_";
+}
+
+#[cfg(target_arch = "x86_64")]
+mod insns {
+    pub const OPENAT: &[u8] = include_bytes!("../assets/ebpf/ev_openat_x86_64.bin");
+    pub const OPENAT2: &[u8] = include_bytes!("../assets/ebpf/ev_openat2_x86_64.bin");
+    pub const UNLINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_unlinkat_x86_64.bin");
+    pub const RENAMEAT2: &[u8] = include_bytes!("../assets/ebpf/ev_renameat2_x86_64.bin");
+    pub const MKDIRAT: &[u8] = include_bytes!("../assets/ebpf/ev_mkdirat_x86_64.bin");
+    pub const UNLINK: &[u8] = include_bytes!("../assets/ebpf/ev_unlink_x86_64.bin");
+    pub const RMDIR: &[u8] = include_bytes!("../assets/ebpf/ev_rmdir_x86_64.bin");
+    pub const MKDIR: &[u8] = include_bytes!("../assets/ebpf/ev_mkdir_x86_64.bin");
+    pub const RENAME: &[u8] = include_bytes!("../assets/ebpf/ev_rename_x86_64.bin");
+    pub const RENAMEAT: &[u8] = include_bytes!("../assets/ebpf/ev_renameat_x86_64.bin");
+    pub const FCHMODAT: &[u8] = include_bytes!("../assets/ebpf/ev_fchmodat_x86_64.bin");
+    pub const FCHOWNAT: &[u8] = include_bytes!("../assets/ebpf/ev_fchownat_x86_64.bin");
+    pub const UTIMENSAT: &[u8] = include_bytes!("../assets/ebpf/ev_utimensat_x86_64.bin");
+    pub const TRUNCATE: &[u8] = include_bytes!("../assets/ebpf/ev_truncate_x86_64.bin");
+    pub const LINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_linkat_x86_64.bin");
+    pub const SYMLINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_symlinkat_x86_64.bin");
+    pub const SYSCALL_PREFIX: &str = "__x64_sys_";
+}
+
+/// 全部探针的唯一清单：挂载循环与"清理历史残留探针"共用这一份，避免两处各自维护。
+type HookSpec = (&'static str, &'static str, &'static [u8]);
+const HOOK_SPECS: &[HookSpec] = &[
+    ("srx_openat", "openat", insns::OPENAT),
+    ("srx_openat2", "openat2", insns::OPENAT2),
+    ("srx_unlinkat", "unlinkat", insns::UNLINKAT),
+    ("srx_renameat2", "renameat2", insns::RENAMEAT2),
+    ("srx_mkdirat", "mkdirat", insns::MKDIRAT),
+    ("srx_unlink", "unlink", insns::UNLINK),
+    ("srx_rmdir", "rmdir", insns::RMDIR),
+    ("srx_mkdir", "mkdir", insns::MKDIR),
+    ("srx_rename", "rename", insns::RENAME),
+    ("srx_renameat", "renameat", insns::RENAMEAT),
+    ("srx_fchmodat", "fchmodat", insns::FCHMODAT),
+    ("srx_fchownat", "fchownat", insns::FCHOWNAT),
+    ("srx_utimensat", "utimensat", insns::UTIMENSAT),
+    ("srx_truncate", "truncate", insns::TRUNCATE),
+    ("srx_linkat", "linkat", insns::LINKAT),
+    ("srx_symlinkat", "symlinkat", insns::SYMLINKAT),
+];
+
+const BPF_MAP_CREATE: libc::c_int = 0;
+const BPF_PROG_LOAD: libc::c_int = 5;
+const BPF_MAP_TYPE_HASH: u32 = 1;
+const BPF_MAP_TYPE_RINGBUF: u32 = 27;
+const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+const BPF_MAP_LOOKUP_ELEM: libc::c_int = 1;
+const BPF_PROG_TYPE_KPROBE: u32 = 2;
+const PERF_TYPE_TRACEPOINT: u32 = 2;
+const PERF_EVENT_IOC_ENABLE: libc::c_ulong = 0x2400;
+const PERF_EVENT_IOC_SET_BPF: libc::c_ulong = 0x4004_2408;
+
+/// tracefs 挂载点：新内核在 `/sys/kernel/tracing`，老内核在 `/sys/kernel/debug/tracing`。
+/// 启动时解析一次——两个候选都是固定路径，运行中不会换挂载点。
+fn tracefs_root() -> &'static str {
+    static ROOT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        for candidate in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
+            if std::path::Path::new(&format!("{candidate}/kprobe_events")).exists() {
+                return candidate;
+            }
+        }
+        "/sys/kernel/tracing"
+    })
+}
+
+fn tracefs_path(relative: &str) -> String {
+    format!("{}/{}", tracefs_root(), relative)
+}
+const RING_BYTES: u32 = 1024 * 1024;
+const PATH_MAX: usize = 160;
+const EVENT_LEN: usize = 32 + PATH_MAX * 2;
+/// ringbuf fd 的等待超时：无事件时阻塞这么久，用于周期性刷新包名映射。
+/// 有事件时 poll 立刻返回，不做固定节拍轮询。
+const POLL_TIMEOUT_MS: libc::c_int = 30_000;
+/// poll 不可用（极老内核/异常 revents）时的退避间隔。
+const POLL_SLEEP_MS: u64 = 20;
+/// 包名映射的刷新周期：新装应用的写入要能被归因，不能等到 daemon 重启。
+const PACKAGE_REFRESH_MS: i64 = 300_000;
+/// 按需刷新的最小间隔：未知 uid 密集出现时不要把 packages.list 读爆。
+const PACKAGE_REFRESH_MIN_MS: i64 = 10_000;
+/// 启动阶段最多尝试次数：仅对"可能瞬态"的失败重试。
+const RETRY_ATTEMPTS: usize = 3;
+/// 采集状态落盘路径：管理器与诊断归档直接读它判断后端是否生效。
+const STATE_FILE: &str = "/data/adb/modules/storage.redirect.x/logs/.ebpf_state";
+/// 关键探针：open / mkdir / delete / rename 主链路，缺任意一个都会造成明显记录缺口。
+const CRITICAL_PROBES: [&str; 5] = [
+    "srx_openat",
+    "srx_openat2",
+    "srx_unlinkat",
+    "srx_renameat2",
+    "srx_mkdirat",
+];
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// eBPF 退出（线程结束/panic）时置位，请 `daemon_monitor` 强制重建目录树。
+/// 不能只依赖 `authoritative()` 变 false：reconfigure 的"配置版本未变就沿用现有树"
+/// 捷径会直接返回，而 eBPF 存活期间树从未建过，结果就是永远不建。
+static FALLBACK_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 取出并清除"需要重建目录树"的请求（由 reconfigure 调用）。
+pub fn take_fallback_request() -> bool {
+    FALLBACK_REQUESTED.swap(false, Ordering::Relaxed)
+}
+/// 遇到未知 uid 时置位，由消费线程按需刷新包名映射（不轮询：没有 miss 就不刷新）。
+static PACKAGE_REFRESH_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// eBPF 后端是否已接管采集。`daemon_monitor` 据此决定是否还建 inotify 树。
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+/// 采集后端选择：默认 **eBPF 可用时就不再建 inotify 目录树**（单后端）。
+/// eBPF 不可用（内核不支持/挂不上钩子）时自动退回目录树，功能不退化。
+///
+/// 调试用的反向开关：创建 `logs/.ebpf_force_dual` 可强制两条后端并行，
+/// 用于对账覆盖率——面向排障，不出现在设置界面。
+const FORCE_DUAL_MARKER: &str = "/data/adb/modules/storage.redirect.x/logs/.ebpf_force_dual";
+
+pub fn authoritative() -> bool {
+    is_active() && !std::path::Path::new(FORCE_DUAL_MARKER).exists()
+}
+
+#[repr(C)]
+struct BpfMapCreateAttr {
+    map_type: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    map_flags: u32,
+    inner_map_fd: u32,
+    numa_node: u32,
+    map_name: [u8; 16],
+    map_ifindex: u32,
+    btf_fd: u32,
+    btf_key_type_id: u32,
+    btf_value_type_id: u32,
+}
+
+#[repr(C)]
+struct BpfProgLoadAttr {
+    prog_type: u32,
+    insn_cnt: u32,
+    insns: u64,
+    license: u64,
+    log_level: u32,
+    log_size: u32,
+    log_buf: u64,
+    kern_version: u32,
+    prog_flags: u32,
+    prog_name: [u8; 16],
+    prog_ifindex: u32,
+    expected_attach_type: u32,
+}
+
+struct Hook {
+    probe_name: &'static str,
+    perf_fd: i32,
+    prog_fd: i32,
+}
+
+/// 一次采集会话。Drop 时摘除 perf 事件、关闭程序、删除 kprobe。
+pub struct Session {
+    ring_fd: i32,
+    drop_fd: i32,
+    hooks: Vec<Hook>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        for hook in self.hooks.drain(..) {
+            // SAFETY: fd 均由本会话创建并独占。
+            unsafe {
+                libc::close(hook.perf_fd);
+                libc::close(hook.prog_fd);
+            }
+            // 事件仍启用时 tracefs 拒绝删除（EBUSY），必须先关掉。
+            let _ = fs::write(
+                tracefs_path(&format!("events/kprobes/{}/enable", hook.probe_name)),
+                b"0",
+            );
+            let _ = fs::OpenOptions::new()
+                .append(true)
+                .open(tracefs_path("kprobe_events"))
+                .and_then(|mut file| file.write_all(format!("-:{}\n", hook.probe_name).as_bytes()));
+        }
+        // SAFETY: 两个 fd 由本会话的 bpf 系统调用创建。
+        unsafe {
+            libc::close(self.ring_fd);
+            libc::close(self.drop_fd);
+        }
+        ACTIVE.store(false, Ordering::Relaxed);
+    }
+}
+
+/// 尝试启动 eBPF 采集；不可用时返回 None（调用方继续走 inotify）。
+///
+/// 判定原则：**能挂上一个真实钩子才算可用**。之前那版用"有 BTF + 能建 map"
+/// 预判，既会漏判（没有 BTF 但 kprobe 可用），也会误判（建 map 成功但 verifier
+/// 拒绝），所以改成直接试着挂，挂不上才降级。
+pub fn start() -> Option<Session> {
+    if !tracefs_ready() {
+        record_state("unavailable reason=no_tracefs");
+        log::warn!("ebpf monitor unavailable reason=no_tracefs");
+        return None;
+    }
+    let mut last_errno = 0;
+    let mut attempts_done = 0;
+    for attempt in 1..=RETRY_ATTEMPTS {
+        attempts_done = attempt;
+        match try_start() {
+            Ok(session) => {
+                let attached = session.hooks.len();
+                // 关键钩子：open/mkdir/delete/rename 主链路。缺任意一个都会造成明显缺口，
+                // 状态标 degraded 而不是静默 ok（attrib 类属次要，默认被过滤器排除）。
+                let critical_ok = session
+                    .hooks
+                    .iter()
+                    .filter(|hook| CRITICAL_PROBES.contains(&hook.probe_name))
+                    .count();
+                let critical_total = CRITICAL_PROBES.len();
+                if critical_ok < critical_total {
+                    record_state(&format!(
+                        "degraded hooks={attached} critical={critical_ok}/{critical_total} attempts={attempt}"
+                    ));
+                } else {
+                    record_state(&format!(
+                        "ok hooks={attached} critical={critical_ok}/{critical_total} attempts={attempt}"
+                    ));
+                }
+                return Some(session);
+            }
+            Err(errno) => {
+                last_errno = errno;
+                if attempt < RETRY_ATTEMPTS && is_retryable(errno) {
+                    // 开机早期 tracefs 可能刚挂上、或上次异常退出的探测点还没释放，
+                    // 这类失败隔一两秒重试就能过，不必整个会话退化。
+                    log::info!("ebpf start retry attempt={attempt} errno={errno}");
+                    std::thread::sleep(Duration::from_secs(if attempt == 1 { 1 } else { 3 }));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    record_state(&format!(
+        "unavailable reason=errno_{last_errno} attempts={attempts_done}"
+    ));
+    log::warn!("ebpf monitor unavailable errno={last_errno}");
+    None
+}
+
+/// 建表、挂钩子、起消费线程。任一步失败返回 errno（-1 表示无具体 errno）。
+fn try_start() -> Result<Session, i32> {
+    let ring_fd =
+        create_map(BPF_MAP_TYPE_RINGBUF, 0, 0, RING_BYTES, b"srxring").ok_or_else(last_errno)?;
+    let Some(drop_fd) = create_map(BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1, b"srxdrop") else {
+        // SAFETY: ring_fd 由 bpf 调用创建。
+        unsafe { libc::close(ring_fd) };
+        return Err(last_errno());
+    };
+
+    let probe_names: Vec<&'static str> = HOOK_SPECS.iter().map(|spec| spec.0).collect();
+    remove_stale_probes(&probe_names);
+
+    let mut hooks = Vec::new();
+    let mut failed: Vec<&'static str> = Vec::new();
+    let mut first_errno = 0;
+    for (probe_name, syscall, insns) in HOOK_SPECS {
+        let symbol = format!("{}{syscall}", insns::SYSCALL_PREFIX);
+        match attach_hook(probe_name, &symbol, insns, ring_fd, drop_fd) {
+            Ok(hook) => hooks.push(hook),
+            Err(errno) => {
+                if first_errno == 0 {
+                    first_errno = errno;
+                }
+                failed.push(probe_name);
+                log::warn!("ebpf hook attach failed probe={probe_name} errno={errno}");
+            }
+        }
+    }
+    if hooks.is_empty() {
+        // SAFETY: 两个 fd 都由本函数的 bpf 调用创建，且没有交给 Session。
+        unsafe {
+            libc::close(ring_fd);
+            libc::close(drop_fd);
+        }
+        return Err(if first_errno == 0 { -1 } else { first_errno });
+    }
+    if !failed.is_empty() {
+        // 部分失败会让该类操作完全采集不到（例如 openat 失败只剩 rename/delete），
+        // 必须显式记录，不能只当作"启动了"。
+        log::warn!(
+            "ebpf monitor partial hooks failed={failed:?} attached={}",
+            hooks.len()
+        );
+    }
+    let critical_attached = hooks
+        .iter()
+        .filter(|hook| CRITICAL_PROBES.contains(&hook.probe_name))
+        .count();
+    if critical_attached < CRITICAL_PROBES.len() {
+        // 关键钩子不全（例如只剩 truncate 挂上）时不能宣称可用：单后端会直接丢掉
+        // open/mkdir/delete/rename 这些主链路记录。保持 ACTIVE=false，让目录树继续兜底，
+        // 已挂上的钩子仍然工作（双跑去重负责合并）。
+        log::warn!(
+            "ebpf monitor critical hooks {critical_attached}/{} attached, keep inotify fallback",
+            CRITICAL_PROBES.len()
+        );
+    } else {
+        ACTIVE.store(true, Ordering::Relaxed);
+        log::info!("ebpf monitor started hooks={}", hooks.len());
+    }
+
+    let hook_count = hooks.len();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let stop = Arc::clone(&stop);
+        let packages = Arc::new(std::sync::Mutex::new(load_package_map()));
+        std::thread::Builder::new()
+            .name("srx-ebpf".to_string())
+            .spawn(move || consume_loop(ring_fd, drop_fd, hook_count, packages, stop))
+            .ok()
+    };
+    Ok(Session {
+        ring_fd,
+        drop_fd,
+        hooks,
+        stop,
+        thread,
+    })
+}
+
+/// tracefs 是否挂载（唯一前置条件；不再用 BTF 判断，因为我们不用 CO-RE）。
+fn tracefs_ready() -> bool {
+    std::path::Path::new(&tracefs_path("kprobe_events")).exists()
+}
+
+/// 只有"可能瞬态"的错误才值得重试。
+fn is_retryable(errno: i32) -> bool {
+    // EEXIST / EBUSY：上次异常退出留下的探测点尚未释放；
+    // ENOSPC：verifier 日志或指令预算瞬时打满；ENOMEM：内核内存瞬时紧张。
+    matches!(
+        errno,
+        libc::EEXIST | libc::EBUSY | libc::ENOSPC | libc::ENOMEM
+    )
+}
+
+/// 读取 per-CPU 丢事件计数并求和。
+fn read_dropped(map_fd: i32) -> u64 {
+    // SAFETY: 只读取系统常量，无副作用。
+    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
+    let mut buf = vec![0u8; 8 * cpus];
+    let key: u32 = 0;
+    let mut attr = [0u64; 4];
+    attr[0] = map_fd as u64;
+    attr[1] = (&key as *const u32) as u64;
+    attr[2] = buf.as_mut_ptr() as u64;
+    // SAFETY: attr 指向本栈字段，buf 长度按 CPU 数分配，与 per-CPU 值尺寸一致。
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_LOOKUP_ELEM,
+            attr.as_mut_ptr(),
+            std::mem::size_of_val(&attr) as u32,
+        )
+    };
+    if rc != 0 {
+        return 0;
+    }
+    let mut total = 0u64;
+    for index in 0..cpus {
+        let start = index * 8;
+        total += u64::from_ne_bytes(buf[start..start + 8].try_into().unwrap_or([0; 8]));
+    }
+    total
+}
+
+fn last_errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+}
+
+/// 采集状态落盘（诊断与管理端读取）：
+/// `ok hooks=5 attempts=1` 或 `unavailable reason=errno_13 attempts=3`。
+fn record_state(text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0);
+    let body = format!("{text} ts={stamp}\n");
+    let tmp = format!("{STATE_FILE}.tmp");
+    if fs::write(&tmp, body.as_bytes()).is_ok() {
+        let _ = fs::rename(&tmp, STATE_FILE);
+    }
+    let _ = fs::set_permissions(STATE_FILE, PermissionsExt::from_mode(0o644));
+}
+
+fn create_map(map_type: u32, key_size: u32, value_size: u32, max: u32, name: &[u8]) -> Option<i32> {
+    let mut map_name = [0u8; 16];
+    for (slot, byte) in map_name.iter_mut().zip(name.iter().take(16)) {
+        *slot = *byte;
+    }
+    let mut attr = BpfMapCreateAttr {
+        map_type,
+        key_size,
+        value_size,
+        max_entries: max,
+        map_flags: 0,
+        inner_map_fd: 0,
+        numa_node: 0,
+        map_name,
+        map_ifindex: 0,
+        btf_fd: 0,
+        btf_key_type_id: 0,
+        btf_value_type_id: 0,
+    };
+    // SAFETY: 调用方已保证指针与长度有效。
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_CREATE,
+            &mut attr as *mut BpfMapCreateAttr,
+            std::mem::size_of::<BpfMapCreateAttr>() as u32,
+        )
+    };
+    if fd < 0 {
+        log::debug!(
+            "ebpf map create failed type={map_type} err={}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    Some(fd as i32)
+}
+
+/// 建一条 kprobe、加载对应程序并挂上 perf 事件。
+///
+/// 模块自身进程的排除在 BPF 侧按 comm 前缀完成（见 events.c 的 is_module_process）：
+/// 宿主代开后端文件会把一次访问放大成两条，真机实测 4 秒 8 万条里 99.9% 来自宿主自己，
+/// 必须在采集侧就丢掉，不能等用户态过滤。
+fn attach_hook(
+    probe_name: &'static str,
+    symbol: &str,
+    insns: &'static [u8],
+    ring_fd: i32,
+    drop_fd: i32,
+) -> Result<Hook, i32> {
+    let mut patched = insns.to_vec();
+    patch_map_fd(&mut patched, ring_fd, 0x5a5a_1234);
+    patch_map_fd(&mut patched, drop_fd, 0x5a5a_7777);
+
+    // 幂等：同名探测点可能来自上次异常退出（或调试期的临时探针），先删再建，
+    // 否则 create 直接 EEXIST，表现为"钩子全部挂不上"且没有任何日志。
+    remove_probe(probe_name);
+    let line = format!("p:{probe_name} {symbol}\n");
+    if let Err(error) = fs::OpenOptions::new()
+        .append(true)
+        .open(tracefs_path("kprobe_events"))
+        .and_then(|mut file| file.write_all(line.as_bytes()))
+    {
+        let errno = error.raw_os_error().unwrap_or(-1);
+        log::warn!("ebpf kprobe create failed name={probe_name} err={error}");
+        // 写入可能已经落了一半，清一次；不存在时 tracefs 只返回 ENOENT，无副作用。
+        remove_probe(probe_name);
+        return Err(errno);
+    }
+    let tracepoint_id =
+        match fs::read_to_string(tracefs_path(&format!("events/kprobes/{probe_name}/id")))
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+        {
+            Some(id) => id,
+            None => {
+                log::warn!("ebpf kprobe id missing name={probe_name}");
+                // 探针已经创建成功，这里必须删掉：否则它会常驻内核、每次 syscall 空转。
+                remove_probe(probe_name);
+                return Err(libc::ENOENT);
+            }
+        };
+    let _ = fs::write(
+        tracefs_path(&format!("events/kprobes/{probe_name}/enable")),
+        b"1",
+    );
+
+    let prog_fd = match load_program(&patched, probe_name) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            remove_probe(probe_name);
+            return Err(errno);
+        }
+    };
+    let perf_fd = match attach(tracepoint_id, prog_fd) {
+        Ok(fd) => fd,
+        Err(errno) => {
+            // SAFETY: prog_fd 由 bpf 系统调用创建。
+            unsafe { libc::close(prog_fd) };
+            remove_probe(probe_name);
+            return Err(errno);
+        }
+    };
+    Ok(Hook {
+        probe_name,
+        perf_fd,
+        prog_fd,
+    })
+}
+
+/// 把 `ld_imm64` 里的 64 位魔法常量换成真实 map fd（src 改为 BPF_PSEUDO_MAP_FD）。
+fn patch_map_fd(insns: &mut [u8], map_fd: i32, magic: i32) {
+    for index in 0..insns.len() / 8 {
+        let start = index * 8;
+        if insns[start] != 0x18 {
+            continue;
+        }
+        let high = i32::from_ne_bytes([
+            insns[start + 12],
+            insns[start + 13],
+            insns[start + 14],
+            insns[start + 15],
+        ]);
+        if high != magic {
+            continue;
+        }
+        let dst = insns[start + 1] & 0x0f;
+        insns[start + 1] = (1 << 4) | dst;
+        insns[start + 4..start + 8].copy_from_slice(&map_fd.to_ne_bytes());
+        insns[start + 12..start + 16].copy_from_slice(&0i32.to_ne_bytes());
+    }
+}
+
+fn load_program(insns: &[u8], name: &str) -> Result<i32, i32> {
+    // 先静默加载：开 log 时内核会把整条 verifier 轨迹写进 log 缓冲，缓冲不够
+    // 会直接返回 ENOSPC（os error 28），看起来像"空间不足"，实际是日志溢满。
+    let first_errno = match try_load(insns, name, 0, &mut Vec::new()) {
+        Ok(fd) => return Ok(fd),
+        Err(errno) => errno,
+    };
+    let mut log = vec![0u8; 128 * 1024];
+    match try_load(insns, name, 1, &mut log) {
+        Ok(fd) => Ok(fd),
+        Err(errno) => {
+            log.truncate(log.iter().position(|b| *b == 0).unwrap_or(log.len()));
+            log::warn!(
+                "ebpf prog load failed prog={name} errno={errno} log={}",
+                String::from_utf8_lossy(&log).trim()
+            );
+            Err(if errno == 0 { first_errno } else { errno })
+        }
+    }
+}
+
+fn try_load(insns: &[u8], name: &str, log_level: u32, log: &mut Vec<u8>) -> Result<i32, i32> {
+    let license = CString::new("GPL").map_err(|_| libc::EINVAL)?;
+    let mut prog_name = [0u8; 16];
+    for (slot, byte) in prog_name.iter_mut().zip(name.bytes()) {
+        *slot = byte;
+    }
+    let mut attr = BpfProgLoadAttr {
+        prog_type: BPF_PROG_TYPE_KPROBE,
+        insn_cnt: (insns.len() / 8) as u32,
+        insns: insns.as_ptr() as u64,
+        license: license.as_ptr() as u64,
+        log_level,
+        log_size: log.len() as u32,
+        log_buf: if log.is_empty() {
+            0
+        } else {
+            log.as_mut_ptr() as u64
+        },
+        kern_version: 0,
+        prog_flags: 0,
+        prog_name,
+        prog_ifindex: 0,
+        expected_attach_type: 0,
+    };
+    // SAFETY: attr 各字段指向本函数栈上的有效内存；insns 来自内嵌的常量指令块。
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_PROG_LOAD,
+            &mut attr as *mut BpfProgLoadAttr,
+            std::mem::size_of::<BpfProgLoadAttr>() as u32,
+        )
+    };
+    if fd < 0 {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+        log::debug!("ebpf prog load attempt failed prog={name} level={log_level} errno={errno}");
+        return Err(errno);
+    }
+    Ok(fd as i32)
+}
+
+/// 清理不在本次清单里的历史 `srx_*` 探针。
+///
+/// 探针一旦创建就常驻内核，即使没有 perf 事件挂着也会在每次 syscall 命中时触发——
+/// 改过名/删掉的旧探针不清理就是永久空转开销。启动时扫一次 `kprobe_events` 即可，
+/// 不需要任何定时检查。
+fn remove_stale_probes(keep: &[&'static str]) {
+    let Ok(text) = fs::read_to_string(tracefs_path("kprobe_events")) else {
+        return;
+    };
+    for line in text.lines() {
+        // 行格式是 `p:kprobes/srx_openat __arm64_sys_openat ...`，
+        // 注意带 group 前缀，不是 `p:srx_...`（按后者解析永远匹配不到，实测踩过）。
+        let Some(rest) = line.strip_prefix("p:kprobes/") else {
+            continue;
+        };
+        let Some(name) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if !name.starts_with("srx_") {
+            continue;
+        }
+        if !keep.contains(&name) {
+            log::info!("ebpf remove stale probe={name}");
+            remove_probe(name);
+        }
+    }
+}
+
+/// 删除同名 kprobe（先禁用，否则 tracefs 返回 EBUSY）。
+fn remove_probe(probe_name: &str) {
+    let _ = fs::write(
+        tracefs_path(&format!("events/kprobes/{probe_name}/enable")),
+        b"0",
+    );
+    let _ = fs::OpenOptions::new()
+        .append(true)
+        .open(tracefs_path("kprobe_events"))
+        .and_then(|mut file| {
+            file.write_all(
+                format!(
+                    "-:{probe_name}
+"
+                )
+                .as_bytes(),
+            )
+        });
+}
+
+fn attach(tracepoint_id: u64, prog_fd: i32) -> Result<i32, i32> {
+    let mut attr = [0u8; 128];
+    attr[0..4].copy_from_slice(&PERF_TYPE_TRACEPOINT.to_ne_bytes());
+    attr[4..8].copy_from_slice(&128u32.to_ne_bytes());
+    attr[8..16].copy_from_slice(&tracepoint_id.to_ne_bytes());
+    // SAFETY: attr 是齐平的 128 字节缓冲，布局与 perf_event_attr 前缀一致。
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_perf_event_open,
+            attr.as_ptr(),
+            0i32,
+            -1i32,
+            -1i32,
+            0u64,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        log::warn!("ebpf perf open failed err={error}");
+        return Err(error.raw_os_error().unwrap_or(-1));
+    }
+    let fd = fd as i32;
+    // SAFETY: fd 与 prog_fd 均由本会话创建。
+    let rc = unsafe { libc::ioctl(fd, PERF_EVENT_IOC_SET_BPF as _, prog_fd as libc::c_ulong) };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        log::warn!("ebpf set bpf failed err={error}");
+        // SAFETY: fd 由本会话创建并独占，只在这里关闭一次。
+        unsafe { libc::close(fd) };
+        return Err(error.raw_os_error().unwrap_or(-1));
+    }
+    // SAFETY: fd 由本会话创建且已绑定程序。
+    let rc = unsafe { libc::ioctl(fd, PERF_EVENT_IOC_ENABLE as _, 0) };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        log::warn!("ebpf enable failed err={error}");
+        // SAFETY: fd 由本会话创建并独占，只在这里关闭一次。
+        unsafe { libc::close(fd) };
+        return Err(error.raw_os_error().unwrap_or(-1));
+    }
+    Ok(fd)
+}
+
+/// ringbuf 的两段映射。用守卫持有，线程 panic 展开时也会释放——
+/// 否则每次异常都会漏掉约 1MB 地址空间（munmap 写在函数末尾，panic 时执行不到）。
+struct RingMapping {
+    consumer: *mut libc::c_void,
+    data: *mut libc::c_void,
+    page: usize,
+    ring: usize,
+}
+
+impl Drop for RingMapping {
+    fn drop(&mut self) {
+        // SAFETY: 两段映射由本结构独占，且只在这里释放一次。
+        unsafe {
+            let _ = libc::munmap(self.consumer, self.page);
+            let _ = libc::munmap(self.data, self.ring * 2);
+        }
+    }
+}
+
+fn consume_loop(
+    ring_fd: i32,
+    drop_fd: i32,
+    hook_count: usize,
+    packages: Arc<std::sync::Mutex<HashMap<u32, String>>>,
+    stop: Arc<AtomicBool>,
+) {
+    let page = 4096usize;
+    let ring = RING_BYTES as usize;
+    // SAFETY: 两段映射都针对本进程持有的 ringbuf fd，长度按内核要求对齐。
+    let consumer_map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            ring_fd,
+            0,
+        )
+    };
+    // SAFETY: 调用方已保证指针与长度有效。
+    let data_map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            ring * 2,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            ring_fd,
+            page as libc::off_t,
+        )
+    };
+    if consumer_map == libc::MAP_FAILED || data_map == libc::MAP_FAILED {
+        log::warn!(
+            "ebpf ring mmap failed err={}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    let mapping = RingMapping {
+        consumer: consumer_map,
+        data: data_map,
+        page,
+        ring,
+    };
+    let consumer_ptr = mapping.consumer as *mut u64;
+    let producer_ptr = mapping.data as *const u64;
+    let last_package_refresh_base = crate::platform::paths::monotonic_ms();
+    let mut last_package_refresh = last_package_refresh_base;
+    let mut last_dropped = 0u64;
+    // 只 poll ringbuf：perf 事件挂 BPF 后没有可读环形缓冲，poll 会立刻返回 POLLHUP，
+    // 拿它做"钩子丢失"检测全是误报。实际上内核也不允许删除仍挂着 perf 事件的 kprobe
+    // （返回 EBUSY），所以"钩子被外部摘掉"这条路径不存在；进程级失效由看门狗覆盖。
+    let mut poll_fd = libc::pollfd {
+        fd: ring_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let mut use_poll = true;
+    while !stop.load(Ordering::Relaxed) {
+        // SAFETY: 指针指向 ringbuf 映射，偏移已按记录长度校验。
+        let producer = unsafe { std::ptr::read_volatile(producer_ptr) };
+        let mut consumer = unsafe { std::ptr::read_volatile(consumer_ptr) };
+        // 每轮取一次锁，drain 期间复用（消费者是单线程，锁竞争只来自 5 分钟一次的刷新）。
+        // drain 放进独立作用域：锁必须在周期性刷新之前释放。
+        // std::sync::Mutex 不可重入，同一线程重复 lock 会永久阻塞（真机实测：
+        // 未知 uid 触发按需刷新后，采集线程卡在 futex，记录从此静默）。
+        {
+            let packages_guard = packages.lock().ok();
+            while consumer < producer {
+                let offset = (consumer % ring as u64) as usize;
+                // data 映射的前 page 字节是 producer 位置，记录区从 page 开始。
+                // SAFETY: 指针在 ringbuf 映射内，偏移已校验。
+                let record = unsafe { (mapping.data as *const u8).add(mapping.page + offset) };
+                let header = unsafe { std::ptr::read_volatile(record as *const u32) };
+                // 头部低 30 位是长度，最高位 BUSY、次高位 DISCARD（见内核 bpf_ringbuf_hdr）。
+                // 不处理 BUSY 会读到未写完的记录：长度是 len|0x8000_0000，既会被当成合法
+                // 事件解析（历史上打出过 srx_hostbind 这种垃圾记录），又会把 consumer 推进
+                // 一整个环，之后永远 consumer >= producer ——真机上表现为「启动约 30 秒后
+                // 采集静默、线程仍在、状态仍是 ok」。
+                const BUSY_BIT: u32 = 1 << 31;
+                const DISCARD_BIT: u32 = 1 << 30;
+                let busy = header & BUSY_BIT != 0;
+                let discard = header & DISCARD_BIT != 0;
+                let len = (header & !(BUSY_BIT | DISCARD_BIT)) as usize;
+                if busy {
+                    // 生产者还没提交：不推进 consumer，下一轮再看。
+                    break;
+                }
+                if len == 0 {
+                    // 空记录：只跳过头部，不能跳到环末尾（那会吞掉后面所有待处理记录）。
+                    consumer += 8;
+                    continue;
+                }
+                if discard {
+                    // 生产者显式丢弃的记录：按长度对齐跳过，不解析内容。
+                    consumer = record_end(consumer, len);
+                    continue;
+                }
+                if len >= EVENT_LEN {
+                    // 只有长度足够的记录才解析，短记录视为损坏并跳过
+                    // SAFETY: 指针在 ringbuf 映射内，偏移已校验。
+                    let payload = unsafe { record.add(8) };
+                    if let Some(guard) = packages_guard.as_deref() {
+                        dispatch(payload, len, guard);
+                    }
+                }
+                // ringbuf 记录的 len 只计 payload（不含 8 字节头）。
+                consumer += (len as u64 + 8).next_multiple_of(8);
+            }
+        }
+        // SAFETY: 指针来自 ringbuf 映射的消费者位置页。
+        unsafe { std::ptr::write_volatile(consumer_ptr, consumer) };
+        let now = crate::platform::paths::monotonic_ms();
+        let dropped = read_dropped(drop_fd);
+        if dropped > last_dropped {
+            log::warn!("ebpf ring dropped events total={dropped}");
+            // 写回状态文件：管理端/诊断可以直接看到"本轮采集有丢包"，不必翻日志。
+            record_state(&format!(
+                "ok hooks={hook_count} attempts=1 dropped={dropped}"
+            ));
+            last_dropped = dropped;
+        }
+        // 事件驱动的按需刷新（新装应用）＋ 兜底的长周期刷新，二者都比固定节拍省。
+        // 最小间隔 10 秒，避免大量未知 uid 时反复读 packages.list。
+        let near_refresh = now.saturating_sub(last_package_refresh) >= PACKAGE_REFRESH_MS;
+        let demand_refresh = PACKAGE_REFRESH_REQUESTED.swap(false, Ordering::Relaxed)
+            && now.saturating_sub(last_package_refresh) >= PACKAGE_REFRESH_MIN_MS;
+        if near_refresh || demand_refresh {
+            last_package_refresh = now;
+            let refreshed = load_package_map();
+            if let Ok(mut guard) = packages.lock() {
+                *guard = refreshed;
+            }
+        }
+        // 等新事件：ringbuf fd 可 poll，有数据立即返回；超时用于周期性刷新。
+        // 不能用固定节拍轮询——项目里所有常驻循环都要求事件驱动。
+        if use_poll {
+            // SAFETY: pollfd 指向本栈结构，nfds 与数组长度一致。
+            let rc = unsafe { libc::poll(&mut poll_fd, 1, POLL_TIMEOUT_MS) };
+            if rc < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                log::warn!("ebpf ring poll failed err={error}, fallback to sleep loop");
+                use_poll = false;
+            } else if rc > 0 && (poll_fd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                log::warn!(
+                    "ebpf ring poll revents=0x{:x}, fallback to sleep loop",
+                    poll_fd.revents
+                );
+                use_poll = false;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(POLL_SLEEP_MS));
+        }
+    }
+    // 映射由 `mapping` 的 Drop 释放。
+}
+
+/// 一条记录占用的总字节数（8 字节头 + 载荷，按 8 字节对齐）。
+/// 与 libbpf 的消费推进规则一致：`(len + BPF_RINGBUF_HDR_SZ)` 向上取整到 8。
+fn record_end(position: u64, payload_len: usize) -> u64 {
+    let total = position + payload_len as u64 + 8;
+    (total + 7) & !7
+}
+
+fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
+    // SAFETY: 调用方已保证指针与长度有效。
+    let read_u32 = |offset: usize| unsafe {
+        let mut buf = [0u8; 4];
+        std::ptr::copy_nonoverlapping(payload.add(offset), buf.as_mut_ptr(), 4);
+        u32::from_ne_bytes(buf)
+    };
+    let read_str = |offset: usize, cap: usize| {
+        let avail = len.saturating_sub(offset).min(cap);
+        let mut bytes = vec![0u8; avail];
+        // SAFETY: 源指针在 ringbuf 映射内，长度已由记录长度与偏移校验。
+        unsafe {
+            std::ptr::copy_nonoverlapping(payload.add(offset), bytes.as_mut_ptr(), avail);
+        }
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).to_string()
+    };
+    let tgid = read_u32(4);
+    let uid = read_u32(8);
+    let kind = read_u32(12);
+    let dfd = read_u32(16) as i32;
+    let dfd2 = read_u32(20) as i32;
+    let raw_path = read_str(32, PATH_MAX);
+    let raw_path2 = read_str(32 + PATH_MAX, PATH_MAX);
+
+    // uid 直接命中的包名；共享 uid 组映射为空串、完全未知的 uid 也是空串，
+    // 两者都交给 daemon_monitor 的反查链（与 inotify 同一套），不在这里丢记录。
+    let package = match packages.get(&uid) {
+        Some(name) => name.clone(),
+        None => {
+            // 新装应用/尚未进映射表：置位请求刷新，本次先交给反查链兜底。
+            PACKAGE_REFRESH_REQUESTED.store(true, Ordering::Relaxed);
+            String::new()
+        }
+    };
+    // 展示路径统一成 /storage/emulated/<u>/... 形态：inotify 侧记录的就是这个形态，
+    // 过滤规则（如 excluded_paths 的 "Android/data"）与展示匹配才能同判。
+    let resolved = resolve_path(&raw_path, tgid, dfd);
+    let display_path = to_display_path(&resolved);
+    // 未解析（dirfd 在解析前已关闭）时无法判定前缀，保留上报而不是丢弃：
+    // 静默丢一条相对路径会被误读成"这次访问没发生"。
+    let unresolved = display_path.starts_with("<unresolved");
+    if !unresolved && !is_target_path(&display_path) {
+        return;
+    }
+    let (operation, mask) = match kind {
+        1 | 3 => ("open:write", 0x8u32),
+        // unlinkat / unlink / rmdir：目录与文件删除都归 delete
+        2 | 7 | 8 => ("delete", 0x200u32),
+        // 重命名：renameat2 / renameat / rename 三个入口都覆盖
+        4 | 10 | 11 => ("rename", 0x40u32 | 0x80u32),
+        // 建目录：mkdirat / mkdir 两个入口都覆盖
+        6 | 9 => ("mkdir", 0x100u32),
+        // fchmodat / fchownat / utimensat / truncate：attrib 类，
+        // 默认过滤器会排除，保留能力以便用户放开过滤后可见
+        12..=15 => ("attrib", 0x2u32),
+        // linkat / symlinkat：inotify 侧按 IN_CREATE 处理，这里用 create，
+        // 默认过滤器不排除 create*，与 inotify 可见性一致。
+        16 | 17 => ("create", 0x100u32),
+        _ => return,
+    };
+    let backend_path = to_backend_path(&display_path);
+    crate::daemon_monitor::emit_ebpf_observation(
+        &package,
+        &display_path,
+        &backend_path,
+        operation,
+        mask,
+        tgid,
+    );
+    if kind == 4 {
+        let target = to_display_path(&resolve_path(&raw_path2, tgid, dfd2));
+        if target.starts_with("<unresolved") || is_target_path(&target) {
+            let target_backend = to_backend_path(&target);
+            crate::daemon_monitor::emit_ebpf_observation(
+                &package,
+                &target,
+                &target_backend,
+                operation,
+                mask,
+                tgid,
+            );
+        }
+    }
+}
+
+/// 相对路径用 `/proc/<tgid>/fd/<dfd>` 还原；失败保留原样（不让它凭空消失）。
+fn resolve_path(raw: &str, tgid: u32, dfd: i32) -> String {
+    if raw.starts_with('/') {
+        return raw.to_string();
+    }
+    if dfd < 0 {
+        // AT_FDCWD（内核侧 -100）的相对路径：用户态读 /proc/<tgid>/cwd 还原。
+        // BPF 侧只对应用 uid（>=10000）放行这类事件，系统进程的相对访问不会进 ring。
+        if dfd == -100
+            && let Ok(cwd) = fs::read_link(format!("/proc/{tgid}/cwd"))
+        {
+            return normalize_join(&cwd.to_string_lossy(), raw);
+        }
+        return format!("<unresolved dfd={dfd}>{raw}");
+    }
+    match fs::read_link(format!("/proc/{tgid}/fd/{dfd}")) {
+        Ok(link) => normalize_join(&link.to_string_lossy(), raw),
+        Err(_) => format!("<unresolved dfd={dfd}>{raw}"),
+    }
+}
+
+fn normalize_join(base: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in base.split('/').chain(rel.split('/')) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// `/data/media/<user>/...` → `/storage/emulated/<user>/...`：宿主代开事件拿到的是
+/// 后端路径，展示层要与 inotify 侧记录一致（过滤规则按展示路径匹配）。
+fn to_display_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/data/media/") {
+        let mut parts = rest.splitn(2, '/');
+        if let (Some(user), Some(tail)) = (parts.next(), parts.next()) {
+            return format!("/storage/emulated/{user}/{tail}");
+        }
+    }
+    // /mnt/user/<user>/emulated/<n>/... 与 /storage/emulated/<n>/... 是同一位置，
+    // MediaProvider 写 pending 文件时两种形态都会出现，展示层统一成后者。
+    // /mnt/runtime/<verb>/emulated/<n>/... 是某些系统进程看到的同一位置（MediaProvider/MTP
+    // 常见）。不归一的话，同一次写入在不同进程视角下会显示成两个不同路径，过滤规则也匹配不上。
+    if let Some(rest) = path.strip_prefix("/mnt/runtime/") {
+        let mut parts = rest.splitn(3, '/');
+        if let (Some(_verb), Some("emulated"), Some(tail)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            let mut inner = tail.splitn(2, '/');
+            if let (Some(volume), Some(rest_path)) = (inner.next(), inner.next()) {
+                return format!("/storage/emulated/{volume}/{rest_path}");
+            }
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/mnt/user/") {
+        let mut parts = rest.splitn(3, '/');
+        if let (Some(_user), Some("emulated"), Some(tail)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            let mut inner = tail.splitn(2, '/');
+            if let (Some(volume), Some(rest_path)) = (inner.next(), inner.next()) {
+                return format!("/storage/emulated/{volume}/{rest_path}");
+            }
+        }
+    }
+    path.to_string()
+}
+
+/// `/storage/emulated/<user>/...` → `/data/media/<user>/...`，与 inotify 后端的
+/// backend 字段保持一致（诊断归档按这个口径比对）。
+fn to_backend_path(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/storage/emulated/") {
+        let mut parts = rest.splitn(2, '/');
+        if let (Some(user), Some(tail)) = (parts.next(), parts.next()) {
+            return format!("/data/media/{user}/{tail}");
+        }
+    }
+    path.to_string()
+}
+
+fn is_target_path(path: &str) -> bool {
+    ["/storage/", "/data/media/", "/mnt/user/", "/mnt/runtime/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
+/// `/data/system/packages.list` → uid 到包名。根因：eBPF 只给 uid，
+/// 落盘记录需要包名做主键。
+fn load_package_map() -> HashMap<u32, String> {
+    let mut map: HashMap<u32, String> = HashMap::new();
+    let mut shared: HashMap<u32, usize> = HashMap::new();
+    let Ok(text) = fs::read_to_string("/data/system/packages.list") else {
+        log::warn!("ebpf package map unavailable: cannot read packages.list");
+        return map;
+    };
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(package) = parts.next() else {
+            continue;
+        };
+        let Some(uid) = parts.next().and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+        match map.get(&uid) {
+            // 共享 uid（多包同 uid）不能按成员顺序挑一个：置空串，
+            // 让 daemon_monitor 的反查链按路径归属裁决。
+            Some(existing) if existing.is_empty() => {}
+            Some(_) => {
+                map.insert(uid, String::new());
+                shared.insert(uid, 2);
+            }
+            None => {
+                map.insert(uid, package.to_string());
+            }
+        }
+        if let Some(count) = shared.get_mut(&uid) {
+            *count += 1;
+        }
+    }
+    map
+}

@@ -19,12 +19,13 @@
 | 字段 | 取值 | 说明 |
 |---|---|---|
 | `ret` / `errno` | 整数 | `ret >= 0` 为成功；失败时为 `-1` 加 errno |
-| `identify_method` | `caller`、`caller_uid`、`caller_pid`、`provider_open`、`saf_provider`、`shared_uid`、`executor`、`unknown` | 来源识别方式，见 [troubleshooting](troubleshooting.md#文件监视归因) |
+| `identify_method` | `caller`、`caller_uid`、`caller_pid`、`provider_open`、`saf_provider`、`shared_uid`、`executor`、`ebpf_uid`、`unknown` | 来源识别方式，见 [troubleshooting](troubleshooting.md#文件监视归因) |
 | `identify_reliability` | `high`、`fallback`、`none` | 归因可信度 |
 | `event_role` | `request`、`observation` | 请求记录，或文件系统观察记录 |
-| `op` | `open`、`mkdir`、`remove`、`rename` | 具体操作名 |
+| `identify_method=ebpf_uid` | 特殊取值 | 该条由 eBPF 后端按调用者 uid 归因（`source=ebpf`），见 [eBPF 文件访问采集](ebpf-file-monitor.md) |
+| `op` | `open`、`open:write`、`mkdir`、`create`、`delete`、`remove`、`rename`、`attrib` | 具体操作名；`create` 用于建链接，`attrib` 默认被过滤器排除 |
 | `op_filter` | `open:read`、`open:write`、`open:create`、`provider_open:create` 等 | 带意图的操作名；意图过滤器按它归类 |
-| `source` | `path_mapping`、`sandbox_path`、`redirect_root`、`media_provider_java`、`saf_provider` 等 | 路径来源 |
+| `source` | `path_mapping`、`sandbox_path`、`redirect_root`、`media_provider_java`、`saf_provider`、`ebpf` 等 | 路径来源 |
 | `from=` / `backend=` | 路径 | 路径被改写时：请求路径与后端实际路径 |
 | `caller_uid` / `caller_pid` / `caller_start_time` | 整数 | 发起方身份快照 |
 | `correlation_id` | `p<pid>-<seq>` | 请求与文件系统观察的配对标识 |

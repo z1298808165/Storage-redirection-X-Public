@@ -20,32 +20,32 @@ import androidx.compose.ui.unit.dp
 import org.srx.manager.data.UiColorSpec
 import org.srx.manager.data.UiColorStyle
 import org.srx.manager.data.UiThemeMode
+import org.srx.manager.data.supportsSpec2025
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+/** 强调色：官方示例 `ui/Theme.kt` 的 KeyColors（Default 之外的 7 个官方种子色）。 */
 internal val AccentColorOptions =
     listOf(
-        0 to "系统取色",
-        0xFFF44336.toInt() to "红色",
+        0 to "默认",
+        0xFF3482FF.toInt() to "蓝色",
+        0xFF36D167.toInt() to "绿色",
+        0xFF7C4DFF.toInt() to "紫色",
+        0xFFFFB21D.toInt() to "黄色",
+        0xFFFF5722.toInt() to "橙色",
         0xFFE91E63.toInt() to "粉色",
-        0xFF9C27B0.toInt() to "紫色",
-        0xFF673AB7.toInt() to "深紫",
-        0xFF3F51B5.toInt() to "靛蓝",
-        0xFF2196F3.toInt() to "蓝色",
         0xFF00BCD4.toInt() to "青色",
-        0xFF009688.toInt() to "水鸭绿",
-        0xFF4FAF50.toInt() to "绿色",
-        0xFFFFEB3B.toInt() to "黄色",
-        0xFFFFC107.toInt() to "琥珀",
-        0xFFFF9800.toInt() to "橙色",
-        0xFF795548.toInt() to "棕色",
-        0xFF607D8F.toInt() to "蓝灰",
-        0xFFFF9CA8.toInt() to "樱花",
     )
 
-internal val ColorStyleOptions =
-    listOf(
+/**
+ * 色彩风格的显示名。
+ *
+ * 档位跟官方 `ThemePaletteStyle` 走（10 档，含 Cmf），文案仍是中文——界面语言归项目自己管，
+ * 只有枚举值需要和官方对齐。表里没有的档位（官方将来新增）会回落成枚举名，至少不会从菜单里消失。
+ */
+private val ColorStyleLabels: Map<UiColorStyle, String> =
+    mapOf(
         UiColorStyle.TonalSpot to "柔和",
         UiColorStyle.Neutral to "中性",
         UiColorStyle.Vibrant to "鲜艳",
@@ -55,22 +55,27 @@ internal val ColorStyleOptions =
         UiColorStyle.Monochrome to "单色",
         UiColorStyle.Fidelity to "保真",
         UiColorStyle.Content to "内容",
+        UiColorStyle.Cmf to "材质",
     )
 
-internal val ColorSpecOptions =
-    listOf(
-        UiColorSpec.Spec2025 to "2025",
-        UiColorSpec.Spec2021 to "2021",
-    )
+internal val ColorStyleOptions: List<Pair<UiColorStyle, String>> =
+    UiColorStyle.entries.map { it to colorStyleLabel(it) }
+
+/** 色彩标准：按当前风格决定可选档位，与官方示例的联动规则一致（`supportsSpec2025()`）。 */
+internal fun colorSpecOptionsFor(style: UiColorStyle): List<Pair<UiColorSpec, String>> =
+    if (style.supportsSpec2025()) {
+      UiColorSpec.entries.map { it to colorSpecLabel(it) }
+    } else {
+      listOf(UiColorSpec.Spec2021 to colorSpecLabel(UiColorSpec.Spec2021))
+    }
 
 internal fun accentColorLabel(color: Int): String =
     AccentColorOptions.firstOrNull { it.first == color }?.second ?: "自定义"
 
-internal fun colorStyleLabel(style: UiColorStyle): String =
-    ColorStyleOptions.firstOrNull { it.first == style }?.second ?: style.name
+internal fun colorStyleLabel(style: UiColorStyle): String = ColorStyleLabels[style] ?: style.name
 
-internal fun colorSpecLabel(spec: UiColorSpec): String =
-    ColorSpecOptions.firstOrNull { it.first == spec }?.second ?: spec.name.removePrefix("Spec")
+/** 只去掉 `Spec` 前缀：显示成「2021 / 2025」，官方将来加 2027 也不用改这里。 */
+internal fun colorSpecLabel(spec: UiColorSpec): String = spec.name.removePrefix("Spec")
 
 @Composable
 internal fun ThemeModeSelector(

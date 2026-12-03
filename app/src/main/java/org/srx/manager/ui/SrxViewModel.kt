@@ -29,6 +29,7 @@ import org.srx.manager.BuildConfig
 import org.srx.manager.data.AppConfig
 import org.srx.manager.data.AppFilter
 import org.srx.manager.data.BackupArchiveCodec
+import org.srx.manager.data.BottomBarStyle
 import org.srx.manager.data.ConfigTemplate
 import org.srx.manager.data.DashboardState
 import org.srx.manager.data.DiagnosticArchiveProgress
@@ -41,6 +42,7 @@ import org.srx.manager.data.LogEntry
 import org.srx.manager.data.PreferencesRepository
 import org.srx.manager.data.SrxConfigNormalizer
 import org.srx.manager.data.SrxRepository
+import org.srx.manager.data.TopBarStyle
 import org.srx.manager.data.UiColorSpec
 import org.srx.manager.data.UiColorStyle
 import org.srx.manager.data.UiPreferences
@@ -759,12 +761,12 @@ class SrxViewModel(
     }
   }
 
-  fun setFloatingBottomBar(enabled: Boolean) {
-    viewModelScope.launch { prefs.setFloatingBottomBar(enabled) }
+  fun setBottomBarStyle(style: BottomBarStyle) {
+    viewModelScope.launch { prefs.setBottomBarStyle(style) }
   }
 
-  fun setLiquidGlass(enabled: Boolean) {
-    viewModelScope.launch { prefs.setLiquidGlass(enabled) }
+  fun setTopBarStyle(style: TopBarStyle) {
+    viewModelScope.launch { prefs.setTopBarStyle(style) }
   }
 
   fun setBlurEffect(enabled: Boolean) {

@@ -180,6 +180,15 @@ start_debug_collectors() {
 # start_app_error_window_capture），需要时武装 N 分钟，成本与「真要看日志」严格对齐。
 # 「任意应用任意错误」也可以走按需导出（diagnostic_archive.sh 会整体抓 logd 缓冲）。
 start_app_error_ring_collector() {
+  # daemon 已进程内接管（src/app_error_ring.rs）：不起子进程，只清理旧 pid 文件。
+  # 直接用绝对路径：本函数会被配置事件子进程并发调用，那里可能没有 service.sh
+  # 的变量（LOGS_DIR / APP_ERROR_RING_INPROC_MARKER 都可能为空），
+  # 变量为空时判定会失效并重复拉起 logcat（真机实测一次开机拉起 6 个）。
+  inproc_marker="/data/adb/modules/storage.redirect.x/logs/.app_error_ring_inproc"
+  if [ -f "$inproc_marker" ]; then
+    rm -f "$APP_ERROR_RING_PID_FILE"
+    return 0
+  fi
   if is_process_alive "$(cat "$APP_ERROR_RING_PID_FILE" 2>/dev/null)"; then
     return 0
   fi

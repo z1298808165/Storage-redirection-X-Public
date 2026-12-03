@@ -66,6 +66,8 @@ internal fun UpdateFoundDialog(
     ) {
       Text(
           "发现新版本",
+          // 不给色会落到 LocalContentColor 的默认黑，深色弹窗上看不见。
+          color = org.srx.manager.ui.theme.srxPrimaryTextColor(),
           modifier = Modifier.fillMaxWidth(),
           fontWeight = FontWeight.Black,
           fontSize = 17.sp,

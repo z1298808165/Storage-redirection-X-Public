@@ -3,6 +3,9 @@
 #![allow(clippy::missing_const_for_thread_local)]
 
 #[cfg(target_os = "android")]
+#[path = "../app_error_ring.rs"]
+mod app_error_ring;
+#[cfg(target_os = "android")]
 #[path = "../config.rs"]
 mod config;
 #[cfg(target_os = "android")]
@@ -29,6 +32,9 @@ mod daemon_watchdog;
 #[cfg(target_os = "android")]
 #[path = "../domain.rs"]
 mod domain;
+#[cfg(target_os = "android")]
+#[path = "../ebpf_monitor.rs"]
+mod ebpf_monitor;
 #[cfg(target_os = "android")]
 #[path = "../fuse_host.rs"]
 mod fuse_host;

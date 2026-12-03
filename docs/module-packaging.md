@@ -15,6 +15,11 @@ module.zip
 ├── META-INF/com/google/android/
 │   ├── update-binary
 │   └── updater-script
+├── bin/
+│   ├── srx_daemon
+│   └── srxctl
+├── config/
+│   └── file_monitor_filters.json
 ├── customize.sh
 ├── COPYING
 ├── LICENSE
@@ -30,17 +35,19 @@ module.zip
 │   ├── common.sh
 │   ├── config_events.sh
 │   ├── debug_collectors.sh
+│   ├── diagnostic_archive.sh
 │   ├── log_collectors.sh
 │   └── media_state.sh
 └── zygisk/
-    └── arm64-v8a.so
+    ├── arm64-v8a.so
+    └── arm64-v8a.so.sha256
 ```
 
 ## 打包步骤
 
 1. 将 `assets/zygisk_module/` 中的所有文件作为模块模板。
-2. 将编译产物 `libsrx_core.so` 复制为 `zygisk/arm64-v8a.so`。
-3. 将 `srx_daemon` 复制到 `bin/srx_daemon`。
+2. 将编译产物 `libsrx_core.so` 复制为 `zygisk/arm64-v8a.so`，并把该文件的 SHA-256 写入 `zygisk/arm64-v8a.so.sha256`。
+3. 将 `srx_daemon` 复制到 `bin/srx_daemon`；`bin/srxctl` 直接取自模块模板。
 4. 从仓库根目录复制 `LICENSE` 和 `COPYING`，确保刷入包保留 GPL-3.0-or-later 声明、上游来源说明和 GPL 正文。
 5. 生成 `module.prop`，版本号按 [构建流程](build-process.md#版本号规则) 从 `Cargo.toml` 基础版本和当前构建序号解析。
 6. 打包为 zip。更新日志保留在 CI 记录或 GitHub Release 正文中，不写入刷入包。
@@ -53,7 +60,7 @@ module.zip
 - **安装关键文本条目保持不压缩**。模块安装器会在设备侧再次解压 zip，部分 Magisk/rootAVD x86_64 环境对压缩文本条目的兼容性不稳定，可能把脚本解成 0 字节。因此 `*.sh`、`*.prop`、`*.rule`、`zn_modules.txt`、`META-INF/*` 和 `bin/srxctl` 在 Linux/macOS 使用 Store，在 PowerShell 使用 `CompressionLevel.NoCompression`；体积较大的 native 二进制和其它资源使用 Deflate 压缩。
 - **shell 脚本必须使用 Unix 换行符 (LF)**。Windows 编辑器可能保存为 CRLF，导致 `\r` 被 shell 解释为命令的一部分而报错。
 - **shell 脚本不能有 UTF-8 BOM**。BOM (`EF BB BF`) 会导致 shebang 行无法识别。
-- **不要包含 `config/`、`logs/`、`tmp/` 目录**。这些是运行时生成的，由 manager app 管理。
+- **不要包含运行期 `config/` 内容与 `logs/`、`tmp/` 目录**。`global.json`、`templates.json`、`apps/` 由 manager app 在设备上生成，只属于运行期。`config/file_monitor_filters.json` 是例外：它是随包的默认文件监视过滤器（安装时缺失也会由 `customize.sh` 补建），必须保留。
 
 ## Linux/macOS 打包示例
 

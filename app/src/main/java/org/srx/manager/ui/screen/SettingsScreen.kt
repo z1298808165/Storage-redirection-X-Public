@@ -1,7 +1,5 @@
 package org.srx.manager.ui.screen
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -9,8 +7,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,7 +16,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -41,23 +36,14 @@ import org.srx.manager.data.ConfigDir
 import org.srx.manager.data.ConfigTemplate
 import org.srx.manager.data.GlobalConfig
 import org.srx.manager.data.UiPreferences
-import org.srx.manager.glassSurfaceColor
 import org.srx.manager.srxSuccessColor
 import org.srx.manager.ui.AppUiState
 import org.srx.manager.ui.component.ShatterRow
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.SrxRowMetrics
 import org.srx.manager.ui.theme.SrxShapes
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Add
-import top.yukonga.miuix.kmp.icon.glass.Download
-import top.yukonga.miuix.kmp.icon.glass.File
-import top.yukonga.miuix.kmp.icon.glass.Import
-import top.yukonga.miuix.kmp.icon.glass.ListView
-import top.yukonga.miuix.kmp.icon.glass.SettingsOutline
-import top.yukonga.miuix.kmp.icon.glass.Tune
-import top.yukonga.miuix.kmp.icon.glass.Update
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -68,17 +54,11 @@ private fun BackupActionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-  Row(
-      modifier =
-          modifier
-              .heightIn(min = 46.dp)
-              .clip(RoundedCornerShape(16.dp))
-              .background(glassSurfaceColor(0.78f), RoundedCornerShape(16.dp))
-              .clickable(onClick = onClick)
-              .padding(horizontal = 12.dp, vertical = 11.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.Center,
-  ) {
+  // 备份/还原是「实心填充按钮」，直接用官方 Button，不再手写 Row + 背景 + clickable：
+  // 按压反馈、禁用态、最小高度、内边距交给库。
+  // COUI 分支不用 COUI 的 CouiButton：它在库里是 internal，外部调用不了；COUI 主题本身
+  // 已经套了一层带 COUI 色板的 MiuixTheme，这里渲染出来就是 COUI 的强调色/中性色。
+  val label: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
     Icon(icon, contentDescription = text, tint = tint, modifier = Modifier.size(17.dp))
     Spacer(Modifier.width(8.dp))
     Text(
@@ -90,6 +70,20 @@ private fun BackupActionButton(
         overflow = TextOverflow.Ellipsis,
     )
   }
+  top.yukonga.miuix.kmp.basic.Button(
+      onClick = onClick,
+      modifier = modifier,
+      cornerRadius = 16.dp,
+      minWidth = 0.dp,
+      minHeight = 46.dp,
+      colors =
+          top.yukonga.miuix.kmp.basic.ButtonDefaults.buttonColors(
+              color = tint.copy(alpha = 0.14f),
+              contentColor = tint,
+          ),
+      insideMargin = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+      content = label,
+  )
 }
 
 @Composable
@@ -149,7 +143,7 @@ internal fun SettingsScreen(
       verticalArrangement = Arrangement.spacedBy(SrxRowMetrics.groupSpacing()),
       actions = {
         RoundIconAction(
-            icon = MiuixIcons.Glass.File,
+            icon = SrxIcons.File,
             contentDescription = "导出日志包",
             onClick = onDiagnosticExport,
         )
@@ -161,7 +155,8 @@ internal fun SettingsScreen(
         item {
           CompactSwitchRow(
               title = "文件监视",
-              icon = MiuixIcons.Glass.ListView,
+              // 和底栏「监视」同一颗图标，保持统一。
+              icon = SrxIcons.Notes,
               checked = global.fileMonitorEnabled,
               onCheckedChange = { onGlobal(global.copy(fileMonitorEnabled = it)) },
           )
@@ -169,7 +164,7 @@ internal fun SettingsScreen(
         item {
           CompactSwitchRow(
               title = "Fuse Fixer",
-              icon = MiuixIcons.Glass.Tune,
+              icon = SrxIcons.Security2,
               checked = global.fuseFixEnabled,
               onCheckedChange = { onGlobal(global.copy(fuseFixEnabled = it)) },
           )
@@ -177,7 +172,7 @@ internal fun SettingsScreen(
         item {
           CompactSwitchRow(
               title = "详细日志",
-              icon = MiuixIcons.Glass.File,
+              icon = SrxIcons.File,
               checked = global.verboseLoggingEnabled,
               onCheckedChange = { onGlobal(global.copy(verboseLoggingEnabled = it)) },
           )
@@ -185,7 +180,7 @@ internal fun SettingsScreen(
         item {
           CompactSwitchRow(
               title = "新应用自动重定向",
-              icon = MiuixIcons.Glass.Add,
+              icon = SrxIcons.ToggleControlShortcut,
               checked = global.autoEnableRedirectForNewApps,
               onCheckedChange = ::updateAutoEnable,
               showDivider = !global.autoEnableRedirectForNewApps,
@@ -205,7 +200,7 @@ internal fun SettingsScreen(
         item {
           CompactSwitchRow(
               title = "配置操作即时保存",
-              icon = MiuixIcons.Glass.Update,
+              icon = SrxIcons.Update,
               checked = global.appConfigAutoSave,
               onCheckedChange = { onGlobal(global.copy(appConfigAutoSave = it)) },
               showDivider = false,
@@ -219,7 +214,7 @@ internal fun SettingsScreen(
         item {
           SettingSelectRow(
               title = "主题与外观",
-              leading = { SettingsRowIcon(MiuixIcons.Glass.SettingsOutline) },
+              leading = { SettingsRowIcon(SrxIcons.Background) },
               value = themeModeLabel(prefs.themeMode),
               onClick = onOpenTheme,
               showDivider = false,
@@ -243,6 +238,9 @@ internal fun SettingsScreen(
               "模板库",
               addLabel = "添加配置模板",
               onAdd = { editingTemplate = newTemplateDraft() },
+              // 这里是"新建一条模板"（会打开编辑弹窗），用文档+笔的 CopyEditPoint；
+              // 路径映射那种"再加一行输入"仍用加号（默认值）。
+              addIcon = SrxIcons.CopyEdit,
           )
           if (state.templates.isEmpty()) {
             EmptyConfigHint("还没有配置模板，可从应用配置页保存当前配置为模板")
@@ -305,14 +303,14 @@ internal fun SettingsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
               BackupActionButton(
                   text = "备份",
-                  icon = MiuixIcons.Glass.Download,
+                  icon = SrxIcons.Download,
                   tint = MiuixTheme.colorScheme.primary,
                   onClick = onBackupExport,
                   modifier = Modifier.weight(1f),
               )
               BackupActionButton(
                   text = "还原",
-                  icon = MiuixIcons.Glass.Import,
+                  icon = SrxIcons.Import,
                   tint = srxSuccessColor(),
                   onClick = onBackupImport,
                   modifier = Modifier.weight(1f),

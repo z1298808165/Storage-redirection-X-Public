@@ -16,7 +16,7 @@
 /data/adb/modules/storage.redirect.x/logs/
 ```
 
-主要日志会按大小轮转并保留 `.1`、`.2` 历史，例如 `file_monitor.log`、`file_monitor.log.1`、`file_monitor.log.2`。`running.log`、`file_monitor.log` 由 `srx_daemon` 私有日志接收器统一写入，默认不需要常驻 `logcat` 采集器。生效次数统计 `stats` 同样由 `srx_daemon` 写入，但存放在模块目录之外的持久路径 `/data/adb/storage.redirect.x/stats`，模块升级不会影响该文件。
+主要日志会按大小轮转并保留 `.1`、`.2` 历史，例如 `file_monitor.log`、`file_monitor.log.1`、`file_monitor.log.2`；`app-errors.log` 是崩溃取证副本，按 4 MiB × 5 份轮转（对应 `logcat -r 4096 -n 5`）。`running.log`、`file_monitor.log` 由 `srx_daemon` 私有日志接收器统一写入，默认不需要常驻 `logcat` 采集器——崩溃环形副本也已由 daemon 进程内读取，不再拉起独立子进程。生效次数统计 `stats` 同样由 `srx_daemon` 写入，但存放在模块目录之外的持久路径 `/data/adb/storage.redirect.x/stats`，模块升级不会影响该文件。
 
 `media_provider_state.log` 与 `app_status.log` 不是周期采样：采集器只在详细日志打开、配置变化与开机时各抓一次快照，其余现场由诊断包导出与停摆取证按需采集。因此关闭详细日志后这两个文件不会再增长，属于预期行为。
 
@@ -47,7 +47,7 @@
 | `identify_method=executor` | root、shell 或已知 su/特权域停止向发起应用追溯；保留执行者名称及 `caller_uid`、`caller_pid`、`caller_start_time`、`caller_context`、`caller_boundary`，不按旧路径提示补成应用 |
 | `identify_method=shared_uid` | 无法区分具体成员时显示 PackageManager 的真实共享用户标签，可靠性为 `fallback`；组名仅供监视，不参与应用配置或重定向来源选择 |
 | `identify_method=unknown` 或 `identify_reliability=none`，且落盘方是系统代写进程 | 应用名显示"未知来源"，详情行保留代写进程与已有请求字段；任务不可核验时带 `caller_boundary=unverified`，不按 UID 补成应用 |
-| 文件系统观察类记录（inotify 侧） | 显示"文件系统观察"，观察器与实际落盘进程分开列出 |
+| 文件系统观察类记录（eBPF / inotify 侧） | 显示"文件系统观察"，观察器与实际落盘进程分开列出；eBPF 侧按调用者 uid 归因，见 [eBPF 文件访问采集](ebpf-file-monitor.md) |
 | `identify_method=saf_provider` | SAF 来源记录。`op=saf_select` 表示系统选择器已返回保存目标，调用应用后续的打开、写入与失败分别记录。旧选择器记录带 `save_group`，管理 App 同样按选择目标显示。 |
 
 原请求任务的 UID 快照优先于应用 fsuid：任一 UID 为 root 时停止向应用追溯；任一 UID 为 shell，或 SELinux 域为 `shell`、`su`、`magisk`、`ksu`、`kernelsu` 时按对应执行者边界处理。代码不按 Shizuku、Sui 或 rish 的产品名称分类；这类工具的结果取决于任务实际 UID 与 SELinux 域。普通非特权域变化不会触发特权边界；任务不可核验时标为 `unverified`。停止追溯不删除请求记录，也不改变自有 FUSE 按挂载命名空间选择重定向规则的行为。
@@ -57,6 +57,30 @@
 原生 Binder 调用方查询只读取当前线程已有的 `IPCThreadState`；尚未建立时继续使用已有请求信号或保持未解析，不在文件 hook 内创建 Binder 状态。
 
 日志派生的公共路径提示只接收成功、具体包名、UID 一致且可信度为 `high` 的请求。Provider 在操作前登记的路径提示用于延续路由，不代表操作成功。共享组标签与执行者边界不作为应用包名登记。管理 App 的日志详情保留原任务 UID、PID/TID、启动时钟、SELinux 域与边界，组名和执行者不会请求应用图标或打开应用配置页。不同请求身份的记录分别保留；请求与文件系统观察仍可按关联 ID 配对。
+
+## 文件监视走的是哪条采集链路
+
+监视有两条后端：**eBPF**（默认启用）与 **inotify**（内核不支持时的兜底）。判断 eBPF 是否启用，只需看一个文件：
+
+```sh
+M=/data/adb/modules/storage.redirect.x; cat "$M/logs/.ebpf_state"
+```
+
+| 内容 | 含义 |
+|---|---|
+| `ok hooks=16 critical=5/5 attempts=1` | eBPF 已启用，16 个 syscall 钩子全部挂上，关键钩子齐全 |
+| `degraded hooks=13 critical=4/5 ...` | 只挂上部分钩子（`running.log` 里有 `partial hooks failed=[...]`）；关键钩子缺失会造成明显缺口，此时建议临时创建 `logs/.ebpf_force_dual` 让目录树并行兜底 |
+| `unavailable reason=no_tracefs` | 该内核没有可用的 tracefs（或未挂载），eBPF 未启用，自动退回 inotify 目录树 |
+| `unavailable reason=errno_13` | `bpf()` 被拒（SELinux 或内核限制 `EACCES`），eBPF 未启用，仅 inotify 覆盖 |
+| `unavailable reason=errno_38` | 内核不支持该 syscall（`ENOSYS`），eBPF 未启用，仅 inotify 覆盖 |
+
+补充判据：
+
+- `running.log` 里搜 `ebpf`：`retry attempt=` 表示启动瞬间失败后在重试，`hook attach failed` 会给出具体探针与 errno。
+- 记录里 `source=ebpf` / `identify_method=ebpf_uid` 说明这条来自 eBPF；没有这两个字段的是 inotify 侧或请求侧记录。
+- eBPF 只记**写打开**：只读打开、`faccessat` 这类访问不会产生记录，属预期行为。
+- 用 `openat(dirfd, "相对路径")` 的访问会先在内核放行、再由用户态解析 dirfd；解析失败时路径显示为 `<unresolved dfd=N>xxx`，这是**可见的保留**，不是丢弃。真正会丢的只有 `AT_FDCWD` + 相对路径（应用把工作目录切到存储根再相对打开，很罕见）。
+- 监视树覆盖范围外的目录（例如 `Android/data/` 下没有应用归属的空目录），只有 eBPF 能看到；eBPF 未启用时这类路径不会有记录。
 
 ## 判断操作有没有走重定向
 
@@ -228,7 +252,7 @@ adb shell "su -c 'rm -f /storage/emulated/0/Android/media/<pkg>/<dir>/<db>.db-sh
 簿记，会把这个名字记成「不可创建」：之后同名 `O_CREAT` 恒 `ENOENT`，同目录换个新名字立刻成功，
 只有重启 MediaProvider 才恢复（2026-11-25 真机复现）。模块的两处 `-shm` 自愈已改为
 「删除后立即补 0 字节同名文件」，并会在主库存在时把缺失的 `-wal`/`-journal`/`-shm` 一并补位
-（`.db` 不补），因此不再产生该状态；手工处置同样请只走视图路径。
+（`.db` 不补），因此不再产生该状态（回归：设备场景 45）；手工处置同样请只走视图路径。
 
 `own private view mount point unavailable ... root_dir= android_dir=` 与 `own private view
 snapshot ...`：恢复在冷启动首轮挂载时失败了。这不是权限问题——快照里如果
@@ -330,6 +354,15 @@ MediaProvider 就绪窗口在冷开机后可达数分钟，窗口内恢复必然
    ```
 
    创建后 `running.log` 会出现 `fuse host disabled by marker`。若卡死依旧，问题不在共享宿主数据面；判断 MediaProvider 进程内的模块 hook 是否为来源，用同样的方式对照 `.disable_mp_hooks`（跳过 MP 进程内全部模块 hook）与 `.disable_fuse_fix`（只跳过 MP 的 FUSE 修复）。这些标记文件删除后重启生效，不需要重刷模块。
+
+## 桌面图标或闪屏颜色没跟着主题变
+
+管理 App 的图标配色通过运行时 RRO 改写包内的四个颜色资源（`ic_tile` / `ic_bar` / `ic_dot_top` / `ic_dot_bottom`），闪屏和桌面图标读的是同一套资源，所以两处应当一致。
+
+- **闪屏**：改完配色退出应用即写入，下次冷启动就是当前配色。
+- **桌面图标**：桌面会把图标位图缓存在自己的进程里，只对安装/覆盖安装这类包级事件重新读取，因此改色后图标可能仍是旧色。到「主题与外观 → 视觉效果 → 刷新桌面图标」点一次，会重建桌面进程让图标重新读取（桌面会短暂重载一次，属正常现象）。
+- 系统软重启或覆盖安装后，fabricated overlay 会失效，图标与闪屏会回落到基础配色，需要再点一次「刷新桌面图标」重建。
+- 这条链路需要 root：`cmd overlay` 需要的权限只有 root/shell 具备，没有 root 时点按钮会提示刷新失败。
 
 ## 常见崩溃原因
 

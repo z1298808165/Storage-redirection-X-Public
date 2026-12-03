@@ -4,13 +4,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,36 +31,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.dropShadow
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
-import org.srx.manager.capsuleSelectedColor
+import org.srx.manager.GlassCard
 import org.srx.manager.data.AppFilter
 import org.srx.manager.data.InstalledApp
 import org.srx.manager.glassSurfaceColor
 import org.srx.manager.srxDangerColor
 import org.srx.manager.srxPrimaryColor
 import org.srx.manager.ui.component.AppIconImage
-import org.srx.manager.ui.component.liquidGlassControl
-import org.srx.manager.ui.component.liquidPressScale
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Ok
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // 应用列表的展示组件。
@@ -127,19 +121,20 @@ internal fun AppUserSwitcher(
     onUser: (String) -> Unit,
 ) {
   if (users.size <= 1) return
-  var expanded by remember(users, selectedUser) { mutableStateOf(false) }
-  var anchorBounds by remember { mutableStateOf<IntRect?>(null) }
-  var anchorHeightPx by remember { androidx.compose.runtime.mutableIntStateOf(0) }
-  var anchorWidthPx by remember { androidx.compose.runtime.mutableIntStateOf(0) }
-  val density = LocalDensity.current
-  val triggerInteraction = remember { MutableInteractionSource() }
+  // 这张卡片自己画，不用 GlassDropdownPreference。原因有两条：
+  // 1. 它标题位的字号写死 headline1，比左侧「用户/系统/已配置」明显大，而且没有开放样式参数；
+  // 2. 它内部是「图标 + 标题(weight 1f) + 值 + 箭头」，带权重的列会把剩余宽度吃掉，
+  //    只能按最长 id 估一个固定宽度，结果 "U0" 和右侧箭头之间永远空出一截。
+  // 自绘之后字号与分段标签一致，宽度直接按内容自适应。
+  // 弹层仍复用项目的 SrxAnchoredOptionMenu，两个主题下的材质与动效跟其它下拉同源。
+  var expanded by remember { mutableStateOf(false) }
+  var bounds by remember { mutableStateOf<androidx.compose.ui.unit.IntRect?>(null) }
+  val scheme = top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
   Box(
-      Modifier.onGloballyPositioned { coords ->
-        anchorHeightPx = coords.size.height
-        anchorWidthPx = coords.size.width
-        val b = coords.boundsInWindow()
-        anchorBounds =
-            IntRect(
+      Modifier.onGloballyPositioned {
+        val b = it.boundsInWindow()
+        bounds =
+            androidx.compose.ui.unit.IntRect(
                 b.left.roundToInt(),
                 b.top.roundToInt(),
                 b.right.roundToInt(),
@@ -147,45 +142,57 @@ internal fun AppUserSwitcher(
             )
       }
   ) {
-    Text(
-        text = "U$selectedUser",
-        modifier =
-            Modifier.dropShadow(
-                    CircleShape,
-                    Shadow(
-                        radius = 12.dp,
-                        color = if (isSrxDarkTheme()) Color.Black else Color(0xFF73839C),
-                        alpha = if (isSrxDarkTheme()) 0.22f else 0.14f,
-                    ),
-                )
-                .liquidPressScale(triggerInteraction)
-                .liquidGlassControl(
-                    shape = CircleShape,
-                    tint = capsuleSelectedColor(),
-                    refractionHeight = 8.dp,
-                    refractionAmount = 10.dp,
-                )
-                .clickable(interactionSource = triggerInteraction, indication = null) {
-                  expanded = !expanded
-                }
-                .padding(horizontal = 15.dp, vertical = 12.dp),
-        color = srxPrimaryColor(),
-        fontWeight = FontWeight.Black,
-        fontSize = 12.sp,
-    )
-    // 与「主题风格」一致：点按钮后在它下方弹出锚定菜单，而不是居中对话框。
+    GlassCard(
+        modifier = Modifier.height(44.dp),
+        cornerRadius = 19.dp,
+        insideMargin = PaddingValues(0.dp),
+        // COUI 的自绘卡片默认铺满宽度，这个按钮只有 "U0 + 箭头" 这么宽，铺满会在右侧留白。
+        fillWidth = false,
+    ) {
+      Row(
+          modifier =
+              Modifier.fillMaxHeight()
+                  .clickable { expanded = true }
+                  .padding(start = 12.dp, end = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Icon(
+            imageVector = SrxIcons.User,
+            contentDescription = null,
+            tint = srxPrimaryColor(),
+            modifier = Modifier.size(16.dp),
+        )
+        top.yukonga.miuix.kmp.basic.Text(
+            text = "U$selectedUser",
+            color = scheme.onSurface,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+          Icon(
+              imageVector = SrxIcons.ChevronForward,
+              contentDescription = null,
+              tint = scheme.onSurfaceVariantSummary,
+              modifier = Modifier.size(9.dp).rotate(-90f),
+          )
+          Icon(
+              imageVector = SrxIcons.ChevronForward,
+              contentDescription = null,
+              tint = scheme.onSurfaceVariantSummary,
+              modifier = Modifier.size(9.dp).rotate(90f),
+          )
+        }
+      }
+    }
     SrxAnchoredOptionMenu(
         expanded = expanded,
         onDismiss = { expanded = false },
-        options = users.map { it to "用户 $it" },
+        options = users.map { it to "U$it" },
         selected = selectedUser,
-        onSelect = { user ->
-          expanded = false
-          onUser(user)
-        },
-        bounds = anchorBounds,
-        anchorHeightPx = anchorHeightPx,
-        popupOffsetX = (anchorWidthPx - with(density) { 210.dp.toPx() }).toInt(),
+        onSelect = onUser,
+        bounds = bounds,
     )
   }
 }
@@ -350,7 +357,7 @@ internal fun SelectionMark(selected: Boolean) {
   ) {
     if (selected) {
       Icon(
-          MiuixIcons.Glass.Ok,
+          SrxIcons.Ok,
           contentDescription = "已选择",
           tint = Color.White,
           modifier = Modifier.size(16.dp),
