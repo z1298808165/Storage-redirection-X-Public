@@ -667,8 +667,17 @@ pub fn main_entry() -> i32 {
 
     // eBPF 采集：能挂上就与 inotify 并行跑（同一写入会被日志层的短窗去重合并），
     // 挂不上（无 BTF / tracefs 不可写 / bpf() 被拒）则完全不启动，退回 inotify。
-    // 绑定在 main_entry 栈上：提前退出时 Drop 负责摘 perf 事件并删除 kprobe。
-    let _ebpf_session = crate::ebpf_monitor::start();
+    // 探针加载有可观的耗时（16 个符号查找 + 逐个加载），同步执行会拖慢 daemon
+    // 就绪，让启动窗口内特化的应用拿不到存储视图（CI Android 15 冷启动实测，
+    // 子进程一律 126 退出）——因此放到后台线程，不阻塞主启动路径。
+    // 会话泄漏到进程退出：perf 挂载随进程消亡自动解除；tracefs 里残留的 kprobe
+    // 事件由下一个 daemon 启动时的 remove_stale_probes 兜底清理。
+    let _ = std::thread::Builder::new()
+        .name("srx-ebpf-start".to_string())
+        .spawn(|| {
+            let session = crate::ebpf_monitor::start();
+            std::mem::forget(session);
+        });
 
     // legacy scoped 会话清理不依赖运行开关：即使模块停用，历史泄漏的 srx_fuse 仍会占用 pid 与线程预算，启动阶段能清就清。
     let legacy_scoped_retired = retire_legacy_scoped_sessions();
