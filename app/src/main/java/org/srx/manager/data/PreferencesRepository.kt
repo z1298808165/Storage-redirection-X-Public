@@ -27,36 +27,95 @@ enum class UiThemeMode {
   System,
 }
 
-enum class UiColorStyle {
-  TonalSpot,
-  Neutral,
-  Vibrant,
-  Expressive,
-  Rainbow,
-  FruitSalad,
-  Monochrome,
-  Fidelity,
-  Content,
-}
+/**
+ * 色彩风格 / 色彩标准直接复用官方的枚举，不再自己维护一份： 官方 [top.yukonga.miuix.kmp.theme.ThemePaletteStyle] 有 10 档（含 Cmf），
+ * 自建枚举少一档且映射表容易和官方脱节。
+ */
+typealias UiColorStyle = top.yukonga.miuix.kmp.theme.ThemePaletteStyle
 
-enum class UiColorSpec {
-  Spec2021,
-  Spec2025,
-}
+typealias UiColorSpec = top.yukonga.miuix.kmp.theme.ThemeColorSpec
+
+/**
+ * 支持 Spec2025 的色彩风格（官方示例 `ThemeSettingsPage` 的同名单）。
+ *
+ * 其余风格（含 Cmf）只有 Spec2021 可选，所以「风格 + 标准」的无效组合必须收敛， 否则界面显示 2021、实际传给 `ThemeController` 的却是 2025。
+ */
+private val Spec2025PaletteStyles =
+    setOf(
+        UiColorStyle.TonalSpot,
+        UiColorStyle.Neutral,
+        UiColorStyle.Vibrant,
+        UiColorStyle.Expressive,
+    )
+
+internal fun UiColorStyle.supportsSpec2025(): Boolean = this in Spec2025PaletteStyles
+
+/** 实际生效的色彩标准：风格不支持 2025 时一律回落 2021，界面上就不该再出现无效组合。 */
+internal fun effectiveColorSpec(style: UiColorStyle, spec: UiColorSpec): UiColorSpec =
+    if (spec == UiColorSpec.Spec2025 && !style.supportsSpec2025()) UiColorSpec.Spec2021 else spec
+
+/**
+ * 由旧版两个开关推导三档底栏样式。读取（DataStore 缺键）与还原（老备份没有 `bottom_bar_style`）共用这一份， 避免两处规则各自漂移。
+ *
+ * 缺省（参数为 null）按旧版的默认值 true 处理：悬浮 + 液态 → 液态胶囊。
+ */
+private fun deriveBottomBarStyle(
+    floatingBottomBar: Boolean?,
+    liquidGlass: Boolean?,
+): BottomBarStyle =
+    when {
+      floatingBottomBar == false -> BottomBarStyle.Standard
+      liquidGlass != false -> BottomBarStyle.Liquid
+      else -> BottomBarStyle.Glass
+    }
+
+/** 按名字解析枚举；取值来自 DataStore 或备份文件，可能是旧版本/未知档位，解析不了就当没设过。 */
+private inline fun <reified T : Enum<T>> parseEnumName(value: String): T? =
+    runCatching { enumValueOf<T>(value) }.getOrNull()
 
 enum class UiThemeStyle {
   Miuix,
   Coui,
 }
 
+/**
+ * 底栏样式：三种实现并存，由用户在设置里切换。
+ * - [Standard]：经典贴边底栏，仅选中项显示文字（HyperOS 4 风格）。
+ * - [Glass]：官方 `GlassNavigationBar`，HyperOS 4 玻璃胶囊。
+ * - [Liquid]：自写液态底栏（跟手拖拽 + 透镜折射），官方没有等价物。
+ */
+enum class BottomBarStyle {
+  Standard,
+  Glass,
+  Liquid,
+}
+
+/**
+ * 顶栏模糊样式，直接对应官方 `GlassTopAppBar(progressiveBlur)`：
+ * - [Blur]：整条顶栏统一模糊。
+ * - [Progressive]：模糊强度沿竖直方向渐入（随内容滚动折叠）。
+ */
+enum class TopBarStyle {
+  Blur,
+  Progressive,
+}
+
 data class UiPreferences(
-    val floatingBottomBar: Boolean = true,
+    val bottomBarStyle: BottomBarStyle = BottomBarStyle.Liquid,
+    val topBarStyle: TopBarStyle = TopBarStyle.Progressive,
     val liquidGlass: Boolean = true,
+    /**
+     * 是否启用背景模糊（官方示例的 "Enable Blur Effect"）。
+     *
+     * 关闭后各页面不再录制 backdrop，顶栏 / 底栏 / 弹窗全部回落到不透明表面， 等价于官方 `rememberBlurBackdrop()` 返回 null 的那条路径。
+     */
     val blurEffect: Boolean = true,
     val dynamicColor: Boolean = false,
     // 默认强调色取 Eta 的蓝（0xFF3482FF），与参考项目一致；0 仍表示"跟随系统取色"。
     val accentColor: Int = 0xFF3482FF.toInt(),
     val colorStyle: UiColorStyle = UiColorStyle.TonalSpot,
+    // 默认值必须和 [uiPreferences] 读取侧的缺省值一致（Spec2025）：这里是首帧的占位值，
+    // 两边不一致时冷启动会先用 2021 画一帧、读到 DataStore 后再跳到 2025，表现为闪一下颜色。
     val colorSpec: UiColorSpec = UiColorSpec.Spec2025,
     val themeMode: UiThemeMode = UiThemeMode.System,
     val themeStyle: UiThemeStyle = UiThemeStyle.Miuix,
@@ -85,10 +144,14 @@ class PreferencesRepository(private val context: Context) {
     }
   }
 
+  private val bottomBarStyleKey = stringPreferencesKey("bottom_bar_style")
+  private val topBarStyleKey = stringPreferencesKey("top_bar_style")
+
+  // 只读的历史键：旧版本用它俩表达「悬浮底栏 / 液态玻璃」，现在只在 bottomBarStyle 缺省时推导一次，
+  // 不再写入（写入口已随三档样式上线删除），保留是为了老用户升级后形态不突变。
   private val floatingBottomBarKey = booleanPreferencesKey("floating_bottom_bar")
   private val liquidGlassKey = booleanPreferencesKey("liquid_glass")
   private val blurEffectKey = booleanPreferencesKey("blur_effect")
-  private val legacyLiquidGlassBlurKey = floatPreferencesKey("liquid_glass_blur")
   private val dynamicColorKey = booleanPreferencesKey("dynamic_color")
   private val accentColorKey = intPreferencesKey("accent_color")
   private val colorStyleKey = stringPreferencesKey("color_style")
@@ -106,33 +169,37 @@ class PreferencesRepository(private val context: Context) {
   val uiPreferences: Flow<UiPreferences> =
       context.dataStore.data.map { prefs ->
         UiPreferences(
-            floatingBottomBar = prefs[floatingBottomBarKey] ?: true,
+            // 旧版本只有「悬浮底栏 + 液态玻璃」两个开关，首次读取时按它们推导一次样式。
+            bottomBarStyle =
+                prefs[bottomBarStyleKey]?.let { parseEnumName<BottomBarStyle>(it) }
+                    ?: deriveBottomBarStyle(
+                        prefs[floatingBottomBarKey],
+                        prefs[liquidGlassKey],
+                    ),
+            topBarStyle =
+                prefs[topBarStyleKey]?.let { parseEnumName<TopBarStyle>(it) }
+                    ?: TopBarStyle.Progressive,
             liquidGlass = prefs[liquidGlassKey] ?: true,
-            blurEffect =
-                prefs[blurEffectKey] ?: ((prefs[legacyLiquidGlassBlurKey] ?: 0.7f) > 0.01f),
+            blurEffect = prefs[blurEffectKey] ?: true,
             dynamicColor = prefs[dynamicColorKey] ?: false,
             accentColor = prefs[accentColorKey] ?: 0xFF3482FF.toInt(),
             colorStyle =
-                prefs[colorStyleKey]?.let { runCatching { UiColorStyle.valueOf(it) }.getOrNull() }
+                prefs[colorStyleKey]?.let { parseEnumName<UiColorStyle>(it) }
                     ?: UiColorStyle.TonalSpot,
             colorSpec =
-                prefs[colorSpecKey]?.let { runCatching { UiColorSpec.valueOf(it) }.getOrNull() }
-                    ?: UiColorSpec.Spec2025,
+                prefs[colorSpecKey]?.let { parseEnumName<UiColorSpec>(it) } ?: UiColorSpec.Spec2025,
             themeMode =
-                prefs[themeModeKey]?.let { runCatching { UiThemeMode.valueOf(it) }.getOrNull() }
-                    ?: UiThemeMode.System,
+                prefs[themeModeKey]?.let { parseEnumName<UiThemeMode>(it) } ?: UiThemeMode.System,
             themeStyle =
-                prefs[themeStyleKey]?.let { runCatching { UiThemeStyle.valueOf(it) }.getOrNull() }
-                    ?: UiThemeStyle.Miuix,
+                prefs[themeStyleKey]?.let { parseEnumName<UiThemeStyle>(it) } ?: UiThemeStyle.Miuix,
             predictiveBack = predictiveBackCompatPref(),
             swipeBackGesture = prefs[swipeBackGestureKey] ?: true,
             pageSwipeGesture = prefs[pageSwipeGestureKey] ?: true,
             pageScale = normalizePageScale(prefs[pageScaleKey]),
             autoCheckUpdates = prefs[autoCheckUpdatesKey] ?: true,
             updateChannel =
-                prefs[updateChannelKey]?.let {
-                  runCatching { UpdateChannel.valueOf(it) }.getOrNull()
-                } ?: UpdateChannel.Stable,
+                prefs[updateChannelKey]?.let { parseEnumName<UpdateChannel>(it) }
+                    ?: UpdateChannel.Stable,
             logsGroupedByApp = prefs[logsGroupedByAppKey] ?: false,
         )
       }
@@ -141,12 +208,12 @@ class PreferencesRepository(private val context: Context) {
     context.dataStore.edit { it[logsGroupedByAppKey] = enabled }
   }
 
-  suspend fun setFloatingBottomBar(enabled: Boolean) {
-    context.dataStore.edit { it[floatingBottomBarKey] = enabled }
+  suspend fun setBottomBarStyle(style: BottomBarStyle) {
+    context.dataStore.edit { it[bottomBarStyleKey] = style.name }
   }
 
-  suspend fun setLiquidGlass(enabled: Boolean) {
-    context.dataStore.edit { it[liquidGlassKey] = enabled }
+  suspend fun setTopBarStyle(style: TopBarStyle) {
+    context.dataStore.edit { it[topBarStyleKey] = style.name }
   }
 
   suspend fun setBlurEffect(enabled: Boolean) {
@@ -208,18 +275,23 @@ class PreferencesRepository(private val context: Context) {
         predictiveBack = prefs.predictiveBack,
         swipeBackGesture = prefs.swipeBackGesture,
         pageSwipeGesture = prefs.pageSwipeGesture,
-        floatingBottomBar = prefs.floatingBottomBar,
-        liquidGlass = prefs.liquidGlass,
+        // 旧版的这两个开关已经从界面移除，导出时按当前三档样式投影一次：
+        // 新备份还原到旧版 App 时形态才对得上（旧版只认这两个布尔值）。
+        floatingBottomBar = prefs.bottomBarStyle != BottomBarStyle.Standard,
+        liquidGlass = prefs.bottomBarStyle == BottomBarStyle.Liquid,
         blurEffect = prefs.blurEffect,
+        bottomBarStyle = prefs.bottomBarStyle.name,
+        topBarStyle = prefs.topBarStyle.name,
         dynamicColor = prefs.dynamicColor,
         accentColor = prefs.accentColor,
-        colorStyle = prefs.colorStyle,
-        colorSpec = prefs.colorSpec,
-        themeMode = prefs.themeMode,
-        themeStyle = prefs.themeStyle,
+        colorStyle = prefs.colorStyle.name,
+        colorSpec = prefs.colorSpec.name,
+        themeMode = prefs.themeMode.name,
+        themeStyle = prefs.themeStyle.name,
         pageScale = prefs.pageScale,
+        logsGroupedByApp = prefs.logsGroupedByApp,
         autoCheckUpdates = prefs.autoCheckUpdates,
-        updateChannel = prefs.updateChannel,
+        updateChannel = prefs.updateChannel.name,
     )
   }
 
@@ -229,17 +301,43 @@ class PreferencesRepository(private val context: Context) {
       preferences.swipeBackGesture?.let { value -> it[swipeBackGestureKey] = value }
       preferences.pageSwipeGesture?.let { value -> it[pageSwipeGestureKey] = value }
       preferences.floatingBottomBar?.let { value -> it[floatingBottomBarKey] = value }
+      // 老备份只有"悬浮底栏/液态玻璃"两个开关，没有三档样式：还原时按同一套规则推导一次，
+      // 否则用户从旧备份恢复后底栏会跳到默认的液态样式。
+      if (
+          preferences.bottomBarStyle == null &&
+              (preferences.floatingBottomBar != null || preferences.liquidGlass != null)
+      ) {
+        it[bottomBarStyleKey] =
+            deriveBottomBarStyle(preferences.floatingBottomBar, preferences.liquidGlass).name
+      }
+      preferences.bottomBarStyle?.let { name ->
+        parseEnumName<BottomBarStyle>(name)?.let { style -> it[bottomBarStyleKey] = style.name }
+      }
+      preferences.topBarStyle?.let { name ->
+        parseEnumName<TopBarStyle>(name)?.let { style -> it[topBarStyleKey] = style.name }
+      }
       preferences.liquidGlass?.let { value -> it[liquidGlassKey] = value }
       preferences.blurEffect?.let { value -> it[blurEffectKey] = value }
       preferences.dynamicColor?.let { value -> it[dynamicColorKey] = value }
       preferences.accentColor?.let { value -> it[accentColorKey] = value }
-      preferences.colorStyle?.let { value -> it[colorStyleKey] = value.name }
-      preferences.colorSpec?.let { value -> it[colorSpecKey] = value.name }
-      preferences.themeMode?.let { value -> it[themeModeKey] = value.name }
-      preferences.themeStyle?.let { value -> it[themeStyleKey] = value.name }
+      preferences.colorStyle?.let { name ->
+        parseEnumName<UiColorStyle>(name)?.let { style -> it[colorStyleKey] = style.name }
+      }
+      preferences.colorSpec?.let { name ->
+        parseEnumName<UiColorSpec>(name)?.let { spec -> it[colorSpecKey] = spec.name }
+      }
+      preferences.themeMode?.let { name ->
+        parseEnumName<UiThemeMode>(name)?.let { mode -> it[themeModeKey] = mode.name }
+      }
+      preferences.themeStyle?.let { name ->
+        parseEnumName<UiThemeStyle>(name)?.let { style -> it[themeStyleKey] = style.name }
+      }
       preferences.pageScale?.let { value -> it[pageScaleKey] = normalizePageScale(value) }
+      preferences.logsGroupedByApp?.let { value -> it[logsGroupedByAppKey] = value }
       preferences.autoCheckUpdates?.let { value -> it[autoCheckUpdatesKey] = value }
-      preferences.updateChannel?.let { value -> it[updateChannelKey] = value.name }
+      preferences.updateChannel?.let { name ->
+        parseEnumName<UpdateChannel>(name)?.let { channel -> it[updateChannelKey] = channel.name }
+      }
     }
   }
 

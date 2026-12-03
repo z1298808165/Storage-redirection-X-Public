@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -24,9 +23,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.dropShadow
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
@@ -35,23 +31,16 @@ import androidx.compose.ui.unit.sp
 import org.srx.manager.CenteredDialog
 import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
+import org.srx.manager.SrxTextField
 import org.srx.manager.data.FileMonitorFilters
 import org.srx.manager.data.SrxConfigNormalizer
 import org.srx.manager.glassSurfaceColor
 import org.srx.manager.srxSuccessColor
-import org.srx.manager.subtleFieldLabelColor
 import org.srx.manager.ui.component.ShatterRow
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.SrxShapes
-import org.srx.manager.ui.theme.isSrxDarkTheme
-import top.yukonga.miuix.kmp.basic.Badge
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.basic.TextFieldDefaults
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Add
-import top.yukonga.miuix.kmp.icon.glass.Delete
-import top.yukonga.miuix.kmp.icon.glass.Ok
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // 文件监视过滤规则的编辑入口。
@@ -302,89 +291,17 @@ private fun MonitorFilterTabs(
     counts: Map<MonitorFilterType, Int>,
     onSelect: (MonitorFilterType) -> Unit,
 ) {
-  val outerShape = RoundedCornerShape(SrxShapes.inner)
-  val dark = isSrxDarkTheme()
-  Row(
-      modifier =
-          Modifier.fillMaxWidth()
-              .clip(outerShape)
-              .background(glassSurfaceColor(0.56f), outerShape)
-              .border(
-                  1.dp,
-                  MiuixTheme.colorScheme.onSurface.copy(alpha = 0.07f),
-                  outerShape,
-              )
-              .padding(4.dp),
-      horizontalArrangement = Arrangement.spacedBy(4.dp),
-  ) {
-    MonitorFilterType.entries.forEach { type ->
-      val active = type == selected
-      val itemShape = RoundedCornerShape(SrxShapes.field)
-      Row(
-          modifier =
-              Modifier.weight(1f)
-                  .height(38.dp)
-                  .then(
-                      if (active) {
-                        Modifier.dropShadow(
-                            itemShape,
-                            Shadow(
-                                radius = 10.dp,
-                                color = MiuixTheme.colorScheme.primary,
-                                alpha = if (dark) 0.18f else 0.1f,
-                            ),
-                        )
-                      } else {
-                        Modifier
-                      }
-                  )
-                  .clip(itemShape)
-                  .background(
-                      if (active) {
-                        MiuixTheme.colorScheme.primary.copy(alpha = if (dark) 0.22f else 0.13f)
-                      } else {
-                        Color.Transparent
-                      },
-                      itemShape,
-                  )
-                  .border(
-                      1.dp,
-                      if (active) MiuixTheme.colorScheme.primary.copy(alpha = 0.38f)
-                      else Color.Transparent,
-                      itemShape,
-                  )
-                  .clickable { onSelect(type) }
-                  .padding(horizontal = 7.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.Center,
-      ) {
-        Text(
-            type.label,
-            color =
-                if (active) MiuixTheme.colorScheme.primary
-                else MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Black,
-        )
-        Spacer(Modifier.size(5.dp))
-        Badge(
-            containerColor =
-                if (active) MiuixTheme.colorScheme.primary.copy(alpha = 0.12f)
-                else glassSurfaceColor(0.7f),
-            contentColor =
-                if (active) MiuixTheme.colorScheme.primary
-                else MiuixTheme.colorScheme.onSurfaceVariantSummary,
-        ) {
-          Text(
-              "${counts[type] ?: 0}",
-              fontSize = 9.sp,
-              lineHeight = 11.sp,
-              fontWeight = FontWeight.Black,
-          )
-        }
-      }
-    }
-  }
+  val types = MonitorFilterType.entries
+  // 与「应用列表」共用同一个官方分段控件（Miuix TabRow）：选中胶囊横移、滚动居中与
+  // 主题色都由组件负责，不再自绘容器、阴影与边框。
+  SrxSegmentedControl(
+      labels = types.map { type -> "${type.label} ${counts[type] ?: 0}" },
+      selectedIndex = types.indexOf(selected).coerceAtLeast(0),
+      onSelect = { onSelect(types[it]) },
+      itemHeight = 38.dp,
+      containerPadding = 4.dp,
+      itemGap = 4.dp,
+  )
 }
 
 internal data class MonitorFilterPathValidation(
@@ -441,18 +358,16 @@ private fun MonitorFilterEditor(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-      TextField(
+      SrxTextField(
           value = value,
           onValueChange = onValue,
           label = placeholder,
           modifier = Modifier.weight(1f),
           insideMargin = DpSize(14.dp, 10.dp),
-          colors = TextFieldDefaults.textFieldColors(labelColor = subtleFieldLabelColor()),
-          useLabelAsPlaceholder = true,
           singleLine = true,
       )
       RoundIconAction(
-          icon = MiuixIcons.Glass.Add,
+          icon = SrxIcons.Add,
           contentDescription = "添加规则",
           onClick = onAdd,
           size = 36.dp,
@@ -518,7 +433,7 @@ private fun MonitorFilterChipRow(value: String, onRemove: (String) -> Unit) {
         overflow = TextOverflow.Ellipsis,
     )
     RoundIconAction(
-        MiuixIcons.Glass.Delete,
+        SrxIcons.Delete,
         "删除规则",
         { onRemove(value) },
         danger = true,
@@ -581,7 +496,7 @@ private fun MonitorIntentEditor(
             )
           }
           Icon(
-              imageVector = if (active) MiuixIcons.Glass.Ok else MiuixIcons.Glass.Add,
+              imageVector = if (active) SrxIcons.Ok else SrxIcons.Add,
               contentDescription = if (active) "已添加" else "添加",
               tint = MiuixTheme.colorScheme.primary,
               modifier = Modifier.size(18.dp),

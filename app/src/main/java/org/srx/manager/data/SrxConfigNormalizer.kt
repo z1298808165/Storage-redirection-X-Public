@@ -141,6 +141,15 @@ internal object SrxConfigNormalizer {
           ),
       )
 
+  /**
+   * 直接对备份里 `data` 对象求摘要。
+   *
+   * 写备份时摘要覆盖的就是"当时那份 data 的规范化 JSON"，所以这个值对**任何历史版本**的备份都成立： App
+   * 后来新增/删除了偏好字段时，按当前模型重算会算出另一个串（被删字段已不在模型里）， 这就是老备份"校验失败、文件可能被改动"的来源。校验时把这一项也作为候选即可。
+   */
+  fun dataElementDigest(json: Json, element: JsonElement): String =
+      sha256Hex(stableJson(json, element))
+
   fun backupDigestCandidates(json: Json, data: BackupData): Set<String> = buildSet {
     backupDigestDataVariants(data).forEach { candidate ->
       listOf(true, false).forEach { includeTemplates ->
@@ -416,7 +425,12 @@ internal object SrxConfigNormalizer {
         else -> element
       }
 
-  private fun stableJson(json: Json, element: JsonElement): String =
+  /**
+   * 备份摘要使用的规范化形式：键递归排序、元素间用 `", "` 分隔（joinToString 的默认分隔符）、字符串按下标转义。
+   *
+   * 这个格式就是**线上格式**——摘要覆盖的是它，改动它等于让所有历史备份校验失败。测试里有一条黄金串钉住。
+   */
+  internal fun stableJson(json: Json, element: JsonElement): String =
       when (element) {
         is JsonObject ->
             element.entries

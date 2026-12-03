@@ -1,7 +1,6 @@
 package org.srx.manager.ui.screen
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
@@ -19,23 +18,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import org.srx.manager.EmptyText
+import org.srx.manager.GlassCard
 import org.srx.manager.RoundIconAction
 import org.srx.manager.SrxProgressivePage
 import org.srx.manager.data.AppFilter
 import org.srx.manager.data.InstalledApp
-import org.srx.manager.glassPanel
 import org.srx.manager.ui.AppUiState
 import org.srx.manager.ui.component.SrxSearchField
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.SrxShapes
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Refresh
 
 @Composable
 internal fun AppsScreen(
@@ -76,7 +73,7 @@ internal fun AppsScreen(
       title = "应用管理",
       actions = {
         RoundIconAction(
-            MiuixIcons.Glass.Refresh,
+            SrxIcons.Refresh,
             "刷新应用列表",
             {
               scrollScope.launch { listState.animateScrollToItem(0) }
@@ -103,57 +100,59 @@ internal fun AppsScreen(
       )
       Spacer(Modifier.height(12.dp))
       if (!state.appsLoaded && state.appsLoadError == null) {
-        Box(
-            modifier =
-                Modifier.fillMaxWidth()
-                    .weight(1f)
-                    .glassPanel(listShape, shadowAlpha = 0.05f)
-                    .clip(listShape),
+        // 与设置页/概览页同一种卡片：GlassCard 统一负责圆角、玻璃材质、投影与裁剪，
+        // 不再在这里手写 glassPanel + clip（之前两处圆角/投影参数各写各的）。
+        GlassCard(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            shadowAlpha = 0.05f,
+            insideMargin = PaddingValues(0.dp),
         ) {
           AppListSkeleton(bottomPadding = bottomPadding)
         }
       } else {
-        PullToRefresh(
-            isRefreshing = state.appsRefreshing,
-            pullToRefreshState = pullToRefreshState,
-            onRefresh = onRefresh,
-            refreshTexts = refreshTexts,
-            modifier =
-                Modifier.fillMaxWidth()
-                    .weight(1f)
-                    .glassPanel(listShape, shadowAlpha = 0.05f)
-                    .clip(listShape),
+        GlassCard(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            shadowAlpha = 0.05f,
+            insideMargin = PaddingValues(0.dp),
         ) {
-          LazyColumn(
-              state = listState,
-              modifier = Modifier.fillMaxSize().then(scrollModifiers),
-              contentPadding = PaddingValues(bottom = bottomPadding + 28.dp),
-              verticalArrangement = Arrangement.spacedBy(0.dp),
-              overscrollEffect = null,
+          PullToRefresh(
+              isRefreshing = state.appsRefreshing,
+              pullToRefreshState = pullToRefreshState,
+              onRefresh = onRefresh,
+              refreshTexts = refreshTexts,
+              modifier = Modifier.fillMaxSize(),
           ) {
-            if (filtered.isEmpty()) {
-              item { EmptyText(state.appsLoadError ?: "没有找到应用") }
-            } else {
-              itemsIndexed(
-                  filtered,
-                  key = { _, app -> app.packageName },
-                  contentType = { _, app ->
-                    when {
-                      app.isMissing -> "missing"
-                      app.isEnabled -> "enabled"
-                      app.isConfigured -> "configured"
-                      else -> "unconfigured"
-                    }
-                  },
-              ) { index, app ->
-                AppListItem(
-                    app = app,
-                    selected = app.packageName in selectedPackages,
-                    selectionMode = selectedPackages.isNotEmpty(),
-                    showDivider = index != filtered.lastIndex,
-                    onClick = { onOpenApp(app) },
-                    onLongPress = { onLongPressApp(app) },
-                )
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().then(scrollModifiers),
+                contentPadding = PaddingValues(bottom = bottomPadding + 28.dp),
+                verticalArrangement = Arrangement.spacedBy(0.dp),
+                overscrollEffect = null,
+            ) {
+              if (filtered.isEmpty()) {
+                item { EmptyText(state.appsLoadError ?: "没有找到应用") }
+              } else {
+                itemsIndexed(
+                    filtered,
+                    key = { _, app -> app.packageName },
+                    contentType = { _, app ->
+                      when {
+                        app.isMissing -> "missing"
+                        app.isEnabled -> "enabled"
+                        app.isConfigured -> "configured"
+                        else -> "unconfigured"
+                      }
+                    },
+                ) { index, app ->
+                  AppListItem(
+                      app = app,
+                      selected = app.packageName in selectedPackages,
+                      selectionMode = selectedPackages.isNotEmpty(),
+                      showDivider = index != filtered.lastIndex,
+                      onClick = { onOpenApp(app) },
+                      onLongPress = { onLongPressApp(app) },
+                  )
+                }
               }
             }
           }

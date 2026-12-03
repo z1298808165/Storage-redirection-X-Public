@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 闪屏底色直接引用图标底色：RRO 改 ic_tile 时闪屏一起变 -->
+    <color name="ic_launcher_splash_background">@color/ic_tile</color>
+</resources>

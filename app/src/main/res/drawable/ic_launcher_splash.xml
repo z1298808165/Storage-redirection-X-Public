@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 闪屏入场：上下两块自左右合拢，到位后阻尼回弹 -->
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_splash_vector">
+
+    <target
+        android:name="block_top"
+        android:animation="@animator/splash_block_top" />
+    <target
+        android:name="block_bottom"
+        android:animation="@animator/splash_block_bottom" />
+</animated-vector>

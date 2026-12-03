@@ -13,12 +13,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -26,16 +24,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.srx.manager.LocalSrxInsideDialog
 import org.srx.manager.capsuleContainerColor
-import org.srx.manager.themedSurfaceColor
 import org.srx.manager.ui.coui.couiCardFill
+import org.srx.manager.ui.theme.LocalSrxColorScheme
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
 import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.basic.Search
+import top.yukonga.miuix.kmp.basic.SearchClearButton
+import top.yukonga.miuix.kmp.basic.TextField
+import top.yukonga.miuix.kmp.basic.TextFieldDefaults
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
+/**
+ * 常驻搜索输入框。
+ *
+ * 输入主体用官方 [TextField]（原先自绘 BasicTextField），保留项目自己的胶囊底：页面内是液态玻璃， COUI 与弹窗内是实色胶囊 —— 玻璃要在 `TextField`
+ * 之外画，所以把它自己的背景置为透明。
+ */
 @Composable
 fun SrxSearchField(
     query: String,
@@ -58,20 +63,18 @@ fun SrxSearchField(
       when {
         isSrxThemeCoui() -> couiCardFill()
         insideDialog -> capsuleContainerColor()
-        else -> themedSurfaceColor()
+        // 页面内之前取 surface，而页面底也是 surface（官方 Scaffold 默认），两者同色
+        // → 搜索框几乎看不见（用户反馈"搜索框不明显"）。
+        // 这里用 surfaceContainerHigh 而不是固定 alpha 的黑/白：它是由当前种子色算出来的
+        // 容器档位，动态取色换成任意色相都会自动跟着变，不会出现"某些主题下灰底发脏/发白"。
+        else -> LocalSrxColorScheme.current.surfaceContainerHigh
       }
-  BasicTextField(
+  TextField(
       value = query,
       onValueChange = onQueryChange,
-      singleLine = true,
-      textStyle =
-          TextStyle(
-              fontWeight = FontWeight.Medium,
-              fontSize = 14.sp,
-              color = colors.onSurface,
-          ),
-      cursorBrush = SolidColor(colors.primary),
-      keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+      // 官方 TextField 默认上下各 16dp（实测整体约 58dp），比原来的胶囊高一圈；
+      // 收到 15dp，整体高度回到 50dp，放大镜与占位文字随内容垂直居中。
+      insideMargin = androidx.compose.ui.unit.DpSize(16.dp, 15.dp),
       modifier =
           modifier
               .fillMaxWidth()
@@ -89,40 +92,60 @@ fun SrxSearchField(
                           refractionAmount = 12.dp,
                       )
               ),
-      decorationBox = { inner ->
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Icon(
-              imageVector = MiuixIcons.Basic.Search,
-              contentDescription = null,
-              modifier = Modifier.size(42.dp).padding(start = 16.dp, end = 8.dp),
-              tint = colors.onSurfaceVariantSummary,
-          )
-          Box(modifier = Modifier.weight(1f)) {
-            if (query.isBlank()) {
-              Text(text = label, color = colors.onSurfaceVariantSummary, fontSize = 14.sp)
-            }
-            inner()
-          }
-          if (trailing != null) {
-            Box(modifier = Modifier.padding(end = 6.dp)) { trailing() }
-          }
-          AnimatedVisibility(
-              visible = query.isNotEmpty(),
-              enter = fadeIn() + scaleIn(),
-              exit = fadeOut() + scaleOut(),
-          ) {
-            // 用 Miuix 0.9.5-beta04 新增的 SearchClearButton：中性灰圆底 + 与 SearchBar
-            // 统一的按压反馈，比原来直接挂一个可点图标更像"控件"而不是"图标碰巧能点"。
-            top.yukonga.miuix.kmp.basic.SearchClearButton(
-                onClick = { onQueryChange("") },
-                modifier = Modifier.padding(start = 8.dp, end = 12.dp),
-                contentDescription = "清除搜索内容",
-            )
-          }
-        }
+      label = label,
+      useLabelAsPlaceholder = true,
+      singleLine = true,
+      cornerRadius = 25.dp,
+      // 背景已经画在外层 modifier 上，TextField 自己的底必须是透明的，否则会盖掉玻璃。
+      colors =
+          TextFieldDefaults.textFieldColors(
+              backgroundColor = Color.Transparent,
+              labelColor = colors.onSurfaceVariantSummary,
+              borderColor = colors.primary,
+          ),
+      textStyle =
+          TextStyle(
+              fontWeight = FontWeight.Medium,
+              fontSize = 14.sp,
+              color = colors.onSurface,
+          ),
+      keyboardOptions =
+          androidx.compose.foundation.text.KeyboardOptions(imeAction = ImeAction.Search),
+      leadingIcon = {
+        // TextField 在有 leadingIcon 时会跳过水平 insideMargin（假定图标自带留白），
+        // 所以左/右间距必须由这里补齐，否则图标会贴到胶囊边缘、并和文字粘在一起。
+        Icon(
+            imageVector = SrxIcons.Search,
+            contentDescription = null,
+            tint = colors.onSurfaceVariantSummary,
+            modifier = Modifier.padding(start = 15.dp, end = 8.dp).size(18.dp),
+        )
       },
+      trailingIcon =
+          if (trailing == null && query.isEmpty()) {
+            null
+          } else {
+            {
+              Row(
+                  modifier = Modifier.padding(end = 10.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+              ) {
+                if (trailing != null) {
+                  Box(modifier = Modifier.padding(end = 6.dp)) { trailing() }
+                }
+                AnimatedVisibility(
+                    visible = query.isNotEmpty(),
+                    enter = fadeIn() + scaleIn(),
+                    exit = fadeOut() + scaleOut(),
+                ) {
+                  // 官方 SearchClearButton：中性灰圆底 + 与 SearchBar 统一的按压反馈。
+                  SearchClearButton(
+                      onClick = { onQueryChange("") },
+                      contentDescription = "清除搜索内容",
+                  )
+                }
+              }
+            }
+          },
   )
 }

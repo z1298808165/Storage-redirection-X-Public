@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 图标配色。运行时由 RRO 覆盖（见 values/overlayable.xml），这里只是兜底值 -->
+    <color name="ic_tile">#FF7286C6</color>
+    <color name="ic_bar">#FFFEFCF8</color>
+    <color name="ic_dot_top">#FFD3C392</color>
+    <color name="ic_dot_bottom">#FFB9C4EA</color>
+</resources>

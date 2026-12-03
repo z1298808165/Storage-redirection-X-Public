@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 滑入 + 三次递减回弹；每段单边运动，反弹点速度不为零，才有撞击感 -->
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:ordering="sequentially">
+    <objectAnimator
+        android:propertyName="translateX"
+        android:valueFrom="11.000"
+        android:valueTo="0.000"
+        android:valueType="floatType"
+        android:duration="340"
+        android:interpolator="@interpolator/splash_in" />
+    <objectAnimator
+        android:propertyName="translateX"
+        android:valueFrom="0.000"
+        android:valueTo="3.400"
+        android:valueType="floatType"
+        android:duration="115"
+        android:interpolator="@interpolator/splash_out" />
+    <objectAnimator
+        android:propertyName="translateX"
+        android:valueFrom="3.400"
+        android:valueTo="0.000"
+        android:valueType="floatType"
+        android:duration="115"
+        android:interpolator="@interpolator/splash_in" />
+    <objectAnimator
+        android:propertyName="translateX"
+        android:valueFrom="0.000"
+        android:valueTo="1.500"
+        android:valueType="floatType"
+        android:duration="75"
+        android:interpolator="@interpolator/splash_out" />
+    <objectAnimator
+        android:propertyName="translateX"
+        android:valueFrom="1.500"
+        android:valueTo="0.000"
+        android:valueType="floatType"
+        android:duration="75"
+        android:interpolator="@interpolator/splash_in" />
+    <objectAnimator
+        android:propertyName="translateX"
+        android:valueFrom="0.000"
+        android:valueTo="0.650"
+        android:valueType="floatType"
+        android:duration="49"
+        android:interpolator="@interpolator/splash_out" />
+    <objectAnimator
+        android:propertyName="translateX"
+        android:valueFrom="0.650"
+        android:valueTo="0.000"
+        android:valueType="floatType"
+        android:duration="49"
+        android:interpolator="@interpolator/splash_in" />
+</set>

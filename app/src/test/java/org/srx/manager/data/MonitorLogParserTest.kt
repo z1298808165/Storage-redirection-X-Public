@@ -752,7 +752,8 @@ class MonitorLogParserTest {
 
     assertFalse(entry.ok)
     assertEquals("失败：权限被拒绝", entry.errorText)
-    assertEquals("文件操作：unlink", entry.action)
+    // 操作标签补齐后 unlink 归入「删除请求」，不再落到「文件操作：$op」兜底
+    assertEquals("删除请求", entry.action)
   }
 
   @Test

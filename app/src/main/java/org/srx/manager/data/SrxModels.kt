@@ -227,16 +227,25 @@ data class BackupUiPreferences(
     @SerialName("predictive_back") val predictiveBack: Boolean? = null,
     @SerialName("swipe_back_gesture") val swipeBackGesture: Boolean? = null,
     @SerialName("page_swipe_gesture") val pageSwipeGesture: Boolean? = null,
+    // 旧版的两个开关：新版界面已合并成 bottomBarStyle。仍然导出，是为了新备份还原到旧版 App 时形态不变；
+    // 还原时若备份里没有 bottom_bar_style，会用它们推导一次三档样式。
     @SerialName("floating_bottom_bar") val floatingBottomBar: Boolean? = null,
+    // 所有枚举类偏好都按**名字**存 String，不放枚举类型：库枚举 ThemePaletteStyle / ThemeColorSpec
+    // 不是 @Serializable；本项目自己的枚举若按类型存，将来加档位时旧版 App 会整包解析失败（而不是只跳过这一项）。
+    // 解析侧统一走 parseEnumName：认不出的值按"没设过"处理，不会让备份整体作废。
+    @SerialName("bottom_bar_style") val bottomBarStyle: String? = null,
+    @SerialName("top_bar_style") val topBarStyle: String? = null,
     @SerialName("liquid_glass") val liquidGlass: Boolean? = null,
+    // 对应官方示例的 "Enable Blur Effect"：null 表示老备份没带这一项，还原时保持当前值。
     @SerialName("blur_effect") val blurEffect: Boolean? = null,
     @SerialName("dynamic_color") val dynamicColor: Boolean? = null,
     @SerialName("accent_color") val accentColor: Int? = null,
-    @SerialName("color_style") val colorStyle: UiColorStyle? = null,
-    @SerialName("color_spec") val colorSpec: UiColorSpec? = null,
-    @SerialName("theme_mode") val themeMode: UiThemeMode? = null,
-    @SerialName("theme_style") val themeStyle: UiThemeStyle? = null,
+    @SerialName("color_style") val colorStyle: String? = null,
+    @SerialName("color_spec") val colorSpec: String? = null,
+    @SerialName("theme_mode") val themeMode: String? = null,
+    @SerialName("theme_style") val themeStyle: String? = null,
     @SerialName("page_scale") val pageScale: Float? = null,
+    @SerialName("logs_grouped_by_app") val logsGroupedByApp: Boolean? = null,
     @SerialName("auto_check_updates") val autoCheckUpdates: Boolean? = null,
-    @SerialName("update_channel") val updateChannel: UpdateChannel? = null,
+    @SerialName("update_channel") val updateChannel: String? = null,
 )

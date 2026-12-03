@@ -290,6 +290,17 @@ private fun describeMonitorOperation(op: String): String {
     "mkdirat" -> "目录创建请求"
     "mknod",
     "mknodat" -> "文件节点创建请求"
+    // eBPF 后端产出的操作名（目录树侧同样会用 delete/rename）。
+    "delete",
+    "remove",
+    "unlink",
+    "unlinkat",
+    "rmdir" -> "删除请求"
+    "rename",
+    "renameat",
+    "renameat2",
+    "move" -> "重命名请求"
+    "attrib" -> "属性变更"
     "create",
     "fuse_create",
     "inotify" -> "创建类文件操作"

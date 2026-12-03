@@ -1,6 +1,5 @@
 package org.srx.manager.ui.screen
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -20,17 +19,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -38,24 +33,19 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.srx.manager.CenteredDialog
+import org.srx.manager.GlassCard
 import org.srx.manager.GlassTextButton
 import org.srx.manager.R
 import org.srx.manager.data.GlobalConfig
 import org.srx.manager.data.ModuleStatus
 import org.srx.manager.data.StorageBackendStatus
-import org.srx.manager.glassPanel
 import org.srx.manager.glassSurfaceColor
-import org.srx.manager.isSrxBackdropEffectEnabled
 import org.srx.manager.srxWarningColor
+import org.srx.manager.ui.component.SrxAppMark
 import org.srx.manager.ui.component.liquidGlassControl
-import org.srx.manager.ui.theme.SrxShapes
 import org.srx.manager.ui.theme.isSrxDarkTheme
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.CardDefaults
-import top.yukonga.miuix.kmp.basic.Icon
+import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.ChevronForward
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // 概览页的展示组件与确认对话框。
@@ -99,28 +89,19 @@ internal fun ModuleStatusCard(
   val colors = MiuixTheme.colorScheme
   val statusUi = moduleStatusUi(status)
   val canToggle = status == ModuleStatus.Enabled || status == ModuleStatus.Disabled
-  val shape = RoundedCornerShape(SrxShapes.card)
-  val useBackdrop = isSrxBackdropEffectEnabled()
-  Card(
-      modifier =
-          Modifier.fillMaxWidth().heightIn(min = 348.dp).glassPanel(shape, shadowAlpha = 0.1f),
+  // 与设置页、应用列表用同一个卡片组件（GlassCard 内部就是官方 Card + glassPanel），
+  // 圆角、玻璃材质、投影只在这里受控。
+  GlassCard(
+      modifier = Modifier.fillMaxWidth().heightIn(min = 348.dp),
       insideMargin = PaddingValues(horizontal = 24.dp, vertical = 30.dp),
-      colors =
-          CardDefaults.defaultColors(
-              color = if (useBackdrop) Color.Transparent else glassSurfaceColor(0.72f)
-          ),
+      shadowAlpha = 0.1f,
   ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
     ) {
-      Image(
-          painter = painterResource(R.drawable.srx_logo_vector),
-          contentDescription = null,
-          modifier = Modifier.size(72.dp).clip(RoundedCornerShape(SrxShapes.inner)),
-          contentScale = ContentScale.Fit,
-      )
+      SrxAppMark(modifier = Modifier.size(72.dp))
       Text(
           stringResource(R.string.app_name),
           style = MiuixTheme.textStyles.title3,
@@ -457,7 +438,13 @@ internal fun FeatureChip(label: String, enabled: Boolean, modifier: Modifier) {
           modifier
               .liquidGlassControl(
                   shape = CircleShape,
-                  tint = glassSurfaceColor(0.62f),
+                  // 卡片是白色：没有背景采样时白色胶囊等于没有底，用次级容器色区分。
+                  tint =
+                      if (org.srx.manager.LocalSrxBackdrop.current != null) {
+                        glassSurfaceColor(0.62f)
+                      } else {
+                        MiuixTheme.colorScheme.surfaceContainerHigh
+                      },
                   refractionHeight = 8.dp,
                   refractionAmount = 9.dp,
               )
@@ -485,33 +472,34 @@ internal fun ActionRow(
     onClick: () -> Unit,
     showDivider: Boolean = true,
 ) {
+  // 与开关行、选择行同一个官方容器：标题字号/字重/行高、按压反馈全部由库给定。
+  // 之前手写 16sp Bold，比同屏其它设置行粗一号（用户反馈「文字大小不一致」）。
+  if (isSrxThemeCoui()) {
+    io.github.suqi8.coui.kmp.preference.ArrowPreference(
+        title = title,
+        startAction = { SettingsRowIcon(icon) },
+        onClick = onClick,
+    )
+    return
+  }
   Column(Modifier.fillMaxWidth()) {
-    Row(
-        modifier =
-            Modifier.fillMaxWidth()
-                .heightIn(min = 56.dp)
-                .clickable(onClick = onClick)
-                .padding(horizontal = 16.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-      SettingsRowIcon(icon)
-      Text(
-          title,
-          modifier = Modifier.weight(1f),
-          fontSize = 16.sp,
-          lineHeight = 20.sp,
-          fontWeight = FontWeight.Bold,
-          maxLines = 1,
-          overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-      )
-      Icon(
-          imageVector = MiuixIcons.Glass.ChevronForward,
-          contentDescription = null,
-          tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-          modifier = Modifier.size(18.dp),
-      )
-    }
+    top.yukonga.miuix.kmp.basic.BasicComponent(
+        title = title,
+        startAction = { SettingsRowIcon(icon) },
+        endActions = {
+          // 与 SettingSelectRow 同一颗箭头（24dp 圆底 + 18dp 图标），否则相邻两行是两套箭头。
+          SrxRowChevron(
+              tint = MiuixTheme.colorScheme.onSurface,
+              modifier = Modifier.align(Alignment.CenterVertically),
+          )
+        },
+        onClick = onClick,
+        insideMargin =
+            androidx.compose.foundation.layout.PaddingValues(
+                horizontal = 16.dp,
+                vertical = 9.dp,
+            ),
+    )
     if (showDivider) {
       ConfigDivider(startInset = RowTextInset, endInset = 16.dp)
     }

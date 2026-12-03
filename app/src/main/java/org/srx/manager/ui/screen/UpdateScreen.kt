@@ -26,10 +26,8 @@ import org.srx.manager.SettingGroup
 import org.srx.manager.SrxProgressiveListPage
 import org.srx.manager.data.UiPreferences
 import org.srx.manager.data.UpdateChannel
+import org.srx.manager.ui.theme.SrxIcons
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.Refresh
-import top.yukonga.miuix.kmp.icon.glass.SettingsOutline
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -60,7 +58,7 @@ internal fun UpdateScreen(
         item {
           CompactSwitchRow(
               title = "启动时检查更新",
-              icon = MiuixIcons.Glass.Refresh,
+              icon = SrxIcons.Refresh,
               checked = prefs.autoCheckUpdates,
               onCheckedChange = onAutoCheckUpdates,
           )
@@ -68,7 +66,7 @@ internal fun UpdateScreen(
         item {
           SettingMenuRow(
               title = "更新通道",
-              leading = { SettingsRowIcon(MiuixIcons.Glass.SettingsOutline) },
+              leading = { SettingsRowIcon(SrxIcons.Settings) },
               value = updateChannelLabel(prefs.updateChannel),
               options = UpdateChannelOptions,
               selected = prefs.updateChannel,

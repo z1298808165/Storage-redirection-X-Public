@@ -48,6 +48,7 @@ import org.srx.manager.EmptyText
 import org.srx.manager.GlassCard
 import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
+import org.srx.manager.SrxInlineToggleIcon
 import org.srx.manager.SrxProgressivePage
 import org.srx.manager.data.FileMonitorFilters
 import org.srx.manager.data.InstalledApp
@@ -58,21 +59,15 @@ import org.srx.manager.root.isSafePackageName
 import org.srx.manager.ui.AppUiState
 import org.srx.manager.ui.component.AppIconImage
 import org.srx.manager.ui.component.SrxSearchField
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.ChevronForward
-import top.yukonga.miuix.kmp.icon.glass.Close
-import top.yukonga.miuix.kmp.icon.glass.Delete
-import top.yukonga.miuix.kmp.icon.glass.ExpandMore
-import top.yukonga.miuix.kmp.icon.glass.GridView
-import top.yukonga.miuix.kmp.icon.glass.ListView
-import top.yukonga.miuix.kmp.icon.glass.Tune
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
 @Composable
 internal fun LogsScreen(
@@ -156,14 +151,12 @@ internal fun LogsScreen(
       title = "文件监视",
       actions = {
         RoundIconAction(
-            MiuixIcons.Glass.Tune,
+            SrxIcons.Tune,
             "文件监视过滤",
             { showFilters = true },
-            size = 36.dp,
-            iconSize = 17.dp,
         )
         RoundIconAction(
-            MiuixIcons.Glass.Delete,
+            SrxIcons.Delete,
             "清空文件监视记录",
             { confirmClear = true },
             danger = true,
@@ -177,12 +170,13 @@ internal fun LogsScreen(
           { query = it },
           if (groupedByApp) "搜索应用名或包名" else "搜索应用名、包名或路径",
           trailing = {
-            RoundIconAction(
-                icon = if (groupedByApp) MiuixIcons.Glass.GridView else MiuixIcons.Glass.ListView,
+            // 和「私有目录」切换按钮同一套材质（强调色淡底 + 强调色图标），
+            // 不再套顶栏那层玻璃——贴在输入框里会显得比输入框还重。
+            SrxInlineToggleIcon(
+                icon = if (groupedByApp) SrxIcons.Grid else SrxIcons.List,
                 contentDescription = if (groupedByApp) "切换到明细视图" else "切换到按应用视图",
+                active = groupedByApp,
                 onClick = onToggleGrouped,
-                size = 34.dp,
-                iconSize = 16.dp,
             )
           },
       )
@@ -205,7 +199,8 @@ internal fun LogsScreen(
       ) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().then(scrollModifiers),
+            // 快速滑到首/尾时给一次触感确认（官方 scrollEndHaptic），不再自己监听边界。
+            modifier = Modifier.fillMaxSize().then(scrollModifiers).scrollEndHaptic(),
             contentPadding = PaddingValues(bottom = bottomPadding + 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             overscrollEffect = null,
@@ -780,7 +775,7 @@ private fun PathExpandButtonSurface(expanded: Boolean, enabled: Boolean) {
     Icon(
         // 展开/收起是纵向动作，必须用上下箭头：之前用 ChevronForward 再旋转 180°，
         // 视觉上就是"右箭头 / 左箭头"，与展开语义不符。
-        imageVector = MiuixIcons.Glass.ExpandMore,
+        imageVector = SrxIcons.ExpandMore,
         contentDescription = if (expanded) "收起详情" else "展开详情",
         tint =
             if (enabled) MiuixTheme.colorScheme.onSurface
@@ -878,7 +873,7 @@ private fun GroupedAppCard(
         )
       }
       Icon(
-          imageVector = MiuixIcons.Glass.ChevronForward,
+          imageVector = SrxIcons.ChevronForward,
           contentDescription = null,
           modifier = Modifier.size(16.dp),
           tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -940,7 +935,7 @@ private fun AppLogsDialog(
           )
         }
         RoundIconAction(
-            icon = MiuixIcons.Glass.Close,
+            icon = SrxIcons.Close,
             contentDescription = "关闭",
             onClick = onDismiss,
             size = 32.dp,

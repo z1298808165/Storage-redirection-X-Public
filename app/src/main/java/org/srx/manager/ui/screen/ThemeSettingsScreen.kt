@@ -32,7 +32,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -41,35 +43,30 @@ import org.srx.manager.CenteredDialog
 import org.srx.manager.GlassTextButton
 import org.srx.manager.SectionTitle
 import org.srx.manager.SettingGroup
+import org.srx.manager.SrxConfirmDialog
+import org.srx.manager.SrxIconPalette
 import org.srx.manager.SrxProgressiveListPage
+import org.srx.manager.SrxTextField
+import org.srx.manager.SrxThemeOverlay
 import org.srx.manager.appMeshBackground
+import org.srx.manager.data.BottomBarStyle
+import org.srx.manager.data.TopBarStyle
 import org.srx.manager.data.UiColorSpec
 import org.srx.manager.data.UiColorStyle
 import org.srx.manager.data.UiPreferences
 import org.srx.manager.data.UiThemeMode
 import org.srx.manager.data.UiThemeStyle
+import org.srx.manager.data.effectiveColorSpec
+import org.srx.manager.srxPrimaryColor
 import org.srx.manager.srxRememberListState
-import org.srx.manager.subtleFieldLabelColor
 import org.srx.manager.ui.theme.LocalSrxColorScheme
+import org.srx.manager.ui.theme.SrxIcons
 import org.srx.manager.ui.theme.SrxRowMetrics
 import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.SliderDefaults
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextField
-import top.yukonga.miuix.kmp.basic.TextFieldDefaults
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.glass.AddWindow
-import top.yukonga.miuix.kmp.icon.glass.Back
-import top.yukonga.miuix.kmp.icon.glass.ChevronForward
-import top.yukonga.miuix.kmp.icon.glass.File
-import top.yukonga.miuix.kmp.icon.glass.GridView
-import top.yukonga.miuix.kmp.icon.glass.Import
-import top.yukonga.miuix.kmp.icon.glass.Info
-import top.yukonga.miuix.kmp.icon.glass.ListView
-import top.yukonga.miuix.kmp.icon.glass.Refresh
-import top.yukonga.miuix.kmp.icon.glass.SettingsOutline
-import top.yukonga.miuix.kmp.icon.glass.Tune
+import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val PageScaleMinPercent = 80
@@ -79,8 +76,8 @@ private const val PageScaleMaxPercent = 110
 internal fun ThemeSettingsScreen(
     prefs: UiPreferences,
     onBack: () -> Unit,
-    onFloating: (Boolean) -> Unit,
-    onLiquid: (Boolean) -> Unit,
+    onBottomBarStyle: (BottomBarStyle) -> Unit,
+    onTopBarStyle: (TopBarStyle) -> Unit,
     onBlurEffect: (Boolean) -> Unit,
     onDynamicColor: (Boolean) -> Unit,
     onAccentColor: (Int) -> Unit,
@@ -94,6 +91,11 @@ internal fun ThemeSettingsScreen(
     onPageScale: (Float) -> Unit,
 ) {
   var showPageScaleEditor by remember { mutableStateOf(false) }
+  var showRefreshIconConfirm by remember { mutableStateOf(false) }
+  val context = LocalContext.current
+  // overlay 图标底色随主题色走，必须在可组合作用域里算好（点击回调里取不到 CompositionLocal）。
+  val primaryColor = srxPrimaryColor()
+  val iconTile = remember(primaryColor) { SrxIconPalette.tile(primaryColor.toArgb()) }
 
   // 这里的 LazyColumn 内容 lambda 不是 @Composable，取不了 CompositionLocal，
   // 所以先在可组合作用域里算好，下面只用布尔值。
@@ -123,7 +125,7 @@ internal fun ThemeSettingsScreen(
         item {
           SettingMenuRow(
               title = "主题风格",
-              leading = { SettingsRowIcon(MiuixIcons.Glass.SettingsOutline) },
+              leading = { SettingsRowIcon(SrxIcons.SplitScreenHorizontal) },
               value = themeStyleLabel(prefs.themeStyle),
               options = ThemeStyleSelectOptions,
               selected = prefs.themeStyle,
@@ -140,7 +142,7 @@ internal fun ThemeSettingsScreen(
           item {
             CompactSwitchRow(
                 title = "动态取色",
-                icon = MiuixIcons.Glass.Refresh,
+                icon = SrxIcons.Refresh,
                 checked = prefs.dynamicColor,
                 onCheckedChange = onDynamicColor,
                 showDivider = prefs.dynamicColor,
@@ -150,7 +152,7 @@ internal fun ThemeSettingsScreen(
             item {
               SettingMenuRow(
                   title = "强调色",
-                  leading = { SettingsRowIcon(MiuixIcons.Glass.Tune) },
+                  leading = { SettingsRowIcon(SrxIcons.Stylus) },
                   value = accentColorLabel(prefs.accentColor),
                   options = AccentColorOptions,
                   selected = prefs.accentColor,
@@ -163,7 +165,7 @@ internal fun ThemeSettingsScreen(
             item {
               SettingMenuRow(
                   title = "色彩风格",
-                  leading = { SettingsRowIcon(MiuixIcons.Glass.GridView) },
+                  leading = { SettingsRowIcon(SrxIcons.Tags) },
                   value = colorStyleLabel(prefs.colorStyle),
                   options = ColorStyleOptions,
                   selected = prefs.colorStyle,
@@ -173,10 +175,13 @@ internal fun ThemeSettingsScreen(
             item {
               SettingMenuRow(
                   title = "色彩标准",
-                  leading = { SettingsRowIcon(MiuixIcons.Glass.ListView) },
-                  value = colorSpecLabel(prefs.colorSpec),
-                  options = ColorSpecOptions,
-                  selected = prefs.colorSpec,
+                  leading = { SettingsRowIcon(SrxIcons.Cycle) },
+                  // 显示与实际都是 effectiveColorSpec：风格不支持 2025 时一律 2021，
+                  // 界面上不会再出现「显示 2021、实际传 2025」的错位。
+                  value = colorSpecLabel(effectiveColorSpec(prefs.colorStyle, prefs.colorSpec)),
+                  // 色彩标准按当前风格联动（官方规则：Cmf 与不支持 2025 的风格只有 2021）。
+                  options = colorSpecOptionsFor(prefs.colorStyle),
+                  selected = effectiveColorSpec(prefs.colorStyle, prefs.colorSpec),
                   onSelect = onColorSpec,
               )
             }
@@ -191,7 +196,7 @@ internal fun ThemeSettingsScreen(
           item {
             CompactSwitchRow(
                 title = "预测性返回手势",
-                icon = MiuixIcons.Glass.Back,
+                icon = SrxIcons.BackChevron,
                 checked = prefs.predictiveBack,
                 onCheckedChange = onPredictiveBack,
             )
@@ -212,7 +217,7 @@ internal fun ThemeSettingsScreen(
         item {
           CompactSwitchRow(
               title = "横移返回手势",
-              icon = MiuixIcons.Glass.ChevronForward,
+              icon = SrxIcons.SwapSmallWindows,
               checked = prefs.swipeBackGesture,
               onCheckedChange = onSwipeBack,
           )
@@ -220,7 +225,7 @@ internal fun ThemeSettingsScreen(
         item {
           CompactSwitchRow(
               title = "页面切换手势",
-              icon = MiuixIcons.Glass.AddWindow,
+              icon = SrxIcons.MultiScreen,
               checked = prefs.pageSwipeGesture,
               onCheckedChange = onPageSwipe,
               showDivider = false,
@@ -231,31 +236,28 @@ internal fun ThemeSettingsScreen(
     item {
       SectionTitle("视觉效果")
       SettingGroup() {
-        item {
-          CompactSwitchRow(
-              title = "悬浮底栏",
-              icon = MiuixIcons.Glass.Import,
-              checked = prefs.floatingBottomBar,
-              onCheckedChange = onFloating,
-          )
-        }
-        // COUI 主题的底栏与卡片不使用液态玻璃，这个开关在该主题下没有意义，直接隐藏。
-        if (!isSrxThemeCoui()) {
+        // 官方示例的 "Enable Blur Effect"：只在设备支持 RuntimeShader 时出现。
+        // 关闭后顶栏 / 底栏 / 弹窗都不再录制背景，全部回落为不透明表面；
+        // 顶栏样式与底栏样式里的「模糊 / 渐进模糊」保持可选，重新打开后立刻生效。
+        if (isRuntimeShaderSupported()) {
           item {
             CompactSwitchRow(
-                title = "液态玻璃",
-                icon = MiuixIcons.Glass.Info,
-                checked = prefs.liquidGlass,
-                onCheckedChange = onLiquid,
+                title = "模糊效果",
+                icon = SrxIcons.PaperTexture,
+                checked = prefs.blurEffect,
+                onCheckedChange = onBlurEffect,
             )
           }
         }
+        // 先顶栏再底栏：和页面上其它「从上到下」的阅读顺序一致。
+        item { TopBarStyleRow(style = prefs.topBarStyle, onSelect = onTopBarStyle) }
+        item { BottomBarStyleRow(style = prefs.bottomBarStyle, onSelect = onBottomBarStyle) }
         item {
-          CompactSwitchRow(
-              title = "材质模糊",
-              icon = MiuixIcons.Glass.File,
-              checked = prefs.blurEffect,
-              onCheckedChange = onBlurEffect,
+          ActionRow(
+              title = "刷新桌面图标",
+              icon = SrxIcons.Refresh,
+              // 重建桌面会让当前桌面短暂闪烁/黑一下，先弹确认再执行（此前点一下就直接重建）。
+              onClick = { showRefreshIconConfirm = true },
               showDivider = false,
           )
         }
@@ -271,6 +273,21 @@ internal fun ThemeSettingsScreen(
         showPageScaleEditor = false
       },
   )
+  // 刷新桌面图标要先确认：部分桌面会黑屏/闪一下，属于"能看见副作用"的操作。
+  // 用项目通用的 SrxConfirmDialog（与 MainActivity 里几处确认弹窗同一套 44dp 按钮布局），
+  // 不再手写 CenteredDialog + 两个 GlassTextButton。
+  SrxConfirmDialog(
+      show = showRefreshIconConfirm,
+      title = "刷新桌面图标",
+      summary = "将请求桌面重新加载图标缓存。部分系统桌面会短暂闪一下，已打开的文件夹可能收起。",
+      onDismiss = { showRefreshIconConfirm = false },
+      onConfirm = {
+        showRefreshIconConfirm = false
+        // 与页面配色同源：把"当前该有的底色"一并传下去，先写 overlay 再重建桌面。
+        SrxThemeOverlay.requestLauncherRefresh(context, iconTile)
+      },
+      confirmText = "刷新",
+  )
 }
 
 @SuppressLint("ConfigurationScreenWidthHeight")
@@ -284,7 +301,7 @@ internal fun ThemePreview(prefs: UiPreferences, modifier: Modifier = Modifier) {
       configuration.screenWidthDp.toFloat() / configuration.screenHeightDp.coerceAtLeast(1)
   val frameShape = RoundedCornerShape(20.dp)
   val rowShape = RoundedCornerShape(12.dp)
-  val glassSurface = colors.surface.copy(alpha = if (prefs.blurEffect) 0.58f else 0.92f)
+  val glassSurface = colors.surface.copy(alpha = 0.58f)
   val hairline = colors.onSurface.copy(alpha = 0.08f)
   Box(modifier = modifier, contentAlignment = Alignment.Center) {
     Box(
@@ -339,43 +356,66 @@ internal fun ThemePreview(prefs: UiPreferences, modifier: Modifier = Modifier) {
             }
           }
         }
-        BottomBarMock(prefs = prefs, glassSurface = glassSurface, hairline = hairline)
+        BottomBarMock(
+            style = prefs.bottomBarStyle,
+            glassSurface = glassSurface,
+            hairline = hairline,
+        )
       }
     }
   }
 }
 
-/** 底栏预览：悬浮态是留边距的胶囊，贴底态是全宽导航栏，与 [BottomNavigation] 的两条分支对应。 */
+/**
+ * 底栏预览：与 [BottomNavigation] 的三档一一对应——贴边全宽、玻璃胶囊、悬浮液态胶囊。
+ *
+ * 之前只看 `floatingBottomBar` 这一个历史开关，用户切了样式预览图也不动，等于预览在骗人。
+ */
 @Composable
-private fun BottomBarMock(prefs: UiPreferences, glassSurface: Color, hairline: Color) {
+private fun BottomBarMock(
+    style: BottomBarStyle,
+    glassSurface: Color,
+    hairline: Color,
+) {
   val colors = MiuixTheme.colorScheme
-  val floating = prefs.floatingBottomBar
-  val shape =
-      if (floating) {
-        RoundedCornerShape(16.dp)
-      } else {
-        RoundedCornerShape(0.dp)
+  val widthFraction =
+      when (style) {
+        BottomBarStyle.Standard -> 1f
+        BottomBarStyle.Glass -> 0.82f
+        BottomBarStyle.Liquid -> 0.72f
       }
+  val bottomPadding =
+      when (style) {
+        BottomBarStyle.Standard -> 0.dp
+        BottomBarStyle.Glass -> 8.dp
+        BottomBarStyle.Liquid -> 12.dp
+      }
+  // 贴边档是方角横条，另外两档都是胶囊。
+  val shape =
+      if (style == BottomBarStyle.Standard) RoundedCornerShape(0.dp) else RoundedCornerShape(16.dp)
   Box(
-      modifier = Modifier.fillMaxWidth().padding(bottom = if (floating) 8.dp else 0.dp),
+      modifier = Modifier.fillMaxWidth().padding(bottom = bottomPadding),
       contentAlignment = Alignment.Center,
   ) {
     Row(
         modifier =
-            (if (floating) Modifier.fillMaxWidth(0.82f) else Modifier.fillMaxWidth())
-                .height(if (floating) 34.dp else 32.dp)
+            Modifier.fillMaxWidth(widthFraction)
+                .height(32.dp)
                 .clip(shape)
                 .background(glassSurface)
                 .border(1.dp, hairline, shape)
-                .padding(horizontal = if (floating) 12.dp else 10.dp),
+                .padding(horizontal = if (style == BottomBarStyle.Standard) 10.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement =
-            if (floating) Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally)
-            else Arrangement.SpaceEvenly,
+            if (style == BottomBarStyle.Standard) {
+              Arrangement.SpaceEvenly
+            } else {
+              Arrangement.spacedBy(14.dp, Alignment.CenterHorizontally)
+            },
     ) {
       repeat(4) { index ->
         Box(
-            Modifier.size(if (floating) 8.dp else 9.dp)
+            Modifier.size(8.dp)
                 .clip(CircleShape)
                 .background(
                     if (index == 0) {
@@ -397,52 +437,75 @@ private fun PageScaleControl(
     onScaleChange: (Float) -> Unit,
 ) {
   var sliderValue by remember(scale) { mutableFloatStateOf(scale.coerceIn(0.8f, 1.1f)) }
-  Column(modifier = Modifier.fillMaxWidth()) {
-    Row(
-        modifier =
-            Modifier.fillMaxWidth()
-                .clickable(onClick = onOpenEditor)
-                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-      Column(
-          modifier = Modifier.weight(1f),
-          verticalArrangement = Arrangement.spacedBy(4.dp),
-      ) {
-        Text(
-            text = "界面缩放",
-            fontSize = 16.sp,
-            lineHeight = 20.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(
-            text = "调整页面密度，范围 80% - 110%",
-            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            fontSize = 13.sp,
-            lineHeight = 18.sp,
-        )
-      }
-      Text(
-          text = pageScalePercentLabel(sliderValue),
-          color = MiuixTheme.colorScheme.primary,
-          fontSize = 14.sp,
-          lineHeight = 18.sp,
-          fontWeight = FontWeight.Bold,
-      )
-    }
-    Slider(
-        value = sliderValue,
-        onValueChange = { sliderValue = it },
-        onValueChangeFinished = { onScaleChange(sliderValue) },
-        valueRange = 0.8f..1.1f,
-        showKeyPoints = true,
-        keyPoints = listOf(0.8f, 0.9f, 1f, 1.1f),
-        magnetThreshold = 0.01f,
-        hapticEffect = SliderDefaults.SliderHapticEffect.Step,
-        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+  // 官方容器 BasicComponent：标题/摘要/右侧值/底部动作的排版与行高都归库；
+  // 滑块本来就是官方 Slider，“点数值精确输入”只挂在右侧值上——如果把整行做成点击，
+  // 拖动滑块会被行的 clickable 抢走。
+  if (org.srx.manager.ui.theme.isSrxThemeCoui()) {
+    // COUI：整行与滑块都换成官方组件，字号走 SrxCouiType，和上下其它行同一把尺子。
+    val scheme = io.github.suqi8.coui.kmp.theme.COUITheme.colorScheme
+    io.github.suqi8.coui.kmp.basic.BasicComponent(
+        title = "界面缩放",
+        startAction = { SettingsRowIcon(SrxIcons.FitToScreen) },
+        endActions = {
+          Text(
+              text = pageScalePercentLabel(sliderValue),
+              color = scheme.labelPrimary,
+              style = org.srx.manager.ui.coui.SrxCouiType.rowValue(),
+              modifier =
+                  Modifier.clickable(onClick = onOpenEditor)
+                      .padding(horizontal = 4.dp, vertical = 6.dp),
+          )
+        },
+        bottomAction = {
+          io.github.suqi8.coui.kmp.basic.Slider(
+              value = sliderValue,
+              onValueChange = { sliderValue = it },
+              onValueChangeFinished = { onScaleChange(sliderValue) },
+              valueRange = 0.8f..1.1f,
+              showKeyPoints = true,
+              keyPoints = listOf(0.8f, 0.9f, 1f, 1.1f),
+              modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+          )
+        },
     )
+    return
   }
+  top.yukonga.miuix.kmp.basic.BasicComponent(
+      title = "界面缩放",
+      startAction = { SettingsRowIcon(SrxIcons.FitToScreen) },
+      endActions = {
+        Text(
+            text = pageScalePercentLabel(sliderValue),
+            color = MiuixTheme.colorScheme.primary,
+            fontSize = 14.sp,
+            lineHeight = 18.sp,
+            fontWeight = FontWeight.Bold,
+            modifier =
+                Modifier.clickable(onClick = onOpenEditor)
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+        )
+      },
+      insideMargin =
+          androidx.compose.foundation.layout.PaddingValues(
+              start = 16.dp,
+              end = 16.dp,
+              top = 12.dp,
+              bottom = 6.dp,
+          ),
+      bottomAction = {
+        Slider(
+            value = sliderValue,
+            onValueChange = { sliderValue = it },
+            onValueChangeFinished = { onScaleChange(sliderValue) },
+            valueRange = 0.8f..1.1f,
+            showKeyPoints = true,
+            keyPoints = listOf(0.8f, 0.9f, 1f, 1.1f),
+            magnetThreshold = 0.01f,
+            hapticEffect = SliderDefaults.SliderHapticEffect.Step,
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+        )
+      },
+  )
 }
 
 internal fun themeModeLabel(mode: UiThemeMode): String =
@@ -487,12 +550,10 @@ private fun PageScaleDialog(
       onDismiss = onDismiss,
   ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-      TextField(
+      SrxTextField(
           value = input,
           onValueChange = { value -> input = value.filter(Char::isDigit).take(3) },
           label = "缩放百分比",
-          colors = TextFieldDefaults.textFieldColors(labelColor = subtleFieldLabelColor()),
-          useLabelAsPlaceholder = true,
           singleLine = true,
           modifier = Modifier.fillMaxWidth(),
       )
@@ -527,4 +588,43 @@ private fun PageScaleDialog(
       }
     }
   }
+}
+
+/**
+ * 「底栏样式」设置行：经典（贴边）/ HyperOS 4 玻璃 / iOS 液态玻璃 三选一。
+ *
+ * 直接用官方 `GlassDropdownPreference`（miuix-glass）：行的布局、玻璃弹层材质、进出场动画 全部由库提供，不再自绘行与菜单。三档实现见
+ * `MainBars.kt`。
+ */
+@Composable
+private fun BottomBarStyleRow(
+    style: BottomBarStyle,
+    onSelect: (BottomBarStyle) -> Unit,
+) {
+  org.srx.manager.SrxDropdownRow(
+      title = "底栏样式",
+      items = listOf("经典（贴边）", "HyperOS 4 玻璃", "iOS 液态玻璃"),
+      selectedIndex = style.ordinal,
+      onSelectedIndexChange = { onSelect(BottomBarStyle.entries[it]) },
+      startAction = { SettingsRowIcon(SrxIcons.PadDevice) },
+  )
+}
+
+/**
+ * 「顶栏样式」设置行：模糊 / 渐进模糊，直接对应官方 `GlassTopAppBar(progressiveBlur)`。
+ *
+ * 材质模糊关闭时顶栏本身就不采样背景（整块实色），这两档只在开启模糊时才有区别。
+ */
+@Composable
+private fun TopBarStyleRow(
+    style: TopBarStyle,
+    onSelect: (TopBarStyle) -> Unit,
+) {
+  org.srx.manager.SrxDropdownRow(
+      title = "顶栏样式",
+      items = listOf("模糊", "渐进模糊"),
+      selectedIndex = style.ordinal,
+      onSelectedIndexChange = { onSelect(TopBarStyle.entries[it]) },
+      startAction = { SettingsRowIcon(SrxIcons.TopNavigation) },
+  )
 }

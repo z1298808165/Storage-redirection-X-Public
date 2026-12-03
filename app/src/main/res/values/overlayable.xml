@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 桌面图标的 4 个颜色：允许运行时 RRO 覆盖，用来跟随主题色 -->
+    <overlayable name="ThemeIcon">
+        <policy type="public">
+            <item type="color" name="ic_bar" />
+            <item type="color" name="ic_dot_top" />
+            <item type="color" name="ic_dot_bottom" />
+            <item type="color" name="ic_tile" />
+        </policy>
+    </overlayable>
+</resources>

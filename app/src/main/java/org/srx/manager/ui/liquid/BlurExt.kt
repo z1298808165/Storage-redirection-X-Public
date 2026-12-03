@@ -11,7 +11,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.unit.Density
-import org.srx.manager.ui.theme.isSrxBlurEffectEnabled
+import org.srx.manager.ui.theme.srxGlassSupported
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
 import top.yukonga.miuix.kmp.blur.BlurColors
@@ -19,7 +19,6 @@ import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
-import top.yukonga.miuix.kmp.material.isRenderEffectSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val SrxFixedBlurRadius = 25f
@@ -95,19 +94,9 @@ fun Modifier.liveGlassContentLayer(scene: LiveGlassBackdropScene): Modifier =
     then(if (scene.enabled) Modifier.layerBackdrop(scene.contentBackdrop) else Modifier)
 
 @Composable
-fun rememberBlurBackdrop(enabled: Boolean = isSrxBlurEffectEnabled()): LayerBackdrop? {
-  if (!enabled || !isRenderEffectSupported()) return null
-  val surface = MiuixTheme.colorScheme.surface
-  return rememberLayerBackdrop {
-    drawRect(surface)
-    drawContent()
-  }
-}
-
-@Composable
 fun BlurredBar(
     backdrop: LayerBackdrop?,
-    enabled: Boolean = isSrxBlurEffectEnabled(),
+    enabled: Boolean = srxGlassSupported(),
     content: @Composable () -> Unit,
 ) {
   Box(

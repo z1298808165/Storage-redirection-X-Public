@@ -31,8 +31,8 @@ fun srxSecondaryTextColor(): Color = LocalSrxColorScheme.current.onSurfaceVarian
 /** 本机是否支持 RenderEffect（模糊/透镜）。原先各组件各自调 isRenderEffectSupported()。 */
 @Composable fun srxGlassSupported(): Boolean = remember { isRenderEffectSupported() }
 
-/** 模糊实际生效 = 用户开关 && 设备支持。 */
-@Composable fun srxBlurActive(): Boolean = isSrxBlurEffectEnabled() && srxGlassSupported()
+/** 模糊实际生效 = 设备支持（材质模糊已无独立开关，官方语义上也只有「有没有 backdrop」一种）。 */
+@Composable fun srxBlurActive(): Boolean = srxGlassSupported()
 
 /** 液态玻璃实际生效 = 用户开关 && 设备支持。 */
 @Composable fun srxLiquidActive(): Boolean = isSrxLiquidGlassEnabled() && srxGlassSupported()
@@ -73,8 +73,9 @@ fun srxPageBackgroundColor(): Color {
     return if (isSrxDarkTheme()) lerp(lerp(surface, Color.Black, 0.18f), accent, 0.14f)
     else lerp(lerp(surface, Color.Black, 0.03f), accent, 0.07f)
   }
-  return if (isSrxDarkTheme()) lerp(surface, Color.Black, 0.22f)
-  else lerp(surface, Color.Black, 0.045f)
+  // 与官方一致：页面底 = Scaffold 默认的 containerColor = colorScheme.surface
+  // （浅色 #F7F7F7、深色纯黑），卡片 = surfaceContainer（白 / #242424）。
+  return surface
 }
 
 /** 列表行度量：Eta 两套风格的密度不同 —— COUI 更紧凑（行更矮、图标更小、字号更小）， Miuix 更宽松。布局结构完全一致，只有这些数值按风格取不同档。 */
@@ -109,4 +110,27 @@ object SrxShapes {
   val card: Dp = 24.dp
   val inner: Dp = 16.dp
   val field: Dp = 12.dp
+}
+
+/**
+ * 液态/模糊底栏的表面色。
+ *
+ * 用 `surfaceContainerHigh` 而不是 `surface`：后者是色板里色相最低的一档，换强调色几乎不变， 底栏会一直发白；卡片、搜索框这些玻璃面本来就用这一档（见
+ * `glassSurfaceColor()`）， 底栏跟它们同源才不会"整屏都变色、只有底栏不变"。
+ */
+@Composable fun srxBarSurfaceColor(): Color = LocalSrxColorScheme.current.surfaceContainerHigh
+
+/**
+ * 底栏（导航栏）底色。
+ *
+ * 浅色沿用官方 surface；深色改用**页面底色** background：官方 surface 在深色下接近纯黑，
+ * 而页面底色是带一点灰的深色，两者并排时底栏像一条"更黑的横杠"，看着格格不入。
+ *
+ * 深浅两档都从 [LocalSrxColorScheme] 取：`MiuixTheme.colorScheme` 在 COUI 分支里是另一套色板， 混着取会在 COUI 页面里拿到 Miuix
+ * 的颜色。
+ */
+@Composable
+fun srxBarColor(): Color {
+  val scheme = LocalSrxColorScheme.current
+  return if (isSrxDarkTheme()) scheme.background else scheme.surface
 }

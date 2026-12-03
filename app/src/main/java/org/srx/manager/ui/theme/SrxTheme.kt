@@ -8,32 +8,43 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.suqi8.coui.kmp.blur.layerBackdrop
 import io.github.suqi8.coui.kmp.theme.COUITheme
 import io.github.suqi8.coui.kmp.theme.darkColorScheme
 import io.github.suqi8.coui.kmp.theme.lightColorScheme
+import org.srx.manager.SrxIconPalette
+import org.srx.manager.data.TopBarStyle
 import org.srx.manager.data.UiColorSpec
 import org.srx.manager.data.UiColorStyle
 import org.srx.manager.data.UiThemeMode
 import org.srx.manager.data.UiThemeStyle
+import org.srx.manager.data.effectiveColorSpec
 import top.yukonga.miuix.kmp.theme.ColorSchemeMode
 import top.yukonga.miuix.kmp.theme.Colors as MiuixColors
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.theme.ThemeColorSpec
 import top.yukonga.miuix.kmp.theme.ThemeController
-import top.yukonga.miuix.kmp.theme.ThemePaletteStyle
 import top.yukonga.miuix.kmp.theme.lightColorScheme as miuixLightColorScheme
 
 private val LocalSrxDarkTheme = staticCompositionLocalOf { false }
 private val LocalSrxLiquidGlass = staticCompositionLocalOf { true }
-private val LocalSrxBlurEffect = staticCompositionLocalOf { true }
+private val LocalSrxTopBarStyle = staticCompositionLocalOf { TopBarStyle.Progressive }
 private val LocalSrxThemeStyle = staticCompositionLocalOf { UiThemeStyle.Miuix }
+
+/**
+ * 用户偏好里的「模糊效果」开关（官方示例的 "Enable Blur Effect"）。
+ *
+ * 只承载偏好值：能力探测（`isRuntimeShaderSupported()`）由设置页决定是否显示该开关、 由各个 backdrop
+ * 录制点决定是否真的产生模糊层，避免同一个能力判断散落成两套语义。
+ */
+val LocalSrxBlurEnabled = staticCompositionLocalOf { true }
 
 /** 是否启用动态取色：面板色需要据此决定跟随壁纸还是用 COUI 原生固定色。 */
 val LocalSrxDynamicColor = staticCompositionLocalOf { false }
@@ -59,6 +70,7 @@ fun SrxTheme(
     themeStyle: UiThemeStyle = UiThemeStyle.Miuix,
     liquidGlass: Boolean = true,
     blurEffect: Boolean = true,
+    topBarStyle: TopBarStyle = TopBarStyle.Progressive,
     content: @Composable () -> Unit,
 ) {
   val context = LocalContext.current
@@ -72,20 +84,21 @@ fun SrxTheme(
   // COUI 主题下「动态取色」这个开关是隐藏的，也不该生效：COUI 有自己的原生色板，
   // 壁纸取色会把页面底/卡片色染上壁纸色（深色下表现为页面发蓝），与 Eta 的 COUI 观感不符。
   val effectiveDynamicColor = dynamicColor && themeStyle == UiThemeStyle.Miuix
-  // 动态取色但未选强调色时，必须显式把系统壁纸色喂给 ThemeController。
-  // 传 null 会让它退回库内固定种子（偏青灰），这就是"取色成青灰"的原因。
-  val systemSeed =
-      if (effectiveDynamicColor && accentColor == 0)
-          top.yukonga.miuix.kmp.theme.platformDynamicColors(dark).primary
-      else null
-  val keyColor =
+  // 动态取色且没选强调色时必须传 null：ThemeController 在 Monet 模式下会直接走
+  // platformDynamicColors()（系统壁纸取色，等于官方示例的结果）。之前把
+  // platformDynamicColors().primary 当 keyColor 再生成一次色板，等于对同一次取色做了二次
+  // 映射，出来的色值和官方对不上（用户反馈"动态取色色值不一样"）。
+  val keyColor: Color? =
       when {
-        effectiveDynamicColor && accentColor == 0 -> systemSeed
-        effectiveDynamicColor && accentColor != 0 -> Color(accentColor)
-        else -> Color(0xFF8EA8F8)
+        !effectiveDynamicColor -> Color(0xFF8EA8F8)
+        accentColor != 0 -> Color(accentColor)
+        else -> null
       }
+  // 风格不支持 Spec2025 时按 2021 生成色板：设置页显示的也是这个收敛后的值，
+  // 否则会出现「界面显示 2021、实际按 2025 出图」。
+  val paletteSpec = effectiveColorSpec(colorStyle, colorSpec)
   val miuixController =
-      remember(dark, effectiveDynamicColor, keyColor, colorStyle, colorSpec) {
+      remember(dark, effectiveDynamicColor, keyColor, colorStyle, paletteSpec) {
         ThemeController(
             colorSchemeMode =
                 when (themeMode) {
@@ -100,23 +113,9 @@ fun SrxTheme(
                 },
             keyColor = keyColor,
             isDark = dark,
-            paletteStyle =
-                when (colorStyle) {
-                  UiColorStyle.TonalSpot -> ThemePaletteStyle.TonalSpot
-                  UiColorStyle.Neutral -> ThemePaletteStyle.Neutral
-                  UiColorStyle.Vibrant -> ThemePaletteStyle.Vibrant
-                  UiColorStyle.Expressive -> ThemePaletteStyle.Expressive
-                  UiColorStyle.Rainbow -> ThemePaletteStyle.Rainbow
-                  UiColorStyle.FruitSalad -> ThemePaletteStyle.FruitSalad
-                  UiColorStyle.Monochrome -> ThemePaletteStyle.Monochrome
-                  UiColorStyle.Fidelity -> ThemePaletteStyle.Fidelity
-                  UiColorStyle.Content -> ThemePaletteStyle.Content
-                },
-            colorSpec =
-                when (colorSpec) {
-                  UiColorSpec.Spec2021 -> ThemeColorSpec.Spec2021
-                  UiColorSpec.Spec2025 -> ThemeColorSpec.Spec2025
-                },
+            // 直接用官方枚举：色彩风格 / 色彩标准的档位与语义完全由库决定。
+            paletteStyle = colorStyle,
+            colorSpec = paletteSpec,
         )
       }
   // 唯一真值源：按用户配色偏好算出的完整色板，两个主题共享同一份。
@@ -131,6 +130,11 @@ fun SrxTheme(
     }
     val saveableHolder = LocalSrxSaveableStateHolder.current
     val contentWithState: @Composable () -> Unit = {
+      // 上报"页面当前实际用的底色"给 SrxIconPalette：退出应用时 onStop 要用它写 overlay。
+      // 必须读在这里（provider 之内）——读在 scopedContent 顶部会拿到默认浅色板，永远不变。
+      val primaryForIcon = LocalSrxColorScheme.current.primary
+      val iconTile = remember(primaryForIcon) { SrxIconPalette.tile(primaryForIcon.toArgb()) }
+      SideEffect { SrxIconPalette.reportTile(iconTile) }
       if (saveableHolder != null) {
         saveableHolder.SaveableStateProvider("srx-app") { content() }
       } else {
@@ -140,7 +144,8 @@ fun SrxTheme(
     CompositionLocalProvider(
         LocalSrxDarkTheme provides dark,
         LocalSrxLiquidGlass provides liquidGlass,
-        LocalSrxBlurEffect provides blurEffect,
+        LocalSrxBlurEnabled provides blurEffect,
+        LocalSrxTopBarStyle provides topBarStyle,
         LocalSrxThemeStyle provides themeStyle,
         LocalSrxDynamicColor provides effectiveDynamicColor,
         LocalSrxColorScheme provides seed,
@@ -198,12 +203,14 @@ fun SrxTheme(
       // 它们会拿到库默认蓝色，表现为"COUI 下这些文字还是蓝的"。
       top.yukonga.miuix.kmp.theme.MiuixTheme(colors = couiScopedColors) {
         COUITheme(colors = couiColors) {
-          // COUI 17 的材质模糊/边缘光/触摸高光统一由该 Local 控制（默认 true）。
-          // 把用户的「材质模糊」开关接进来，关闭时组件回落为不透明填充。
+          // COUI 17 用这一个 Local 统一管理「材质面板 + 阴影 + 边缘光 + 悬停/按压聚光」，
+          // 它是整套材质的总闸、不只是模糊，所以**不**跟「模糊效果」开关联动：
+          // 否则关掉模糊会连带关掉按钮按压聚光、浮动栏阴影等交互反馈。
+          // 模糊只关我们自己的 backdrop 录制（见下面的 LocalCouiBlurEnabled）。
           androidx.compose.runtime.CompositionLocalProvider(
-              io.github.suqi8.coui.kmp.effect.LocalCOUIMaterialEffectEnabled provides blurEffect,
-              // 页面 backdrop 录制与弹窗/菜单的模糊面板走项目自己的 Local；
-              // 与上面的组件材质开关共用同一个用户设置，关闭时一并回落为不透明表面。
+              io.github.suqi8.coui.kmp.effect.LocalCOUIMaterialEffectEnabled provides true,
+              // 页面 backdrop 录制、弹窗/菜单的模糊面板都走项目自己的 Local（CouiBlur.kt），
+              // 这里才是「模糊效果」开关在 COUI 主题下的落点。
               org.srx.manager.ui.coui.LocalCouiBlurEnabled provides blurEffect,
           ) {
             androidx.compose.runtime.CompositionLocalProvider(
@@ -225,7 +232,7 @@ fun SrxTheme(
                             )
                 ) {
                   androidx.compose.runtime.CompositionLocalProvider(
-                      org.srx.manager.ui.coui.LocalPageBackdrop provides pageBackdrop
+                      org.srx.manager.ui.coui.LocalPageBackdrop provides pageBackdrop,
                   ) {
                     scopedContent()
                   }
@@ -243,7 +250,10 @@ fun SrxTheme(
 
 @Composable @ReadOnlyComposable fun isSrxLiquidGlassEnabled(): Boolean = LocalSrxLiquidGlass.current
 
-@Composable @ReadOnlyComposable fun isSrxBlurEffectEnabled(): Boolean = LocalSrxBlurEffect.current
+/** 顶栏是否使用渐进模糊（官方 `GlassTopAppBar(progressiveBlur)`）。 */
+@Composable
+@ReadOnlyComposable
+fun isSrxTopBarProgressiveBlur(): Boolean = LocalSrxTopBarStyle.current == TopBarStyle.Progressive
 
 @Composable
 @ReadOnlyComposable

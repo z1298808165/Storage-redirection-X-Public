@@ -43,7 +43,8 @@ fun CouiRoundIconAction(
         onClick = onClick,
         enabled = enabled,
         material = materialOn,
-        backgroundColor = couiPanelSurface(),
+        // cardBackground 是半透明叠色，深色下按钮会透出底下的卡片；用合成后的不透明色。
+        backgroundColor = couiCardFill(),
         cornerRadius = 19.dp,
         minWidth = 38.dp,
         minHeight = 38.dp,
