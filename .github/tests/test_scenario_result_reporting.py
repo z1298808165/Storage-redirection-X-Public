@@ -2,6 +2,7 @@ import os
 import itertools
 from pathlib import Path
 import shutil
+import os
 import subprocess
 import tempfile
 import unittest
@@ -141,7 +142,26 @@ adb_su() {
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "encoding.ps1"
                 path.write_text(script, encoding="utf-8")
-                result = subprocess.run([PWSH, "-NoProfile", "-File", str(path)], capture_output=True, timeout=20)
+                # 夹具只验证编码覆盖，不应依赖宿主机是否装了 adb：脚本前缀里有
+                # Get-Command adb -ErrorAction Stop，CI 的 quality job 没有 adb，
+                # 只有装了 platform-tools 的本机才过。这里造一个空壳 adb 放进 PATH。
+                stub_dir = Path(directory) / "bin"
+                stub_dir.mkdir()
+                if os.name == "nt":
+                    stub = stub_dir / "adb.cmd"
+                    stub.write_text("@echo off\r\n", encoding="ascii")
+                else:
+                    stub = stub_dir / "adb"
+                    stub.write_text("#!/bin/sh\n", encoding="ascii")
+                    stub.chmod(0o755)
+                env = dict(os.environ)
+                env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
+                result = subprocess.run(
+                    [PWSH, "-NoProfile", "-File", str(path)],
+                    capture_output=True,
+                    timeout=20,
+                    env=env,
+                )
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertIn("测试原始记录", result.stdout.decode("utf-8"))
 

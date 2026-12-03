@@ -51,13 +51,13 @@ MediaProvider 的 hook 就绪记录按 PID 分开保存，并同时核对 boot i
 
 存储故障现场 `storage-bad-state-*.txt` 在其他存储探针之前采集 MediaProvider 原生线程栈，单个进程最多等待 6 秒；采集失败仍继续保留其他诊断。CI 与 Release 的 Android 15/16 测试工件包含这份现场。
 
-公开仓库 PR、CI Build 和 Release workflow 会强制执行测试流门禁。CI/Release 会先构建一次 x86_64 测试模块 zip 和测试 APK，再把 Android 15/16/17 模拟器组成并行矩阵运行，每个 Android 版本各自执行完整 scenario 1-44。Android 17（API 37.0）已经并入同一测试矩阵，不再是独立 job；`Test-flow required gate` 统一校验三个平台，任一失败都会拦住 CI 资产发布与正式 Release。CI/Release 只有在全部测试流场景通过后才会继续发布 CI 资产、更新 `update.json` 或创建正式 Release。测试流失败时保留 GitHub Actions 失败记录、日志和已上传的排障 artifact，由后续提交修复。
+公开仓库 PR、CI Build 和 Release workflow 会强制执行测试流门禁。CI/Release 会先构建一次 x86_64 测试模块 zip 和测试 APK，再把 Android 15/16/17 模拟器组成并行矩阵运行，每个 Android 版本各自执行完整 scenario 1-45。Android 17（API 37.0）已经并入同一测试矩阵，不再是独立 job；`Test-flow required gate` 统一校验三个平台，任一失败都会拦住 CI 资产发布与正式 Release。CI/Release 只有在全部测试流场景通过后才会继续发布 CI 资产、更新 `update.json` 或创建正式 Release。测试流失败时保留 GitHub Actions 失败记录、日志和已上传的排障 artifact，由后续提交修复。
 
 完整设备侧通过标准是：
 
 - `basic/all` 通过。
 - native Rust 单元测试与 ZN 回调夹具通过，输出 `ZN_FIXTURE_SUMMARY` 且 `failed=0`。
-- 当前模块跑完 scenario 1-44。场景脚本不按 FUSE 支持能力跳过场景，后端按各场景配置选择，实际后端由运行时日志和 mountinfo 记录。
+- 当前模块跑完 scenario 1-45。场景脚本不按 FUSE 支持能力跳过场景，后端按各场景配置选择，实际后端由运行时日志和 mountinfo 记录。
 - 脚本最后输出 `ALL_SCENARIOS_PASSED`。
 - PowerShell 入口在应用停止后确认进程退出及旧独占 FUSE 子进程回收；死进程的状态账本由 daemon 按五分钟节流异步清理，不以账本文件立即消失作为退出判据。
 - 本地完整回归退出前执行白名单清理，恢复原全局配置和测试 APP 配置，并重启 MediaProvider；CI/Release 使用临时模拟器，设置 `SRT_SKIP_FINAL_CLEANUP=1` 跳过最终清理。重启按进程名解析 pid 后逐个终止，不按命令行匹配（后者会命中执行该命令的 shell 自身，收尾步骤固定以 `exit=143` 失败，2026-11-29 实测）；清理任一步非零都会输出 `FAIL [cleanup]` 并让整轮返回非零。
@@ -177,14 +177,15 @@ Remove-Item Env:SRT_SCENARIOS
 | 变量或参数 | 用途 |
 | --- | --- |
 | `-SkipBasicAll` | 跳过 `basic/all`，只跑场景脚本。 |
-| `-Scenarios 9,17` / `SRT_SCENARIOS=9,17` | 只跑指定场景，范围为 1-44。 |
-| `SRT_SCENARIOS=all` | 按当前场景清单执行全部场景；当前等价于 1-44。与其它场景号混用会报错。不设置时默认也是全场景。 |
+| `-Scenarios 9,17` / `SRT_SCENARIOS=9,17` | 只跑指定场景，范围为 1-45。 |
+| `SRT_SCENARIOS=all` | 按当前场景清单执行全部场景；当前等价于 1-45。与其它场景号混用会报错。不设置时默认也是全场景。 |
 | `SRT_VERSION_SCENARIO_EXCLUDE=39` | 版本级场景排除：从已确定的范围里剔除指定场景（默认仍是全场景）。它是剔除而不是替换，因此不会收窄 `SRT_SCENARIOS` 或 dispatch 输入的范围；仅用于某个版本确实无法验证的场景，当前矩阵未使用。 |
 | `-FreshAppPerCase` / `SRT_FRESH_APP_PER_CASE=1` | 每个服务用例前都冷启动测试 APP，这是默认行为，用于避免跨用例进程状态污染。需要调试复用进程时可设 `SRT_FRESH_APP_PER_CASE=0`；scenario 29 会临时保持同一进程以验证配置热更新。 |
 | `SRT_FAIL_FAST=1` | 某个场景失败后立即停止当前 Android 测试 job。CI/Release 默认开启，便于尽快暴露首个失败点。 |
 | `SRT_SCENARIO_TIMEOUT_SECONDS=300` | 设置单个场景超时秒数。CI/Release 默认 300 秒，本地默认 600 秒。 |
 | `SRT_SKIP_FINAL_CLEANUP=1` | 跳过脚本退出前的最终白名单清理。仅用于 CI/Release 临时模拟器；本地复用设备时通常不要开启。 |
 | `SRT_FILE_MONITOR_ENABLED=1` | 调试非监控场景时也开启全局文件监控；正式回归通常保持默认。 |
+| `SRT_STEP_TIMING=1` | 按阶段（`transition` / `fixtures` / `restart` / `case` / `finalize`）打印每个场景的耗时毫秒数，只用于定位时间花在哪里，不改变任何判据与等待逻辑。仅 PowerShell 入口支持。 |
 | `SRT_RESULT_POLL_MS`、`SRT_APP_LAUNCH_SETTLE_MS`、`SRT_SERVICE_CASE_SETTLE_MS`、`SRT_MOUNT_CONFIRM_TIMEOUT_MS` | 调整结果轮询、启动缓冲、用例间缓冲和等待 mount 日志的时间。 |
 
 ### 超时预算（四层嵌套）
@@ -203,7 +204,7 @@ Remove-Item Env:SRT_SCENARIOS
 - 场景数按场景清单条目数取，**不能**数字面 token：全量时 `SRT_SCENARIOS` 的值是 `all`，按 token 数只能算出 1，看门狗会被压到 990 秒而把全量跑腰斩。
 - 步骤级与 job 级由 `prepare` 的 `Resolve scenario scope` 步骤按同一次范围产出，CI 与 Release 共用同一份解析脚本，所以场景数增长时两边一起自适应，不必手工同步数字。
 - 步骤预算在基础设置与场景看门狗之外预留 3 分钟；模拟器启动也占用步骤预算，单独的 `emulator-boot-timeout`（A15/A16 1500 秒、A17 1800 秒）不扩大步骤预算。
-- 嵌套关系在约 209 个场景时失效（step 已触顶 345 分钟，看门狗仍在按 1.5n 增长）。当前 44 个场景远未到边界，但场景加到 200 个之前必须把矩阵拆成多个 test-flow job 分片，而不是继续抬高上限。
+- 嵌套关系在约 209 个场景时失效（step 已触顶 345 分钟，看门狗仍在按 1.5n 增长）。当前 45 个场景远未到边界，但场景加到 200 个之前必须把矩阵拆成多个 test-flow job 分片，而不是继续抬高上限。
 
 ### 场景范围的触发条件
 
@@ -211,7 +212,7 @@ Remove-Item Env:SRT_SCENARIOS
 
 | 触发入口 | 写法 | 实际范围 |
 | --- | --- | --- |
-| 默认（push、未传参） | — | 全场景 1-44 |
+| 默认（push、未传参） | — | 全场景 1-45 |
 | 手动触发 workflow | `workflow_dispatch` 的 `scenarios` 输入：`29`、`29,34`、`all` | 指定场景；`all` 表示全量 |
 | 提交信息标记 | 标题或正文写「单场景 29」「单场景 29,34」 | 只跑指定场景 |
 | 本地运行 | `SRT_SCENARIOS=29`（sh）或 `-Scenarios 29`（PowerShell） | 同上 |
@@ -239,9 +240,9 @@ SRT_SCENARIOS=24 bash .github/tests/run-storage-redirect-scenarios.sh
 ```
 
 - 一次验证只选一种入口，禁止「带标记推送 + 手动派发」同时进行；出现两轮 run 时先确认事件来源，不要用取消第二轮掩盖范围错误。
-- 窄场景验证不产生可发布资产（`publish_ci=false`），不能作为发布门禁通过的依据；合并或发布前必须有一次全量 1-44 通过记录。
+- 窄场景验证不产生可发布资产（`publish_ci=false`），不能作为发布门禁通过的依据；合并或发布前必须有一次全量 1-45 通过记录。
 
-CI/Release 在 Android 15/16/17 x86_64 模拟器上各自执行完整场景 1-44，无版本级排除项；任一版本失败即取消其余版本，单个版本内按场景顺序快速失败。测试流全部通过后才发布资产。
+CI/Release 在 Android 15/16/17 x86_64 模拟器上各自执行完整场景 1-45，无版本级排除项；任一版本失败即取消其余版本，单个版本内按场景顺序快速失败。测试流全部通过后才发布资产。
 
 CI/Release 统一由 KernelSU-AVD 打 ramdisk 补丁，使用 ksud 依次安装 Zygisk Next 与 SRX，root shell 走 `su 0 sh -c`（`ADB_ROOT_MODE=su0`）。Zygisk Next 与 KernelSU 在恢复缓存前查询 GitHub 最新稳定版，按版本和上游 SHA-256 选择缓存；缓存和下载文件均校验摘要与归档内容，校验通过后才交给安装器。
 
@@ -302,6 +303,9 @@ Android 17（API 37.0）有三处执行环境差异：
 | 42 | 在沙盒、真实路径放行、映射和前缀相邻路径验证文件与目录变更、打开描述符、权限及链接边界，并检查物理落点与零穿透。 |
 | 43 | 存储视图根的条目集合必须与系统视图逐项一致：根级不出现 MediaProvider 内部目录（`.transforms`、`.picker_transcoded`）与模块探针残留，readdir 不返回 `.`/`..`，名字级的对照点目录仍可见，深层同名目录仍可见；配置变更触发 reconcile 后内容保持不变。 |
 | 44 | 监视接管链路：应用没有任何配置、只开文件监视，冷启动停在系统视图；改「另一个应用」的规则触发 reconcile 后它被接入模块视图，此时根条目集合仍须与系统视图逐项一致（无内部目录、无点条目、单层挂载）。接管后还会在应用私有树里造一次覆盖挂载（源目录 bind 到 `/data/media/<user>/Android/data/<包名>/files/SrtOverlayBacked`，等价系统把下载暂存目录 bind 到 `.siexternal`），该目录经可见路径 `/storage/emulated/<user>/...` 的模块视图必须与 init 侧 `/data/media/<user>` 的视图逐项一致。 |
+| 45 | SQLite 边车幽灵节点：默认重定向（空规则）下经 MediaProvider 视图在 `Android/media/<包名>` 建出 `.db` 与 `-journal`，让 MP 记住这两个名字；随后**绕过视图**从后端 `/data/media/<user>/...` 删掉 `-journal`，先断言后端确实不存在（幽灵态成立，排除「删除根本没生效」的空转），再经视图同名 `O_CREAT` 必须成功且后端出现同名文件。MP 把已消失的名字记成不可创建时，模块的边车补位必须让它重新可解析（2026-12-02 XRadiant 现场：open 闸门只放行 `-shm`，`-journal` 够不到补位，只有重启 MP 才恢复）。 |
+
+场景 45 复刻「从后端删掉边车后，同名文件再也建不出来」的现场。配置刻意用默认重定向的空规则：自有 `Android/media/<包名>` 走系统 MP FUSE 视图，MP 的节点簿记才会卷入，这与业务映射规则无关。步骤是先把 `.db` 与 `-journal` 建在视图侧让 MP 记住名字，再直接删后端文件；删完必须**先**断言后端不存在——只断言「重建成功」无法区分「幽灵态根本没建立」。重建成功后还要回查后端落点，并同时清理视图与后端两份夹具：视图侧删除在 FUSE 会话失效时会静默失败，清理不干净会让下一轮的幽灵态判成未建立，因此清理失败单独归因，不能伪装成产品缺陷。
 
 场景 44 复刻「没开重定向的应用在别人改规则后突然看见内部目录」的现场。它与场景 43 互补而不是重复：43 的应用**有配置**（通配放行整根），启动即被模块会话接管；44 的应用**没有任何配置**，应用侧只在 `should_redirect` 时为真才发挂载请求，因此冷启动一定停在系统视图，接管发生在 daemon 因**别的应用**规则变化而做全量 reconcile 的那一刻——这正是 MT 的现象链。断言先用 `st_dev` 锁定基线（必须仍等于系统视图，否则说明上一轮会话没清干净、断言会失去意义），再用一份与目标应用无关的配置（`com.srx.test.monitor.trigger.json`）触发 reconcile，随后复用 43 的逐项一致性断言；结束时删除触发器配置。接管后追加一条覆盖挂载断言：在应用私有树里把源目录 bind 到 `/data/media/<user>/Android/data/<包名>/files/SrtOverlayBacked`（形状等价 HyperOS 每次下载把 `/data/apk-tmp/<pkg>/download` bind 到 `/data/media/<user>/Android/data/<pkg>/files/.siexternal`），要求经可见路径 `/storage/emulated/<user>/...` 读到的模块视图与 init 侧 `/data/media/<user>` 的视图逐项一致。bind 必须**建在 `/data/media/<user>` 写法上**：覆盖挂载表按该写法登记挂载点，建在 `/storage/emulated/<user>` 上只会遮蔽那个 FUSE 挂载自己的视图，f2fs 侧与覆盖表都看不到，断言就退化成验证不了改写。bind 还必须**在接入之后**才建——宿主会话的数据面是 `/data/media/<user>` 的非递归 bind 锚点，建会话那一刻定型，事后新增的覆盖挂载只能靠后端路径改写补偿；这条断言就是该补偿链的回归护栏（2026-11-17 真机：改写用的查询串丢了 `<user>` 段，覆盖表恒不命中，商店校验读不到刚下载的包，安装不发起）。
 
@@ -313,7 +317,7 @@ Android 17（API 37.0）有三处执行环境差异：
 
 服务用例以 `OBSERVED [...] app_status=PASS/FAIL` 保留 APP 的实际结果和错误细节，并将原始文本保存在产物目录的 `scenario-*-result.txt` 中。`PASS/FAIL [...] assertion=app_result` 表示该项 APP 结果是否符合断言；由调用方继续校验的结果先输出 `PENDING`。链接操作完成全部路由、对照和物理断言后，才输出 `PASS [file_symlink_boundary]` / `PASS [file_link_boundary]`，并以 `outcome=created` 或 `outcome=denied` 区分实际创建与拒绝边界通过；后者不代表验证过成功创建。`PASS/FAIL [scenario] id=N` 是整个场景的最终判定，错误、超时、残留或对照不符均不得通过。最终清理失败会输出 `FAIL [cleanup]` 并返回非零退出码；PowerShell 入口仅在场景和清理全部成功后输出 `ALL_SCENARIOS_PASSED`。
 
-PowerShell 入口固定使用 UTF-8 输出，重定向到文件时不依赖宿主控制台代码页。场景 40 的 shell 执行者探针经同一 FUSE 可见路径删除、重建目录，避免直删后端留下正目录项缓存；判定同时检查命令退出码、真实落点与沙箱落点，缺少真实目录不会被描述为已经路由到沙箱。
+PowerShell 入口固定使用 UTF-8 输出，重定向到文件时不依赖宿主控制台代码页。设备命令跑在一条持久 `adb shell` 会话里（单条命令约 3 ms，一次性 `adb shell` 约 90 ms），会话退出时自动重建；shell 入口仍逐条调用 adb，只用于 CI/Linux。场景 40 的 shell 执行者探针经同一 FUSE 可见路径删除、重建目录，避免直删后端留下正目录项缓存；判定同时检查命令退出码、真实落点与沙箱落点，缺少真实目录不会被描述为已经路由到沙箱。
 
 APP 将消息和元数据中的控制字符转义为 `\uXXXX`，避免诊断内容伪造结果行；每份结果以 `__SRT_RESULT_END__=N` 记录条数，随后以 `__SRT_RESULT_TOKEN__` 回传本次调用的 `result_token`，并在写入临时文件后原子重命名发布。采集器只接受严格晚于本次标记文件、调用令牌与用例标识匹配、条数相符且没有重复或额外行的完整结果；`all` 正常执行时必须包含全部 25 个独立用例，任一失败均使聚合断言失败。服务启动或聚合执行异常产生的单条 `FAIL [all]` 直接判失败，不等待超时；单条 `PASS [all]` 和混入聚合结果的致命错误记录均不接受。更新采集器时必须同步安装测试 APP。
 

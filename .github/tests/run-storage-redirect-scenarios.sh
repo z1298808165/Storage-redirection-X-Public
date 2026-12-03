@@ -547,6 +547,11 @@ apply_config() {
       # 之前把沙盒根删掉，让模块按原生语义重建它，再验证系统代写链路。
       write_config '{"users":{"0":{"enabled":true}}}'
       ;;
+    45)
+      # 与场景 41 同一条默认重定向（空规则）：自有 Android/media/<包名> 目录走系统 MP
+      # FUSE 视图。本场景验证的是边车名字被绕过视图删除后能否重新创建，与业务规则无关。
+      write_config '{"users":{"0":{"enabled":true}}}'
+      ;;
     3)
       write_config '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe":"Download/Test"}}}}'
       ;;
@@ -770,6 +775,7 @@ scenario_title() {
     42) echo "文件变更生命周期：沙盒、放行、映射与前缀相邻路径的变更、元数据和链接语义" ;;
     43) echo "存储视图根条目集合与系统视图逐项一致：根级隐藏 MediaProvider 内部目录且不返回点条目" ;;
     44) echo "监视接管：未配置规则的应用在他人规则变更后被接入模块视图，其根条目集合仍与系统视图逐项一致" ;;
+    45) echo "SQLite 边车幽灵节点：-journal 名字被绕过视图删除后仍可重新创建，无需重启 MediaProvider" ;;
   esac
 }
 
@@ -1020,7 +1026,7 @@ prune_version_scenario_excludes() {
         return 1
         ;;
     esac
-    if [ "$item" -lt 1 ] || [ "$item" -gt 44 ]; then
+    if [ "$item" -lt 1 ] || [ "$item" -gt 45 ]; then
       echo "invalid exclude scenario: $item" >&2
       return 1
     fi
@@ -1056,7 +1062,7 @@ build_scenario_list() {
     local normalized="${SRT_SCENARIOS//,/ }"
     normalized="${normalized//;/ }"
     if [ "$(printf '%s' "$normalized" | awk '{$1=$1; print}')" = "all" ]; then
-      scenarios=($(seq 1 44))
+      scenarios=($(seq 1 45))
     else
       local scenario
       for scenario in $normalized; do
@@ -1066,7 +1072,7 @@ build_scenario_list() {
             return 1
             ;;
         esac
-        if [ "$scenario" -lt 1 ] || [ "$scenario" -gt 44 ]; then
+        if [ "$scenario" -lt 1 ] || [ "$scenario" -gt 45 ]; then
           echo "invalid scenario: $scenario" >&2
           return 1
         fi
@@ -1074,7 +1080,7 @@ build_scenario_list() {
       done
     fi
   else
-    scenarios=($(seq 1 44))
+    scenarios=($(seq 1 45))
   fi
 
   prune_version_scenario_excludes || return 1
@@ -5214,6 +5220,52 @@ run_sandbox_root_metadata_scenario() {
     check_private_tree_native_metadata "${label}-post-write"
 }
 
+# 场景 45：SQLite 边车幽灵节点。
+#
+# 判据：`Android/media/<包名>/` 下的边车名字被**绕过 MediaProvider 视图**删除后，
+# 同名 `O_CREAT` 仍必须成功。2026-12-02 XRadiant 真机现场：MP 的节点簿记还占着该名字、
+# 后端文件却已不存在，于是 create 一律 ENOENT，只有重启 MP 才恢复。模块的边车补位
+# 必须在 MP 处理该名字时把它重新变得可解析。
+#
+# 反向判据：删除后先断言后端确实不存在（证明幽灵态已建立），再断言 create 成功——
+# 只断言后者无法排除「删除根本没生效」这种空转。
+run_sqlite_sidecar_ghost_scenario() {
+  local scenario="$1"
+  local label="scenario-${scenario}"
+  local rel="Android/media/${APP_ID}/SrtSidecarGhost"
+  local view_root="${REAL_ROOT}/${rel}"
+  local ghost_backend_dir="${BACKEND_ROOT}/${rel}"
+  local db_name="srt_sidecar_ghost.db"
+  local sidecar="${db_name}-journal"
+
+  # 视图侧与后端侧都清：上一轮残留下来的同名文件会让「幽灵态」根本建不起来。
+  adb_su "rm -rf '${view_root}' '${ghost_backend_dir}'" >/dev/null
+
+  # 1. 经 MP 视图建库与边车：让 MP 的节点簿记记住这两个名字。
+  adb_su "mkdir -p '${view_root}' && : > '${view_root}/${db_name}' && : > '${view_root}/${sidecar}'" || return 1
+  check_file_exists "${label}-sidecar-created" "${view_root}/${sidecar}" || return 1
+
+  # 2. 绕过视图删掉后端边车：MP 簿记不动，后端名字消失。
+  adb_su "rm -f '${ghost_backend_dir}/${sidecar}'" || return 1
+  if adb_su "test -e '${ghost_backend_dir}/${sidecar}'"; then
+    echo "ghost_state_not_established label=${label} path=${ghost_backend_dir}/${sidecar}" >&2
+    return 1
+  fi
+  echo "  - ${label} ghost-state-established"
+
+  # 3. 再建同名边车：必须成功，且后端出现同名文件。
+  if ! adb_su ": > '${view_root}/${sidecar}'"; then
+    echo "sidecar_recreate_failed label=${label} path=${view_root}/${sidecar}" >&2
+    echo "  幽灵节点未被治愈：检查 is_sqlite_sidecar_path 是否覆盖 journal" >&2
+    return 1
+  fi
+  check_file_exists "${label}-sidecar-recreated" "${ghost_backend_dir}/${sidecar}" || return 1
+
+  # 4. 收尾：清夹具，避免跨场景残留（视图删 + 后端兜底）。
+  adb_su "rm -rf '${view_root}' '${ghost_backend_dir}'" >/dev/null
+  return 0
+}
+
 # 场景 43：存储视图根的条目集合必须与系统视图逐项一致。
 #
 # 覆盖两条曾经失守、且都属于「视图根上提后口径没跟上」的回归：
@@ -5759,6 +5811,10 @@ run_scenario() {
       echo "step 5/7: 验证监视接管后视图根条目集合仍与系统视图逐项一致"
       run_monitor_capture_root_view_scenario "$scenario"
       ;;
+    45)
+      echo "step 5/7: 验证 SQLite 边车名字被绕过视图删除后仍可重新创建"
+      run_sqlite_sidecar_ghost_scenario "$scenario"
+      ;;
     23)
       echo "step 5/7: 执行未启用重定向普通应用与系统代写文件监视记录验证"
       local status=0
@@ -5978,6 +6034,7 @@ export DL_OWNER_REQUEST_REL DL_OWNER_MAPPED_REL DL_OWNER_PROBE_FILE DL_OWNER_REQ
 export -f set_download_test_network
 export -f wait_download_provider_ready
 export -f run_file_mutation_lifecycle_scenario
+export -f run_sqlite_sidecar_ghost_scenario
 export -f run_file_link_control
 export -f run_file_mutation_metadata_scenario
 export UID_ATTRIB_REL UID_ATTRIB_PROBE_REL

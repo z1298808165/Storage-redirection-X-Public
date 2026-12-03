@@ -10,8 +10,18 @@ $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
 
+# adb 客户端每次启动约 150ms（Windows 进程创建 + server 握手），全场景上千次调用就是
+# 十几分钟纯往返，是本脚本的主要成本。这里做三件不改判据的事，把单次开销压到最低：
+# 1) 固定 adb 绝对路径：`& adb` 每次都要按 PATH 重新解析命令；
+# 2) 关闭 mDNS 服务发现：客户端默认会做 mDNS 扫描，实测单次耗时降约 10%；
+# 3) 预热 server：避免第一条命令额外付 700ms 级冷启动。
+$env:ADB_MDNS_OPENSCREEN = "0"
+$env:ADB_MDNS = "0"
+$script:AdbPath = (Get-Command adb -ErrorAction Stop).Source
+& $script:AdbPath start-server 2>$null | Out-Null
+
 if ([string]::IsNullOrWhiteSpace($Serial)) {
-    $devices = @(& adb devices | Select-Object -Skip 1 | Where-Object { $_ -match "`tdevice" })
+    $devices = @(& $script:AdbPath devices | Select-Object -Skip 1 | Where-Object { $_ -match "`tdevice" })
     if ($devices.Count -eq 1) {
         $Serial = ($devices[0] -split "\s+")[0]
     } else {
@@ -27,6 +37,8 @@ $ReadOnlyOwnerConfig = "/data/adb/modules/storage.redirect.x/config/apps/com.and
 # 这里借用跨应用只读夹具的包，但两份载荷都是 enabled:false，不会给它建立挂载。
 $MonitorTriggerConfig = "/data/adb/modules/storage.redirect.x/config/apps/com.android.settings.json"
 $GlobalConfig = "/data/adb/modules/storage.redirect.x/config/global.json"
+# 全局配置缓存：每场景只读一次设备端文件（见 Test-FileMonitorEnabledForScenario）。
+$script:FileMonitorEnabledCache = $null
 $LogPath = "/data/adb/modules/storage.redirect.x/logs/running.log"
 $FileMonitorLogPath = "/data/adb/modules/storage.redirect.x/logs/file_monitor.log"
 $MountStateDir = "/data/adb/modules/storage.redirect.x/tmp/mount_state"
@@ -44,6 +56,11 @@ if ($env:SRT_ARTIFACT_DIR) {
 New-Item -ItemType Directory -Path $script:ArtifactDir -Force | Out-Null
 $script:CreatedMediaResults = (New-Item -ItemType File -Path (Join-Path $script:ArtifactDir ("created-media." + [guid]::NewGuid().ToString("N")))).FullName
 $script:TestAppPidCommand = Get-Content -Raw -LiteralPath "$PSScriptRoot/test-app-pid.sh"
+# 两个设备端轮询脚本：整段内容只编码一次，之后每次调用只付一次 adb 往返（详见各自注释）。
+$script:ViewAttachProbeEncoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
+        (Get-Content -Raw -LiteralPath "$PSScriptRoot/view-attach-probe.sh").Replace("`r", "")))
+$script:WaitMonitorLogEncoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(
+        (Get-Content -Raw -LiteralPath "$PSScriptRoot/wait-monitor-log.sh").Replace("`r", "")))
 $PrivateRoot = "$RealRoot/Android/data/$AppId/sdcard"
 $BackendRoot = "/data/media/0"
 $BackendPrivateRoot = "$BackendRoot/Android/data/$AppId/sdcard"
@@ -222,16 +239,150 @@ $script:ServiceCaseSettleMilliseconds = if ($env:SRT_SERVICE_CASE_SETTLE_MS -mat
 $script:FileMonitorEnabled = $env:SRT_FILE_MONITOR_ENABLED -match '^(1|true|TRUE|yes|YES)$'
 $script:FailFast = $env:SRT_FAIL_FAST -match '^(1|true|TRUE|yes|YES)$'
 
+# 持久 adb shell 会话：整轮场景共用一条连接，单命令实测 3ms；一次性 adb 每次要付
+# 约 90–150ms 的 Windows 进程创建 + server 握手，全场景上千次调用就是十几分钟纯开销。
+# 协议：`<命令> ; echo "__SRX_END_<token>:$?"`，读到该标记即该命令结束；超时或断流后
+# 会话状态不可信（残留标记会让后续输出错位），直接销毁重建。二进制/一次性通道
+# （push、pull、exec-out、logcat 跟随）仍走进程调用。
+# 设 SRT_ONESHOT_ADB=1 可整体退回一次性调用，用于排查会话层自身的问题。
+$script:UsePersistentAdb = -not ($env:SRT_ONESHOT_ADB -match '^(1|true|TRUE|yes|YES)$')
+$script:AdbSessionProcess = $null
+
+function Start-AdbSessionProcess {
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $script:AdbPath
+    foreach ($argument in @("-s", $Serial, "shell")) { [void]$startInfo.ArgumentList.Add($argument) }
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    # 必须显式钉成 UTF-8：StandardInput 默认跟随系统 ANSI（简中 Windows 是 GBK），
+    # 含中文的命令会以 GBK 字节写进设备端，遇到非法 UTF-8 序列会让设备侧的 Rust 进程
+    # （su/ksud）在 env::args() 上 panic —— 表现为命令凭空失败、场景 result_timeout。
+    # 一次性 adb 走参数通道（adb 内部转 UTF-8）没有这个问题，所以只在会话层复现。
+    $startInfo.StandardInputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $startInfo.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    # 不重定向 stderr：没人读的重定向管道会被写满并卡死子进程，而 stderr 里都是诊断文本，
+    # 继承父进程句柄即可在控制台看到，不参与解析。
+    $startInfo.RedirectStandardError = $false
+    $process = [System.Diagnostics.Process]::new()
+    $process.StartInfo = $startInfo
+    [void]$process.Start()
+    return $process
+}
+
+function Stop-AdbSessionProcess {
+    if (-not $script:AdbSessionProcess) { return }
+    try { $script:AdbSessionProcess.StandardInput.Close() } catch {}
+    try { if (-not $script:AdbSessionProcess.HasExited) { $script:AdbSessionProcess.Kill($true) } } catch {}
+    try { $script:AdbSessionProcess.Dispose() } catch {}
+    $script:AdbSessionProcess = $null
+}
+
+function Join-ShellArguments {
+    param([string[]]$Arguments)
+    ($Arguments | ForEach-Object {
+            if ($_ -match "[\s'`"]") { "'" + ($_ -replace "'", "'\''") + "'" } else { $_ }
+        }) -join " "
+}
+
+function Invoke-AdbShellLine {
+    # 在持久会话里执行一条命令，返回 ExitCode 与合并后的输出（不含标记行）。
+    # 超时默认 30 秒：绝大多数命令在 1 秒内返回，超时基本意味着会话已被上一条命令
+    # 搞坏（未闭合引号让远端 shell 把后续内容当成同一条继续等）。此时立刻销毁连接，
+    # 让下一条命令在新会话里重来，避免整轮卡住。
+    param([string]$Command, [int]$TimeoutMs = 30000)
+
+    if ([string]::IsNullOrWhiteSpace($Command)) { return [pscustomobject]@{ Timeout = $false; ExitCode = 0; Output = "" } }
+    if ($Command -match "[`r`n]") {
+        # 多行脚本用 base64 包成一行，协议保持不变；设备端解码的开销远小于一次 adb 进程启动。
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($Command -replace "`r", "")))
+        $Command = "printf %s $encoded | base64 -d | sh"
+    }
+
+    $partialOutput = ""
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        if (-not $script:AdbSessionProcess -or $script:AdbSessionProcess.HasExited) {
+            $script:AdbSessionProcess = Start-AdbSessionProcess
+        }
+        $token = [guid]::NewGuid().ToString("N")
+        $endMarker = "__SRX_END_$token"
+        try {
+            $script:AdbSessionProcess.StandardInput.WriteLine("$Command ; echo `"$endMarker`:`$?`"")
+            $script:AdbSessionProcess.StandardInput.Flush()
+        } catch {
+            Stop-AdbSessionProcess
+            continue
+        }
+        $lines = [System.Collections.Generic.List[string]]::new()
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        $timedOut = $false
+        while ($true) {
+            $remaining = $TimeoutMs - [int]$watch.ElapsedMilliseconds
+            if ($remaining -le 0) { $timedOut = $true; break }
+            $readTask = $script:AdbSessionProcess.StandardOutput.ReadLineAsync()
+            if (-not $readTask.Wait($remaining)) { $timedOut = $true; break }
+            $line = $readTask.Result
+            if ($null -eq $line) {
+                # 会话被对端关掉（adb server 重建、设备重连）：重建后重试一次。
+                Stop-AdbSessionProcess
+                $timedOut = $true
+                break
+            }
+            # 标记可能不在行首：命令输出不以换行结尾时（例如 printf %s 写出的 global.json），
+            # `cat file ; echo MARKER` 会把标记黏在最后一行末尾。只认行首会等满 30 秒超时并把
+            # 整段输出丢掉，表现为「配置明明是 true，断言却读到空串」。这里按行内位置识别，
+            # 并把标记前的有效内容收进输出，不改协议、不额外插入空行。
+            $markerIndex = $line.IndexOf($endMarker, [StringComparison]::Ordinal)
+            if ($markerIndex -ge 0) {
+                if ($markerIndex -gt 0) { $lines.Add($line.Substring(0, $markerIndex)) }
+                $tail = $line.Substring($markerIndex + $endMarker.Length)
+                $code = 0
+                [void][int]::TryParse($tail.TrimStart(':', ' ').Trim(), [ref]$code)
+                return [pscustomobject]@{
+                    Timeout  = $false
+                    ExitCode = $code
+                    Output   = (($lines -join "`n") -replace "`r", "")
+                }
+            }
+            $lines.Add($line)
+        }
+        # 超时或断流：会话里可能还挂着半条命令，标记会错位，销毁换新连接。
+        Stop-AdbSessionProcess
+        $partialOutput = ($lines -join "`n") -replace "`r", ""
+    }
+    Write-Warning "adb 会话命令超时（已重建连接）：$Command"
+    # 超时一律返回**空**输出：半截输出一旦被调用方当成结果解析（例如按行数做断言），
+    # 会变成离现场很远的误判。部分输出只作诊断打印，不进入返回值。
+    if (-not [string]::IsNullOrWhiteSpace($partialOutput)) {
+        $preview = if ($partialOutput.Length -gt 500) { $partialOutput.Substring(0, 500) + "..." } else { $partialOutput }
+        Write-Warning "超时前的部分输出（仅诊断，不参与解析）：$preview"
+    }
+    return [pscustomobject]@{ Timeout = $true; ExitCode = 124; Output = "" }
+}
+
 function Invoke-Adb {
     param([string[]]$Arguments)
-    & adb -s $Serial @Arguments | ForEach-Object { $_ -replace "`r", "" }
+
+    if ($script:UsePersistentAdb -and $Arguments.Count -ge 2 -and $Arguments[0] -eq "shell") {
+        # 两种既有形态：整串命令（两个元素）与命令 + 参数（多个元素）。
+        $command = if ($Arguments.Count -eq 2) { $Arguments[1] } else { Join-ShellArguments $Arguments[1..($Arguments.Count - 1)] }
+        $result = Invoke-AdbShellLine -Command $command
+        $global:LASTEXITCODE = $result.ExitCode
+        # 超时不再 throw：与一次性 adb 的行为保持一致（命令失败、输出为空、退出码非 0），
+        # 由调用方的断言去暴露，而不是让整轮脚本在这里中止。
+        if ([string]::IsNullOrEmpty($result.Output)) { return @() }
+        return @($result.Output -split "`n")
+    }
+
+    & $script:AdbPath -s $Serial @Arguments | ForEach-Object { $_ -replace "`r", "" }
 }
 
 function Invoke-AdbWithTimeout {
     param([string[]]$Arguments, [int]$TimeoutSeconds)
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = (Get-Command adb -ErrorAction Stop).Source
+    $startInfo.FileName = $script:AdbPath
     $startInfo.UseShellExecute = $false
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
@@ -280,17 +431,28 @@ function Get-DeviceSuCommand {
 }
 
 function Invoke-Su {
-    param([string]$Command)
+    param([string]$Command, [int]$TimeoutMs = 30000)
     $normalized = $Command.Replace("`r", "")
     $escaped = $normalized.Replace("'", "'\''")
-    & adb -s $Serial shell "$script:SuCommand '$escaped'" | ForEach-Object { $_ -replace "`r", "" }
+    if ($script:UsePersistentAdb) {
+        $result = Invoke-AdbShellLine -Command "$script:SuCommand '$escaped'" -TimeoutMs $TimeoutMs
+        $global:LASTEXITCODE = $result.ExitCode
+        if ([string]::IsNullOrEmpty($result.Output)) { return @() }
+        return @($result.Output -split "`n")
+    }
+    & $script:AdbPath -s $Serial shell "$script:SuCommand '$escaped'" | ForEach-Object { $_ -replace "`r", "" }
 }
 
 function Test-Su {
     param([string]$Command)
     $normalized = $Command.Replace("`r", "")
     $escaped = $normalized.Replace("'", "'\''")
-    & adb -s $Serial shell "$script:SuCommand '$escaped'" | Out-Null
+    if ($script:UsePersistentAdb) {
+        $result = Invoke-AdbShellLine -Command "$script:SuCommand '$escaped'"
+        $global:LASTEXITCODE = $result.ExitCode
+        return (-not $result.Timeout -and $result.ExitCode -eq 0)
+    }
+    & $script:AdbPath -s $Serial shell "$script:SuCommand '$escaped'" | Out-Null
     $LASTEXITCODE -eq 0
 }
 
@@ -298,7 +460,11 @@ function Grant-TestAppStoragePermissions {
     $helper = Get-Content -LiteralPath (Join-Path $PSScriptRoot "grant-storage-test-permissions.sh") -Raw
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($helper.Replace("`r", "")))
     $escapedAppId = $AppId.Replace("'", "'\''")
-    Invoke-Adb @("shell", "printf '%s' '$encoded' | base64 -d | sh -s -- '$escapedAppId'") | Write-Host
+    # 必须走 su：`pm grant`/`cmd appops set` 需要 GRANT_RUNTIME_PERMISSIONS，而 adb shell
+    # 只有 shell 身份。部分 ROM（HyperOS 16 实测）连 MANAGE_EXTERNAL_STORAGE 都不给 shell
+    # 代授，直接以 shell 运行会抛 SecurityException 让整轮场景在准备阶段中止。
+    $command = "printf %s $encoded | base64 -d | sh -s -- $escapedAppId"
+    Invoke-Adb @("shell", "$script:SuCommand '$command'") | Write-Host
     if ($LASTEXITCODE -ne 0) { throw "测试应用存储权限准备失败：$AppId" }
 }
 
@@ -390,6 +556,7 @@ function Clear-ProviderSandboxConfig {
 
 function Write-GlobalConfig {
     param([string]$Json)
+    # 读缓存由 Write-EncodedConfig 统一失效（所有写入路径都经过它），这里不重复处理。
     Write-DeviceConfig $Json $GlobalConfig
 }
 
@@ -424,6 +591,9 @@ function Get-ConfigBackup {
 
 function Write-EncodedConfig {
     param([string]$Path, [string]$Encoded)
+    # 全局配置的派生缓存必须在**所有**写入路径上失效，不能只挂在 Write-GlobalConfig：
+    # Restore-ConfigBackup 直接调本函数（或 rm -f）恢复现场，绕过上层封装。
+    if ($Path -ceq $GlobalConfig) { $script:FileMonitorEnabledCache = $null }
     $parent = $Path.Substring(0, $Path.LastIndexOf('/'))
     # 只有解码和权限设置均成功时才替换当前配置，临时名不参与 .json 配置枚举。
     $command = 'mkdir -p ''{0}'' && tmp=$(mktemp ''{1}.XXXXXX'') || exit 1; trap ''rm -f "$tmp"'' EXIT; printf %s ''{2}'' | base64 -d > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" ''{1}''' -f $parent, $Path, $Encoded
@@ -433,6 +603,8 @@ function Write-EncodedConfig {
 
 function Restore-ConfigBackup {
     param([string]$Path, [string]$Snapshot)
+    # 文件被删也等于配置变了：缓存要一起失效（见 Write-EncodedConfig 上的说明）。
+    if ($Path -ceq $GlobalConfig) { $script:FileMonitorEnabledCache = $null }
     if ($Snapshot -ceq 'absent') {
         Invoke-Su "rm -f '$Path'" | Out-Null
     } else {
@@ -469,10 +641,14 @@ function Restore-DeviceExecutionState {
     Invoke-Adb @("shell", "am", "set-inactive", $AppId, $script:OriginalAppInactive.ToString().ToLowerInvariant()) | Out-Null
     $ok = ($LASTEXITCODE -eq 0) -and $ok
     if ([string]::IsNullOrWhiteSpace($script:OriginalStayOnWhilePluggedIn) -or $script:OriginalStayOnWhilePluggedIn -eq "null") {
-        Invoke-Adb @("shell", "settings", "delete", "global", "stay_on_while_plugged_in") | Out-Null
+        $stayOnCommand = "settings delete global stay_on_while_plugged_in"
     } else {
-        Invoke-Adb @("shell", "settings", "put", "global", "stay_on_while_plugged_in", $script:OriginalStayOnWhilePluggedIn) | Out-Null
+        $stayOnCommand = "settings put global stay_on_while_plugged_in $script:OriginalStayOnWhilePluggedIn"
     }
+    # `settings put/delete global` 需要 WRITE_SECURE_SETTINGS，adb shell（uid 2000）在
+    # HyperOS 16 上没有该权限，会抛 SecurityException 让整轮场景以「设备执行状态恢复失败」
+    # 收尾。与授予测试权限同一口径：一律走 su。
+    Invoke-Adb @("shell", "$script:SuCommand '$stayOnCommand'") | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not $ok) { throw "设备执行状态恢复失败" }
 }
 
@@ -502,20 +678,20 @@ function Remove-ExcludedScenarios {
 function Get-ScenarioList {
     $requested = New-Object System.Collections.Generic.List[int]
     foreach ($scenario in $Scenarios) {
-        if ($scenario -lt 1 -or $scenario -gt 44) { throw "无效场景：$scenario" }
+        if ($scenario -lt 1 -or $scenario -gt 45) { throw "无效场景：$scenario" }
         $requested.Add($scenario) | Out-Null
     }
     if ($requested.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($env:SRT_SCENARIOS)) {
         $parts = @($env:SRT_SCENARIOS -split "[,\s;]+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         if ($parts.Count -eq 1 -and $parts[0] -eq "all") {
-            return @(Remove-ExcludedScenarios -ScenarioList @(1..44))
+            return @(Remove-ExcludedScenarios -ScenarioList @(1..45))
         }
         if ($parts -contains "all") {
             throw "all 选择器不能与其它场景号混用"
         }
         foreach ($part in $parts) {
             $scenario = [int]$part
-            if ($scenario -lt 1 -or $scenario -gt 44) { throw "无效场景：$scenario" }
+            if ($scenario -lt 1 -or $scenario -gt 45) { throw "无效场景：$scenario" }
             $requested.Add($scenario) | Out-Null
         }
     }
@@ -524,11 +700,14 @@ function Get-ScenarioList {
     }
 
     # 默认范围与显式 all 使用同一完整范围，避免手写清单漏掉新增场景。
-    @(Remove-ExcludedScenarios -ScenarioList @(1..44))
+    @(Remove-ExcludedScenarios -ScenarioList @(1..45))
 }
 
 function Apply-ScenarioConfig {
     param([int]$Scenario)
+    # 场景边界无条件失效一次：除了脚本自己写配置，模块/应用也可能改 global.json，
+    # 只在写入点失效不足以防外部改动，而每场景重读一次仍保留了「每场景只读一次」的收益。
+    $script:FileMonitorEnabledCache = $null
     Set-BackendConfig -Mode "auto"
     Clear-CrossAppReadOnlyConfig
     Clear-ProviderSandboxConfig
@@ -648,6 +827,12 @@ function Apply-ScenarioConfig {
             Invoke-Su "rm -f '$Config'" | Out-Null
             Write-MonitorTriggerConfig
         }
+        45 {
+            # 与场景 41 同一条默认重定向（空规则）：自有 Android/media/<包名> 目录走
+            # 系统 MP FUSE 视图。本场景验证的是「边车名字被绕过视图删除后能否重新创建」，
+            # 与业务规则无关，所以不能再加任何 allowed/mapping。
+            Write-DeviceConfig '{"users":{"0":{"enabled":true}}}'
+        }
         default { throw "未知场景 $Scenario" }
     }
 }
@@ -705,7 +890,9 @@ done
 exit 1
 "@
 
-    $lines = @(Invoke-Su $command)
+    # 这段脚本自带 deadline（由调用方的 TimeoutSeconds 决定，默认 75 秒），会话层超时必须
+    # 比它长，否则会被当成「卡死的会话」提前杀掉，表现为用例无结果。
+    $lines = @(Invoke-Su $command -TimeoutMs (($TimeoutSeconds + 30) * 1000))
     if ($LASTEXITCODE -ne 0) {
         return [pscustomobject]@{ Found = $false; Path = ""; Text = "" }
     }
@@ -1289,7 +1476,7 @@ function Test-MediaProviderQueryReady {
     param([string]$Uri)
 
     $output = @(
-        & adb -s $Serial shell content query --uri $Uri --projection _id --where "_id=-1" 2>&1
+        & $script:AdbPath -s $Serial shell content query --uri $Uri --projection _id --where "_id=-1" 2>&1
     )
     $text = ($output -join "`n")
     if ($LASTEXITCODE -ne 0) {
@@ -1309,7 +1496,7 @@ function Wait-MediaProviderReady {
     param([string]$Label, [int]$TimeoutSeconds = 120)
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $sdk = (& adb -s $Serial shell getprop ro.build.version.sdk 2>$null | Out-String).Trim()
+    $sdk = (& $script:AdbPath -s $Serial shell getprop ro.build.version.sdk 2>$null | Out-String).Trim()
     $uris = @("content://media/external_primary/file")
     if ([string]::IsNullOrEmpty($sdk) -or [int]$sdk -lt 37) {
         $uris += @(
@@ -1342,12 +1529,12 @@ function Wait-MediaProviderReady {
 
 function Get-MediaProviderPid {
     $command = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "media-provider-pid.sh")
-    $output = (& adb -s $Serial shell $command) -join "`n"
+    $output = (& $script:AdbPath -s $Serial shell $command) -join "`n"
     if ($LASTEXITCODE -eq 0 -and $output.Trim() -match '^[1-9][0-9]*$') { $output.Trim() } else { "" }
 }
 
 function Test-MediaProviderIsLazy {
-    $sdk = (& adb -s $Serial shell getprop ro.build.version.sdk 2>$null | Out-String).Trim()
+    $sdk = (& $script:AdbPath -s $Serial shell getprop ro.build.version.sdk 2>$null | Out-String).Trim()
     return -not [string]::IsNullOrEmpty($sdk) -and [int]$sdk -ge 37
 }
 
@@ -1394,7 +1581,7 @@ function Wait-MediaProviderHookReady {
                 Write-Host "media_provider_hook_ready label=$Label pid=$mediaPid source=install-state"
                 return $true
             }
-            $hookLines = @(& adb -s $Serial logcat -d --pid $mediaPid -s SRX:I 2>$null) |
+            $hookLines = @(& $script:AdbPath -s $Serial logcat -d --pid $mediaPid -s SRX:I 2>$null) |
                 Select-String -SimpleMatch "java hook open ok"
             if ($hookLines.Count -gt 0) {
                 Write-Host "media_provider_hook_ready label=$Label pid=$mediaPid source=logcat"
@@ -1410,7 +1597,7 @@ function Wait-MediaProviderHookReady {
     if ($mediaPid) {
         @(Invoke-Su "grep -E 'storage.redirect.x/zygisk|libsrx_core' '/proc/$mediaPid/maps' 2>/dev/null || true") |
             ForEach-Object { Write-Host "media_provider_module_map: $_" }
-        @(& adb -s $Serial logcat -d --pid $mediaPid -s SRX:V StorageRedirect:V 2>$null) |
+        @(& $script:AdbPath -s $Serial logcat -d --pid $mediaPid -s SRX:V StorageRedirect:V 2>$null) |
             Select-Object -Last 80 |
             ForEach-Object { Write-Host "media_provider_hook_logcat: $_" }
     }
@@ -1448,7 +1635,7 @@ function Restart-MediaProviderWithHookReady {
 }
 
 function Test-AppUid {
-    $uidLine = (& adb -s $Serial shell "cmd package list packages --user 0 -U '$AppId' 2>/dev/null | sed -n 's/.* uid://p' | head -1" |
+    $uidLine = (& $script:AdbPath -s $Serial shell "cmd package list packages --user 0 -U '$AppId' 2>/dev/null | sed -n 's/.* uid://p' | head -1" |
         ForEach-Object { $_ -replace "`r", "" } | Select-Object -First 1)
     if ($null -eq $uidLine) { "" } else { $uidLine.Trim() }
 }
@@ -1686,15 +1873,23 @@ function Test-FileMonitorWatchCapacityLimited {
 
 function Test-FileMonitorEnabledForScenario {
     param([string]$Scenario, [string]$Label)
-    $configText = (@(Invoke-Su "cat '$GlobalConfig' 2>/dev/null || true") -join "`n").Trim()
-    $fileMonitorEnabled = $false
-    if ($configText) {
-        try {
-            $fileMonitorEnabled = [bool](($configText | ConvertFrom-Json).file_monitor_enabled)
-        } catch {
-            $fileMonitorEnabled = $configText -match '"file_monitor_enabled"\s*:\s*true'
+    # 同一场景内全局配置不会变（只有 Write-GlobalConfig 会改它），而每个监视断言前都要问
+    # 一次：场景 26 有 7 个断言，之前就是 7 次 cat global.json。设备在场景切换时正忙
+    # reconcile，这些短命令会排队到超时，一次 30 秒。缓存后每场景只读一次。
+    if ($null -eq $script:FileMonitorEnabledCache) {
+        $configText = (@(Invoke-Su "cat '$GlobalConfig' 2>/dev/null || true") -join "`n").Trim()
+        $fileMonitorEnabled = $false
+        if ($configText) {
+            try {
+                $fileMonitorEnabled = [bool](($configText | ConvertFrom-Json).file_monitor_enabled)
+            } catch {
+                $fileMonitorEnabled = $configText -match '"file_monitor_enabled"\s*:\s*true'
+            }
         }
+        $script:FileMonitorEnabledCache = [pscustomobject]@{ Enabled = $fileMonitorEnabled; Text = $configText }
     }
+    $configText = $script:FileMonitorEnabledCache.Text
+    $fileMonitorEnabled = $script:FileMonitorEnabledCache.Enabled
     if ($fileMonitorEnabled) {
         return $true
     }
@@ -1730,26 +1925,14 @@ function Wait-FileMonitorLogLine {
         [switch]$AllowCapacityLimitedInotifyMiss
     )
 
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    while ((Get-Date) -lt $deadline) {
-        $lines = @(
-            Invoke-Su "grep -F -- '$FileName' '$FileMonitorLogPath' 2>/dev/null || true"
-        )
-        foreach ($line in $lines) {
-            if ($Expected -eq "success" -and $line -notmatch "ret=-1" -and $line -notmatch "op=close_write") {
-                Write-Host "  - monitor_log_found $Scenario/$Label file=$FileName expected=$Expected"
-                return $true
-            }
-            if ($Expected -eq "write" -and ($line -match "op=open:write" -or $line -match "op_filter=open:write" -or $line -match "op=write") -and $line -notmatch "ret=-1") {
-                Write-Host "  - monitor_log_found $Scenario/$Label file=$FileName expected=$Expected"
-                return $true
-            }
-            if ($Expected -eq "failure" -and $line -match "ret=-1" -and $line -match "deny_reason=read_only_rule") {
-                Write-Host "  - monitor_log_found $Scenario/$Label file=$FileName expected=$Expected"
-                return $true
-            }
-        }
-        Start-Sleep -Milliseconds 200
+    # 轮询下沉到设备端：整个等待窗口只付一次 adb 往返。原实现每 200ms 从 Windows 侧
+    # 经 su 全文件 grep 一次，30 秒窗口约 150 次进程启动（每次约 150ms），单个等待点
+    # 就要二十多秒。匹配规则（success/write/failure 三类）与超时语义保持不变。
+    $raw = @(Invoke-Su "printf %s $script:WaitMonitorLogEncoded | base64 -d | sh -s -- '$FileName' '$Expected' $TimeoutSeconds '$FileMonitorLogPath'") -join "`n"
+    $verdict = ($raw -split "`n" | Where-Object { $_ -match '^(FOUND\||TIMEOUT|BAD_EXPECT)' } | Select-Object -First 1)
+    if ($verdict -and $verdict.StartsWith("FOUND|", [StringComparison]::Ordinal)) {
+        Write-Host "  - monitor_log_found $Scenario/$Label file=$FileName expected=$Expected"
+        return $true
     }
     if ($AllowCapacityLimitedInotifyMiss -and (Test-FileMonitorWatchCapacityLimited)) {
         Write-Warning "已跳过监视日志 $Scenario/$Label file=$FileName expected=$Expected reason=watch-capacity-limited"
@@ -2104,6 +2287,21 @@ function Invoke-MediaStoreMonitorScenario {
     $ok = (Invoke-FileMonitorMediaStoreDeniedCase $Scenario "media-read-only-denied" "Download/SrtMonitorLocked" $MonitorLockedRoot) -and $ok
     $ok = (Invoke-FileMonitorMediaStoreSuccessCase $Scenario "media-read-only-excluded-create" "Download/SrtMonitorLocked/Writable" $MonitorWritableRoot $PrivateMonitorWritableRoot) -and $ok
     $ok
+}
+
+function Get-ViewAttachProbe {
+    # 一次 adb 往返取「主进程 pid / 系统视图 st_dev / 该进程命名空间内 st_dev / 轮询轮数」。
+    # -TimeoutSeconds 大于 0 时由设备端轮询到接管或超时，整个窗口只付一次往返；
+    # 原实现每轮 3 条 adb（取 pid、stat、nsenter stat），60 秒窗口上百次进程启动。
+    param([int]$TimeoutSeconds = 0)
+    $output = @(Invoke-Su "printf %s $script:ViewAttachProbeEncoded | base64 -d | sh -s -- '$AppId' '$RealRoot' $TimeoutSeconds") -join ""
+    $parts = $output.Trim().Split('|')
+    [pscustomobject]@{
+        Pid     = if ($parts.Count -ge 1) { $parts[0].Trim() } else { "" }
+        SysDev  = if ($parts.Count -ge 2) { $parts[1].Trim() } else { "" }
+        AppDev  = if ($parts.Count -ge 3) { $parts[2].Trim() } else { "" }
+        Elapsed = if ($parts.Count -ge 4) { $parts[3].Trim() } else { "" }
+    }
 }
 
 function Get-AppPid {
@@ -2508,6 +2706,7 @@ function Get-ScenarioTitle {
         42 { "file mutation, metadata and symlink semantics across sandbox, allow, mapping and prefix sibling" }
         43 { "storage root listing matches system view entry by entry; mediaprovider internal dirs hidden and no dot entries" }
         44 { "monitor-captured app: after another app's rule change the app is attached to the module view and its root listing still matches the system view" }
+        45 { "sqlite sidecar ghost node: journal name stays creatable after backend-only removal without restarting MediaProvider" }
     }
 }
 
@@ -2771,7 +2970,7 @@ function Invoke-CaptureScenario2MediastoreHookDiag {
 
     $lines.Add("===srx_logcat_for_media_provider===")
     if ($mpPid) {
-        $logcatOut = & adb -s $Serial logcat -d --pid $mpPid -s "SRX:V" 2>$null |
+        $logcatOut = & $script:AdbPath -s $Serial logcat -d --pid $mpPid -s "SRX:V" 2>$null |
             Select-Object -Last 200
         $lines.AddRange([string[]]@($logcatOut | Where-Object { $null -ne $_ }))
     } else {
@@ -4146,22 +4345,14 @@ function Assert-StorageRootViewParity {
 
     # 应用侧接管是异步的：等这个进程的视图根切成模块会话（st_dev 与系统视图不同），
     # 不按日志等。等不到就是缺陷本身——未接管时两侧条目天然一致，断言会空转。
-    $deadline = (Get-Date).AddSeconds(60)
-    $appDev = ""
-    $sysDev = ""
-    $appPid = ""
-    while ($true) {
-        $appPid = Get-AppPid
-        $sysDev = ((Invoke-Adb @("shell", "stat -c %d '$RealRoot' 2>/dev/null")) -join "").Trim()
-        if (-not [string]::IsNullOrWhiteSpace($appPid) -and -not [string]::IsNullOrWhiteSpace($sysDev)) {
-            $appDev = ((Invoke-Su "nsenter -t $appPid -m -- stat -c %d '$RealRoot' 2>/dev/null") -join "").Trim()
-            if (-not [string]::IsNullOrWhiteSpace($appDev) -and $appDev -ne $sysDev) { break }
-        }
-        if ((Get-Date) -ge $deadline) {
-            $script:Failures.Add("$Label module view not attached app_dev=$appDev sys_dev=$sysDev")
-            return $false
-        }
-        Start-Sleep -Seconds 1
+    # 轮询下沉到设备端（一次 adb，最多 60 秒），判据与逐轮 PowerShell 轮询等价。
+    $probe = Get-ViewAttachProbe -TimeoutSeconds 60
+    $appPid = $probe.Pid
+    $sysDev = $probe.SysDev
+    $appDev = $probe.AppDev
+    if ([string]::IsNullOrWhiteSpace($sysDev) -or [string]::IsNullOrWhiteSpace($appDev) -or $appDev -eq $sysDev) {
+        $script:Failures.Add("$Label module view not attached app_dev=$appDev sys_dev=$sysDev")
+        return $false
     }
     $appList = @(Invoke-Su "nsenter -t $appPid -m -- ls -a '$RealRoot'" | Where-Object { $_ -ne "" })
     $appStatus = $LASTEXITCODE
@@ -4454,6 +4645,66 @@ function Invoke-SandboxRootMetadataScenario {
     $ok
 }
 
+function Invoke-SqliteSidecarGhostScenario {
+    param([int]$Scenario)
+    # 判据：`Android/media/<包名>/` 下的 SQLite 边车名字被**绕过 MediaProvider 视图**删除后，
+    # 同名 `O_CREAT` 仍必须成功。这是 2026-12-02 XRadiant 真机现场的直接复刻：MP 的节点
+    # 簿记还占着该名字、后端文件却已不存在，于是 create 一律 ENOENT，只有重启 MP 才恢复。
+    # 模块的边车补位必须在 MP 处理该名字时把它重新变得可解析。
+    #
+    # 反向判据：删除后先断言后端确实不存在（证明幽灵态已建立），再断言 create 成功——
+    # 只断言后者无法排除「删除根本没生效」这种空转。
+    $label = "scenario-$Scenario"
+    $rel = "Android/media/$AppId/SrtSidecarGhost"
+    $viewRoot = "$RealRoot/$rel"
+    # 注意：PowerShell 变量名不区分大小写，这里不能叫 $backendRoot——那会覆盖脚本级的
+    # $BackendRoot（/data/media/0），把路径拼两次并污染后续所有场景。
+    $ghostBackendDir = "$BackendRoot/$rel"
+    $dbName = "srt_sidecar_ghost.db"
+    $sidecarName = "$dbName-journal"
+
+    # 视图侧与后端侧都清：上一轮残留下来的同名文件会让「幽灵态」根本建不起来。
+    # 视图侧删除在 FUSE 会话失效时会静默失败（实测遇到过 Transport endpoint is not
+    # connected），所以清完必须复查后端：清理本身失败要单独报出来，不能让它伪装成
+    # 「幽灵态未建立」这种缺陷结论。
+    Invoke-Su "rm -rf '$viewRoot' '$ghostBackendDir'" | Out-Null
+    if (Test-Su "test -e '$ghostBackendDir'") {
+        $script:Failures.Add("$label/fixture-cleanup-failed path=$ghostBackendDir")
+        Write-Host "  - $label fixture-cleanup-failed 上一轮残留未清掉，本轮判据不可信"
+        return $false
+    }
+
+    # 1. 经 MP 视图建库与边车：让 MP 的节点簿记记住这两个名字。
+    $ok = (Test-Su "mkdir -p '$viewRoot' && : > '$viewRoot/$dbName' && : > '$viewRoot/$sidecarName'")
+    $ok = (Require-File $label "sidecar-created-view" "$viewRoot/$sidecarName") -and $ok
+
+    # 2. 绕过视图删掉后端边车：MP 簿记不动，后端名字消失。
+    $ok = (Test-Su "rm -f '$ghostBackendDir/$sidecarName'") -and $ok
+    if (Test-Su "test -e '$ghostBackendDir/$sidecarName'") {
+        $script:Failures.Add("$label/ghost-state-not-established path=$ghostBackendDir/$sidecarName")
+        return $false
+    }
+    Write-Host "  - $label ghost-state-established path=$ghostBackendDir/$sidecarName"
+
+    # 3. 再建同名边车：必须成功，且后端出现同名文件。
+    if (-not (Test-Su ": > '$viewRoot/$sidecarName'")) {
+        $script:Failures.Add("$label/sidecar-recreate-failed path=$viewRoot/$sidecarName")
+        Write-Host "  - $label sidecar-recreate-failed 幽灵节点未被治愈：检查 is_sqlite_sidecar_path 是否覆盖 journal"
+        return $false
+    }
+    $ok = (Require-File $label "sidecar-recreated-backend" "$ghostBackendDir/$sidecarName") -and $ok
+    Write-Host "  - $label sidecar-recreated ok"
+
+    # 4. 收尾：清夹具，避免跨场景残留（视图删 + 后端兜底）。清不掉同样要报出来，
+    #    否则下一轮会因残留把「幽灵态」判成未建立，把环境污染误报成产品缺陷。
+    Invoke-Su "rm -rf '$viewRoot' '$ghostBackendDir'" | Out-Null
+    if (Test-Su "test -e '$ghostBackendDir'") {
+        $script:Failures.Add("$label/fixture-cleanup-failed path=$ghostBackendDir")
+        $ok = $false
+    }
+    $ok
+}
+
 function Add-ScenarioFailure {
     param($Scenario, [int]$FailuresBefore, [string]$ErrorMessage)
     $script:Failures.Add("$Scenario exception: $ErrorMessage")
@@ -4491,11 +4742,33 @@ function Invoke-ScenarioChecks {
     $ok
 }
 
+# 阶段计时：SRT_STEP_TIMING=1 时按阶段打印耗时（毫秒）。默认关闭，不改变任何判据与
+# 等待逻辑——它只回答问题「时间花在哪」，用于决定该优化哪个等待点，而不是替代判据。
+# 状态放在脚本级而非闭包，是为了让场景函数内部也能打点（场景 2 的 63 秒就是这么分出来的）。
+$script:StepTimingEnabled = $false
+$script:ScenarioStepWatch = $null
+$script:CurrentScenario = 0
+
+
 function Invoke-Scenario {
     param([int]$Scenario)
+    $script:StepTimingEnabled = $env:SRT_STEP_TIMING -match '^(1|true|TRUE|yes|YES)$'
+    $script:CurrentScenario = $Scenario
+    $script:ScenarioStepWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    # 打点闭包必须自包含：守卫用例会把 Invoke-Scenario 的尾部整段抽出来单独执行，
+    # 一旦它调用外部定义的函数就会报「找不到命令」，导致后续 PASS/FAIL 标记全部丢失。
+    $markStep = {
+        param([string]$Label)
+        if ($null -eq $script:ScenarioStepWatch) { return }
+        if ($script:StepTimingEnabled) {
+            Write-Host ("step_timing scenario={0} step={1} ms={2}" -f $script:CurrentScenario, $Label, $script:ScenarioStepWatch.ElapsedMilliseconds)
+        }
+        $script:ScenarioStepWatch.Restart()
+    }
     Write-Host "== scenario ${Scenario}: $(Get-ScenarioTitle $Scenario) =="
     $before = $script:Failures.Count
     $ok = Stop-AppAndWaitFuseCleanup "scenario-$Scenario/transition"
+    if ($null -ne $markStep) { & $markStep "transition" }
     if (-not $ok -and $script:FailFast) {
         throw "[SRT_FAIL_FAST_ITEM] scenario-$Scenario/transition-cleanup"
     }
@@ -4536,12 +4809,14 @@ function Invoke-Scenario {
             throw "scenario-$Scenario/fixture-residue"
         }
     }
+    if ($null -ne $markStep) { & $markStep "fixtures" }
     if ($Scenario -in @(38, 40)) {
         Write-Host "  - scenario-${Scenario}: skip test app restart"
         Wait-Storage "scenario-$Scenario" | Out-Null
     } else {
         $ok = (Restart-App "scenario-$Scenario" ($Scenario -ne 1)) -and $ok
     }
+    if ($null -ne $markStep) { & $markStep "restart" }
     $scenarioOk = switch ($Scenario) {
         8 { Invoke-RuleSandboxScenario $Scenario }
         9 { Invoke-ReadOnlyScenario $Scenario }
@@ -4578,12 +4853,15 @@ function Invoke-Scenario {
         42 { Invoke-ScenarioChecks $Scenario @({ Invoke-FileMutationLifecycleScenario $Scenario }, { Invoke-FileMutationMetadataScenario $Scenario }) }
         43 { Invoke-StorageRootViewParityScenario $Scenario }
         44 { Invoke-MonitorCaptureRootViewScenario $Scenario }
+        45 { Invoke-SqliteSidecarGhostScenario $Scenario }
         default { Invoke-StandardScenario $Scenario }
     }
     $ok = ($scenarioOk -is [bool] -and $scenarioOk) -and $ok
     Write-Host "  - scenario-$Scenario/backend-effective"
     Invoke-Su "grep -h 'backend_effective' '$LogPath' 2>/dev/null | tail -3 || true; grep -h -E 'fuse_dir_cache_(config|sample)|perf_snapshot component=fuse' '$LogPath' 2>/dev/null | tail -3 || true" | Write-Host
+    if ($null -ne $markStep) { & $markStep "case" }
     $ok = (Stop-AppAndWaitFuseCleanup "scenario-$Scenario/finalize") -and $ok
+    if ($null -ne $markStep) { & $markStep "finalize" }
     if (-not $ok -and $script:Failures.Count -eq $before) {
         $script:Failures.Add("scenario-$Scenario returned false without a detailed failure")
     }
@@ -4686,14 +4964,18 @@ try {
         Write-Host "== module log tail =="
         Invoke-Su "echo ---global.json---; cat '$GlobalConfig' 2>/dev/null || true; echo; echo ---app config---; cat '$Config' 2>/dev/null || true; echo; for log in running.log app_status.log file_monitor.log media_provider_state.log; do echo ---`$log---; tail -80 /data/adb/modules/storage.redirect.x/logs/`$log 2>/dev/null || true; done" | Write-Host
         Write-Host "== relevant logcat tail =="
-        & adb -s $Serial logcat -d -t 500 |
+        & $script:AdbPath -s $Serial logcat -d -t 500 |
             Select-String -Pattern "StorageRedirectTest|srx|StorageRedirect|FATAL EXCEPTION|AndroidRuntime|MediaProvider|ExternalStorage|fuse|Transport endpoint" |
             Select-Object -Last 160 |
             ForEach-Object { Write-Host $_.Line }
         $script:ExitCode = 1
     }
 } finally {
-    try { Invoke-TestArtifactCleanup } finally { Exit-DeviceRunLock }
+    # 顺序有讲究：产物清理与放锁都还要发 adb 命令（走同一个会话），所以会话放在最后停。
+    # 不停会留下 adb shell 子进程，直到父 PowerShell 退出才回收。
+    try { Invoke-TestArtifactCleanup } finally {
+        try { Exit-DeviceRunLock } finally { Stop-AdbSessionProcess }
+    }
 }
 
 if ($script:ExitCode -eq 0) { Write-Host "ALL_SCENARIOS_PASSED" }

@@ -60,7 +60,7 @@ CI 通过 `.github/scripts/resolve_release_scope.py` 比较基线与当前提交
 | 改动路径 | 发布构件 | 验证 |
 |---|---|---|
 | 管理器产品代码、Gradle 配置 | App | 管理器单测、测试 APK 和发布 APK |
-| `src/`、`native/`、`vendor/`、`assets/zygisk_module/`、Cargo 配置、`.github/scripts/package_module.sh` | 模块 | 模块打包与设备场景 |
+| `src/`、`native/`、`vendor/`、`assets/zygisk_module/`、`assets/ebpf/`、Cargo 配置、`.github/scripts/package_module.sh` | 模块 | 模块打包与设备场景 |
 | `java_src/` | 模块 | 设备场景与引用 Hook 代码的管理器测试 APK |
 | `app/src/test/`、`app/src/androidTest/` | 无 | 管理器单测与测试 APK |
 | `tests/`、`.github/tests/`、原生测试及场景构建脚本 | 无 | 设备测试流 |

@@ -145,6 +145,7 @@ def powershell_case_values(label: str) -> list[str]:
     return [value.strip() for value in re.split(r"[,|]", label) if value.strip()]
 
 class ScenarioConsistencyTest(unittest.TestCase):
+
     @classmethod
     def setUpClass(cls) -> None:
         manifest = json.loads(read(".github/tests/storage-redirect-scenarios.json"))
@@ -313,7 +314,11 @@ class ScenarioConsistencyTest(unittest.TestCase):
         open_source = read("src/hook/ops/open.rs")
         media = read("src/hook/media_fuse.rs")
         self.assertIn("prepare_private_owner_sqlite_sidecar", open_source)
-        self.assertIn("is_system_writer && is_sqlite_shm_sidecar_path", open_source)
+        # 闸门必须覆盖全部 SQLite 边车（-shm/-wal/-journal），不能退回只认 shm。
+        # 2026-12-02 真机：`Android/media/<包名>` 下的 `-journal` 名字被绕过 MediaProvider
+        # 视图删除后，MP 把该名字记成不可创建，同名 `O_CREAT` 恒 ENOENT，只有重启 MP 才恢复；
+        # 当时闸门只放行 shm，补位能力写了却永远够不到 journal。
+        self.assertIn("is_system_writer && paths::is_sqlite_sidecar_path", open_source)
         self.assertIn("let removed_storage = unlink_path(storage_path)", media)
         self.assertIn("let removed_backend =", media)
 
@@ -798,7 +803,13 @@ class ScenarioConsistencyTest(unittest.TestCase):
                         ps_start.index("Grant-TestAppStoragePermissions"))
         self.assertLess(ps_start.index("Grant-TestAppStoragePermissions"),
                         ps_start.index("Get-ConfigBackup"))
-        self.assertIn("try { Invoke-TestArtifactCleanup } finally { Exit-DeviceRunLock }", ps_start)
+        # 收尾顺序：产物清理 → 放锁 → 停 adb 会话。清理期间设备仍算被占用，放锁必须在
+        # 清理之后；会话最后停，因为清理与放锁都还要发 adb 命令（与 bash 侧 finish_test_run 同一语义）。
+        ps_finish = ps_start[ps_start.index("} finally {") :]
+        self.assertLess(ps_finish.index("Invoke-TestArtifactCleanup"),
+                        ps_finish.index("Exit-DeviceRunLock"))
+        self.assertLess(ps_finish.index("Exit-DeviceRunLock"),
+                        ps_finish.index("Stop-AdbSessionProcess"))
         bash_start = self.bash[self.bash.index("trap finish_test_run EXIT") :]
         self.assertLess(bash_start.index("acquire_device_run_lock"),
                         bash_start.index("/grant-storage-test-permissions.sh"))
@@ -2357,7 +2368,10 @@ class ScenarioConsistencyTest(unittest.TestCase):
         module = read("scripts/build-local-module.ps1")
         app = read("scripts/build-local-app.ps1")
         self.assertIn("function Invoke-WslCargoBuild", module)
-        self.assertIn("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=", module)
+        # 链接器环境变量已按 ABI 抽成 $LinkerEnv（arm64 / x86_64 两条链路共用同一套 WSL 构建），
+        # 断言两个 ABI 的变量名都在，而不是断言某个写死的 "NAME=" 字面量。
+        self.assertIn("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", module)
+        self.assertIn("CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER", module)
         self.assertIn('"cargo", "build"', module)
         self.assertIn('"build", "--locked"', module)
         self.assertNotIn('Invoke-Checked -FilePath "cargo"', module)

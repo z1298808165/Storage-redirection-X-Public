@@ -1,6 +1,6 @@
 <!-- quality-allow(chinese-language): 头部为居中排版 HTML 块，结构性标签与徽章为机器元素。 -->
 <div align="center">
-  <img src="assets/logo.png" width="128" alt="Storage Redirect X 标志"/>
+  <img src="assets/logo.png?v=2" width="128" alt="Storage Redirect X 标志"/>
   <!-- quality-allow(chinese-language): Storage Redirect X 为产品名，标题保留原名。 -->
   <h1>Storage Redirect X</h1>
   <p><b>一套面向 Android 的存储重定向方案 —— 让应用的存储访问回到它该在的地方。</b></p>
@@ -38,7 +38,7 @@ Storage Redirect X 是一个 Zygisk 模块，负责文件系统重定向、Media
 - **🧩 配置模板** —— 保存、复用、批量应用一整份应用配置，配置修改热重载。
 - **💾 备份还原** —— 在管理 App 中导出或还原 `.srxbak.zip` 单文件备份。
 - **🆕 新装应用自动重定向** —— 安装新应用后按模板自动完成配置。
-- **🖥 原生管理 App** —— 界面风格可在 **Miuix / COUI** 之间切换。
+- **🖥 原生管理 App** —— 界面风格可在 **Miuix / COUI** 之间切换，支持强调色与动态取色、三档底栏（经典贴边 / HyperOS 4 玻璃 / iOS 液态玻璃），应用图标与闪屏配色跟随主题。
 
 ## 🧭 两种工作模式
 
@@ -112,6 +112,7 @@ Storage Redirect X 是一个 Zygisk 模块，负责文件系统重定向、Media
 | [模块打包](docs/module-packaging.md) | 刷入包内容与结构 |
 | [存储后端架构](docs/storage-backend.md) | FUSE 优先后端选择、共享宿主维护边界与失效判别 |
 | [文件监视记录字段](docs/monitor-record-fields.md) | `file_monitor.log` 字段表、`action` 取值与意图归类 |
+| [eBPF 文件访问采集](docs/ebpf-file-monitor.md) | 文件监视的 syscall 级后端：作用、相对 inotify 的优势与已知限制 |
 | [共享宿主 FUSE 架构设计](docs/shared-fuse-daemon-architecture.md) | 共享 FUSE 会话的设计、失效窗口分析与落地边界 |
 | [上游 Hook 依赖说明](docs/upstream-hook-dependencies.md) | native hook 能力的上游依赖 |
 
@@ -478,7 +479,7 @@ SRX 内置 FUSE 兼容保护由 `global.json` 中的 `fuse_fix_enabled` 控制�
 
 #### 文件监控 `file_monitor_enabled`
 
-`file_monitor_enabled=true` 会启用文件创建监控，便于观察已启用应用和系统代写链路的文件操作、发起应用与最终落地路径。普通应用自身写入由 `srx_daemon` 通过 inotify 在进程外采集，不给普通应用安装 monitor/PLT hook；这是为了避免普通应用因 native/图形/加固运行时兼容问题出现无法打开或闪退。系统代写链路只在真实 MediaProvider/FUSE 服务端保留进程内 hook，以便识别 MediaProvider/FUSE 的真实调用方；ExternalStorageProvider、MTP 等桥接进程交由 daemon 和 MediaProvider 侧记录兜底。下载提供器是例外：它自身要做 `mkdirs` 与 `getCanonicalPath` 这类客户端判定（代写链路的父目录判定发生在它自己的进程里），因此与 MediaProvider 一样纳入系统写入进程，按调用方做进程内路径映射，不再走 companion mount。
+`file_monitor_enabled=true` 会启用文件创建监控，便于观察已启用应用和系统代写链路的文件操作、发起应用与最终落地路径。普通应用自身写入由 `srx_daemon` 在进程外采集：内核支持时由 eBPF 采集（没有目录表，还能看到监视树外的路径与 rename/delete），不支持时自动退回 inotify 目录树，两者产出的记录格式一致（`identify_method=ebpf_uid` / `source=ebpf` 可区分来源，详见 [eBPF 文件访问采集](docs/ebpf-file-monitor.md)），不给普通应用安装 monitor/PLT hook；这是为了避免普通应用因 native/图形/加固运行时兼容问题出现无法打开或闪退。系统代写链路只在真实 MediaProvider/FUSE 服务端保留进程内 hook，以便识别 MediaProvider/FUSE 的真实调用方；ExternalStorageProvider、MTP 等桥接进程交由 daemon 和 MediaProvider 侧记录兜底。下载提供器是例外：它自身要做 `mkdirs` 与 `getCanonicalPath` 这类客户端判定（代写链路的父目录判定发生在它自己的进程里），因此与 MediaProvider 一样纳入系统写入进程，按调用方做进程内路径映射，不再走 companion mount。
 
 ```json
 {
