@@ -1445,17 +1445,33 @@ function Require-OwnPrivateRestoreSource {
 }
 function Test-PublicDirectoryOwner {
     param([string]$Scenario, [string]$Label, [string]$Path)
+    # 原生语义（2026-12-04 全新 wipe-data A15 实测）：标准公共目录由 MediaProvider
+    # 首次挂卷时以自身 uid 直接建在后端（组经父目录 setgid 继承为 media_rw），
+    # 经 FUSE 的目录创建同样落在 MP uid。`1023:1023` 是模块公共归一链的结果状态，
+    # 不是原生状态；断言只锁定组不变量，uid 接受 1023（归一）或 MP uid（原生）。
+    $mpUid = ""
+    foreach ($candidate in @(
+        "/data/user/0/com.google.android.providers.media.module",
+        "/data/user/0/com.android.providers.media.module",
+        "/data/user/0/com.android.providers.media"
+    )) {
+        $uidLine = @(Invoke-Su "stat -c '%u' '$candidate' 2>/dev/null") | Select-Object -Last 1
+        if ($null -ne $uidLine -and -not [string]::IsNullOrWhiteSpace($uidLine)) {
+            $mpUid = $uidLine.Trim()
+            break
+        }
+    }
     $actual = ""
     for ($attempt = 1; $attempt -le 8; $attempt++) {
         $actualLine = @(Invoke-Su "stat -c '%u:%g' '$Path' 2>/dev/null") | Select-Object -Last 1
         $actual = if ($null -eq $actualLine) { "" } else { $actualLine.Trim() }
-        if ($actual -eq "1023:1023") {
+        if ($actual -eq "1023:1023" -or ($mpUid -and $actual -eq "${mpUid}:1023")) {
             Write-Host "  - public_owner label=$Label path=$Path owner=$actual attempt=$attempt"
             return $true
         }
         Start-Sleep -Milliseconds 250
     }
-    $script:Failures.Add("$Scenario/$Label public directory owner expected 1023:1023, got ${actual}: $Path")
+    $script:Failures.Add("$Scenario/$Label public directory owner expected 1023:1023 or ${mpUid}:1023, got ${actual}: $Path")
     @(Invoke-Su "ls -ldn '$Path' 2>/dev/null || true") | ForEach-Object { Write-Host "  owner: $_" }
     $false
 }

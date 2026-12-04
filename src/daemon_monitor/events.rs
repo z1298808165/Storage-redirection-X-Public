@@ -480,17 +480,26 @@ fn repair_public_directory_owner(display_path: &str, backend_path: &str) {
     }
 
     if st.st_uid != MEDIA_RW_UID || st.st_gid != MEDIA_RW_GID {
-        // SAFETY: c_path 在调用期间保持有效，并指向已验证的公共目录。
-        let ret = unsafe { libc::lchown(c_path.as_ptr(), MEDIA_RW_UID, MEDIA_RW_GID) };
-        if ret != 0 {
-            log::warn!(
-                "daemon public owner fix failed path={} errno={}",
-                backend_path,
-                last_errno()
-            );
-            return;
+        // 原生属主放行：标准公共目录由 MediaProvider 首次挂卷时以自身 uid 直接建在
+        // 后端，组经父目录 setgid 继承为 media_rw（2026-12-04 全新 wipe-data A15
+        // 实测 10152:1023 2770；经 FUSE 的目录创建同样落在 MP uid）。这一状态是
+        // 原生结果而非漂移，不再强制归一到 media_rw——eBPF 接管后公共归一链不
+        // 运行，回退路径必须与其语义一致，否则同一台设备在两种后端下表现分裂。
+        let native_mp_owner = st.st_gid == MEDIA_RW_GID
+            && policy::get_media_provider_uid_in_user(user_id) == st.st_uid as i32;
+        if !native_mp_owner {
+            // SAFETY: c_path 在调用期间保持有效，并指向已验证的公共目录。
+            let ret = unsafe { libc::lchown(c_path.as_ptr(), MEDIA_RW_UID, MEDIA_RW_GID) };
+            if ret != 0 {
+                log::warn!(
+                    "daemon public owner fix failed path={} errno={}",
+                    backend_path,
+                    last_errno()
+                );
+                return;
+            }
+            log::info!("daemon public owner fix path={}", backend_path);
         }
-        log::info!("daemon public owner fix path={}", backend_path);
     }
 
     let current_mode = st.st_mode & 0o7777;

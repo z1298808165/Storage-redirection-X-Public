@@ -2406,16 +2406,28 @@ require_own_private_restore_source() {
 check_public_directory_owner() {
   local label="$1"
   local path="$2"
-  local actual attempt
+  local actual attempt mp_uid candidate
+  # 原生语义（2026-12-04 全新 wipe-data A15 实测）：标准公共目录由 MediaProvider
+  # 首次挂卷时以自身 uid 直接建在后端（组经父目录 setgid 继承为 media_rw），
+  # 经 FUSE 的目录创建同样落在 MP uid。`1023:1023` 是模块公共归一链的结果状态，
+  # 不是原生状态；断言只锁定组不变量，uid 接受 1023（归一）或 MP uid（原生）。
+  mp_uid=""
+  for candidate in \
+    /data/user/0/com.google.android.providers.media.module \
+    /data/user/0/com.android.providers.media.module \
+    /data/user/0/com.android.providers.media; do
+    mp_uid="$(adb_su "stat -c '%u' '$candidate' 2>/dev/null" | tail -1)"
+    [ -n "$mp_uid" ] && break
+  done
   for attempt in 1 2 3 4 5 6 7 8; do
     actual="$(adb_su "stat -c '%u:%g' '$path' 2>/dev/null" | tail -1)"
-    if [ "$actual" = "1023:1023" ]; then
+    if [ "$actual" = "1023:1023" ] || { [ -n "$mp_uid" ] && [ "$actual" = "${mp_uid}:1023" ]; }; then
       echo "public_owner label=${label} path=${path} owner=${actual} attempt=${attempt}"
       return 0
     fi
     sleep_ms 250
   done
-  echo "public_owner_mismatch label=${label} path=${path} expected=1023:1023 actual=${actual:-missing}" >&2
+  echo "public_owner_mismatch label=${label} path=${path} expected=1023:1023|${mp_uid:-?}:1023 actual=${actual:-missing}" >&2
   adb_su "ls -ldn '$path' 2>/dev/null || true" >&2 || true
   return 1
 }

@@ -64,6 +64,25 @@ pub fn is_media_provider_package(package_name: &str) -> bool {
     is_media_provider_candidate(package_name)
 }
 
+/// MediaProvider（媒体 FUSE 服务端）在指定用户的完整 UID；未安装或未知返回 -1。
+///
+/// 原生语义（2026-12-04 全新 wipe-data A15 实测基线）：标准公共目录由 MP 首次
+/// 挂卷时以自身 uid 直接建在后端，组经父目录 setgid 继承为 media_rw；公共属主
+/// 归一链必须把这一状态视为合法结果而非漂移。
+pub fn get_media_provider_uid_in_user(user_id: i32) -> i32 {
+    for package in [
+        MEDIA_PROVIDER_GOOGLE,
+        MEDIA_PROVIDER_AOSP,
+        MEDIA_PROVIDER_LEGACY,
+    ] {
+        let uid = get_uid_for_package_in_user(package, user_id);
+        if uid >= 0 {
+            return uid;
+        }
+    }
+    -1
+}
+
 pub fn media_provider_package_aliases(package_name: &str) -> Vec<&'static str> {
     if !is_media_provider_candidate(package_name) {
         return Vec::new();

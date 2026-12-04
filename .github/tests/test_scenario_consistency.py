@@ -146,6 +146,16 @@ def powershell_case_values(label: str) -> list[str]:
 
 class ScenarioConsistencyTest(unittest.TestCase):
 
+    def test_preview_channel_never_touches_release(self) -> None:
+        ci = read(".github/workflows/ci.yml")
+        release = read(".github/workflows/release.yml")
+        self.assertIn("branches: [SRX-R, preview]", ci)
+        self.assertGreaterEqual(ci.count("github.ref_name != 'preview'"), 4)
+        self.assertIn("preview-module-v", ci)
+        self.assertIn("preview-manager-v", ci)
+        self.assertIn("tags:", release)
+        self.assertNotIn("preview", release)
+
     @classmethod
     def setUpClass(cls) -> None:
         manifest = json.loads(read(".github/tests/storage-redirect-scenarios.json"))

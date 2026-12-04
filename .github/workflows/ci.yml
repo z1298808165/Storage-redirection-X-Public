@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [SRX-R]
   push:
-    branches: [SRX-R]
+    branches: [SRX-R, preview]
   # 手动触发：只跑指定场景做单点回归（例如 scenarios=29），
   # 不必为收窄范围而临时改写 workflow 或伪造提交信息。
   workflow_dispatch:
@@ -157,7 +157,7 @@ jobs:
     needs:
       - quality
       - prepare
-    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '仅验证CI') && needs.prepare.outputs.publish_ci == 'true' && needs.prepare.outputs.release_scope != 'none'
+    if: github.event_name == 'push' && !contains(github.event.head_commit.message, '仅验证CI') && needs.prepare.outputs.publish_ci == 'true' && needs.prepare.outputs.release_scope != 'none' && github.ref_name != 'preview'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     env:
@@ -191,7 +191,7 @@ jobs:
       - quality
       - prepare
       - init-ci-release
-    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && (needs.init-ci-release.result == 'success' || needs.init-ci-release.result == 'skipped') && needs.prepare.outputs.publish_ci == 'true' && needs.prepare.outputs.module_changed == 'true'
+    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && (needs.init-ci-release.result == 'success' || needs.init-ci-release.result == 'skipped') && (needs.prepare.outputs.publish_ci == 'true' || github.ref_name == 'preview') && (needs.prepare.outputs.module_changed == 'true' || github.ref_name == 'preview')
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
@@ -363,12 +363,21 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --clobber
 
+      - name: Upload preview module artifact
+        if: github.ref_name == 'preview'
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: preview-module-v${{ needs.prepare.outputs.version }}
+          if-no-files-found: error
+          retention-days: 14
+          path: build/assets/storage.redirect.x-v${{ needs.prepare.outputs.version }}.zip
+
   app:
     needs:
       - quality
       - prepare
       - init-ci-release
-    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && (needs.init-ci-release.result == 'success' || needs.init-ci-release.result == 'skipped') && needs.prepare.outputs.validate_app == 'true'
+    if: always() && needs.quality.result == 'success' && needs.prepare.result == 'success' && (needs.init-ci-release.result == 'success' || needs.init-ci-release.result == 'skipped') && (needs.prepare.outputs.validate_app == 'true' || github.ref_name == 'preview')
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
@@ -418,13 +427,13 @@ jobs:
           fi
 
       - name: Verify manager tests and test APK
-        if: needs.prepare.outputs.publish_ci != 'true' || needs.prepare.outputs.app_changed != 'true'
+        if: (needs.prepare.outputs.publish_ci != 'true' || needs.prepare.outputs.app_changed != 'true') && github.ref_name != 'preview'
         run: |
           chmod +x ./gradlew
           ./gradlew --no-daemon --console=plain --stacktrace :app:testDebugUnitTest :app:assembleDebugAndroidTest
 
       - name: Test and build release app APK
-        if: needs.prepare.outputs.publish_ci == 'true' && needs.prepare.outputs.app_changed == 'true'
+        if: (needs.prepare.outputs.publish_ci == 'true' || github.ref_name == 'preview') && (needs.prepare.outputs.app_changed == 'true' || github.ref_name == 'preview')
         env:
           SRX_APP_SIGNING_STORE_FILE: keystore/srx-manager-release.jks
           SRX_APP_SIGNING_STORE_PASSWORD: ${{ secrets.SRX_APP_SIGNING_STORE_PASSWORD }}
@@ -470,6 +479,17 @@ jobs:
             "build/app/storage-redirect-x-manager-v${VERSION}.apk" \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
+
+      - name: Upload preview manager artifact
+        if: github.ref_name == 'preview'
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: preview-manager-v${{ needs.prepare.outputs.version }}
+          if-no-files-found: error
+          retention-days: 14
+          # shell 里的 VERSION 是按构建次数解析的（如 2.3.2-ci.13），与 prepare.outputs.version
+          # 不一定一致；用通配符拿实际拷贝出来的那个 apk。
+          path: build/app/storage-redirect-x-manager-*.apk
 
   test-flow-build:
     name: Build test-flow runtime
@@ -824,7 +844,7 @@ jobs:
           fi
 
   create-ci-release:
-    if: always() && github.event_name == 'push' && !contains(github.event.head_commit.message, '仅验证CI') && needs.prepare.result == 'success' && (needs.module.result == 'success' || needs.module.result == 'skipped') && (needs.app.result == 'success' || needs.app.result == 'skipped') && needs.test-flow-required.result == 'success' && needs.prepare.outputs.publish_ci == 'true' && needs.prepare.outputs.release_scope != 'none'
+    if: always() && github.event_name == 'push' && !contains(github.event.head_commit.message, '仅验证CI') && needs.prepare.result == 'success' && (needs.module.result == 'success' || needs.module.result == 'skipped') && (needs.app.result == 'success' || needs.app.result == 'skipped') && needs.test-flow-required.result == 'success' && needs.prepare.outputs.publish_ci == 'true' && needs.prepare.outputs.release_scope != 'none' && github.ref_name != 'preview'
     needs:
       - prepare
       - init-ci-release
@@ -967,7 +987,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: 清理废弃的 CI 草稿
-        if: env.PUBLISH_CI == 'true' && github.event_name == 'push' && !contains(github.event.head_commit.message, '仅验证CI')
+        if: env.PUBLISH_CI == 'true' && github.event_name == 'push' && !contains(github.event.head_commit.message, '仅验证CI') && github.ref_name != 'preview'
         env:
           GH_TOKEN: ${{ github.token }}
           # 本轮发布环节是否成功。只有成功时才允许按「已被本轮取代」立即清理：
@@ -1024,7 +1044,7 @@ jobs:
     # 必须带 always()：本 job 的依赖链经过 module，单侧发布时 module 被跳过，跳过会沿依赖链传播，
     # 没有 always() 时这里会跟着跳过 —— update.json 不更新，用户端的「检查更新」就永远看不到
     # 只改一侧的那种发布（历史上 8 次单侧发布全部如此）。只有本轮发布真的没成功才该跳过。
-    if: always() && github.event_name == 'push' && needs.prepare.result == 'success' && needs.create-ci-release.result == 'success' && needs.prepare.outputs.publish_ci == 'true'
+    if: always() && github.event_name == 'push' && needs.prepare.result == 'success' && needs.create-ci-release.result == 'success' && needs.prepare.outputs.publish_ci == 'true' && github.ref_name != 'preview'
     needs:
       - prepare
       - create-ci-release
