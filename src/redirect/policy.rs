@@ -69,6 +69,9 @@ pub fn is_media_provider_package(package_name: &str) -> bool {
 /// 原生语义（2026-12-04 全新 wipe-data A15 实测基线）：标准公共目录由 MP 首次
 /// 挂卷时以自身 uid 直接建在后端，组经父目录 setgid 继承为 media_rw；公共属主
 /// 归一链必须把这一状态视为合法结果而非漂移。
+// quality-allow(lint-suppression): 仅 bin 侧 daemon_monitor 公共归一链消费，
+// lib 独立编译视角为死代码（与 media_provider_record_package 同因）。
+#[allow(dead_code)]
 pub fn get_media_provider_uid_in_user(user_id: i32) -> i32 {
     for package in [
         MEDIA_PROVIDER_GOOGLE,
