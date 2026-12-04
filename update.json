@@ -15,7 +15,7 @@
   "beta": {
     "version": "2.3.2-ci.13",
     "tag": "ci-build-47257685263",
-    "title": "Storage Redirect X · App 20261204031423 · 模块 v2.3.2-ci.12（本次：App 更新）",
+    "title": "Storage Redirect X · App 20261204031423 · 模块 v2.3.2-ci.12（本次：App 与模块更新）",
     "url": "https://github.com/z1298808165/Storage-redirection-X-Public/releases/tag/ci-build-47257685263",
     "repository": "z1298808165/Storage-redirection-X-Public",
     "prerelease": true,
@@ -29,7 +29,7 @@
     },
     "downloadUrl": "https://github.com/z1298808165/Storage-redirection-X-Public/releases/download/ci-build-47257685263/storage-redirect-x-manager-v20261204031423.apk",
     "moduleUrl": "https://github.com/z1298808165/Storage-redirection-X-Public/releases/download/ci-build-47257685263/storage.redirect.x-v2.3.2-ci.12.zip",
-    "releaseNotes": "## CI 构建更新日志\n\n- 当前版本：`2.3.2-ci.13`\n- 对比基准：上一版 CI 或 Release 构建 `ci-build-47252534148`\n- 当前提交：`657b715000f4`\n\n## 模块更新\n\n### 修复了什么问题\n- CI clippy 门禁不再因 lib 视角死代码误报。\n- CI 设备矩阵不再因公共目录原生属主误判失败。\n- eBPF 采集改为后台线程加载。\n\n### 增加了什么功能\n- 新增 eBPF 采集后端与模块稳定性修复。\n\n### 功能变化\n- 守卫用例与各项文档同步。\n\n**完整变更对比**: https://github.com/z1298808165/Storage-redirection-X-Public/compare/ci-build-46237686301...056d6877debe053a1da6918f226cb9eaf997fa44\n"
+    "releaseNotes": "## CI 构建更新日志\n\n- 当前版本：`2.3.2-ci.13`\n- 对比基准：上一版 CI 或 Release 构建 `ci-build-46338355999`\n- 当前提交：`657b715000f4`\n\n## 模块更新\n\n### 增加了什么功能\n- 降低模块运行时的内存占用：文件监视默认优先使用 eBPF 后端方案，在不支持的设备上\n  会自动降级为原先的 inotify 方案。\n\n### 修复了什么问题\n- 修复了数据库缓存文件导致应用无法访问自身数据的问题。\n\n## App 更新\n\n### 增加了什么功能\n- 更新 Miuix 组件库到 0.9.5-rc04，更新 COUI 组件库到 2.1.0，\n  统一 Miuix 主题下的组件为官方组件，界面外观与操作体验保持一致。\n- 外观体系重做：应用图标与启动闪屏跟随主题色，背景模糊支持关闭。\n- 文件监视的过滤切换与应用列表使用同一套分段控件，操作更直观。\n\n### 修复了什么问题\n- 修复检查更新偶发失败的问题，并绕过 CDN 缓存获取最新清单。\n\n## 其它更新\n- 更新相关文档（eBPF 后端说明、打包结构、设备测试说明等）。\n- 更换项目 logo。\n\n**完整变更对比**: https://github.com/z1298808165/Storage-redirection-X-Public/compare/ci-build-46338355999...657b715000f4857e905af1c8679a801852c9bb6a\n"
   },
   "releases": []
 }
