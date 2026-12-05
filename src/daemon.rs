@@ -953,7 +953,7 @@ pub fn main_entry() -> i32 {
                     .and_then(RegularAppMonitor::next_wakeup_deadline_ms)
                     .unwrap_or(i64::MAX),
             );
-        let host_exited = wait_for_daemon_events(
+        let (host_exited, control_woken) = wait_for_daemon_events(
             watcher::event_fd(),
             pending_full_reconcile,
             crate::fuse_host::pidfd(),
@@ -967,6 +967,15 @@ pub fn main_entry() -> i32 {
                 "daemon shared fuse host exit event observed cleared={} recovery scheduled",
                 cleared
             );
+        }
+        if control_woken {
+            // eBPF 消费线程死亡等控制事件只置位标志并唤醒本循环；监视树的重建在
+            // 监视线程里做。同步监视线程在无 inotify 事件时会长期休眠（eBPF 单
+            // 后端接管期间树不存在，永远等不到事件），必须显式转发一次刷新请求；
+            // reconfigure 的版本捷径保证无变化时该请求近乎零开销。
+            if let Some(sync) = file_monitor_sync.as_ref() {
+                request_file_monitor_refresh(sync, None);
+            }
         }
     }
 }
@@ -984,7 +993,9 @@ fn wait_for_daemon_events(
     host_pidfd: i32,
     control_wake_fd: i32,
     next_periodic_ms: i64,
-) -> bool {
+) -> (bool, bool) {
+    // 返回值：(宿主进程已退出, 控制 eventfd 被唤醒)。控制唤醒需要调用方转发给
+    // 监视线程（见主循环），所以必须从 poll 结果里显式带出来。
     let timeout_ms: libc::c_int = if reconcile_pending {
         RECONCILE_CONTINUE_WAIT_MS
     } else if BOOT_PRE_REGISTER_PENDING.load(Ordering::Acquire) {
@@ -1012,7 +1023,7 @@ fn wait_for_daemon_events(
         if timeout_ms > 0 {
             thread::sleep(Duration::from_millis(timeout_ms as u64));
         }
-        return false;
+        return (false, false);
     }
     let mut fds = [
         libc::pollfd {
@@ -1042,7 +1053,7 @@ fn wait_for_daemon_events(
     if result < 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::EINTR) {
-            return false;
+            return (false, false);
         }
         log::warn!(
             "daemon event poll failed error={} config_fd={} host_pidfd={} control_fd={}",
@@ -1051,7 +1062,7 @@ fn wait_for_daemon_events(
             host_pidfd,
             control_wake_fd
         );
-        return false;
+        return (false, false);
     }
     let host_revents = fds[1].revents;
     if host_pidfd >= 0 && host_revents != 0 {
@@ -1062,7 +1073,8 @@ fn wait_for_daemon_events(
             host_revents
         );
     }
-    if control_wake_fd >= 0 && (fds[2].revents & libc::POLLIN) != 0 {
+    let control_woken = control_wake_fd >= 0 && (fds[2].revents & libc::POLLIN) != 0;
+    if control_woken {
         let mut value = 0u64;
         // SAFETY: eventfd read buffer固定为8字节；daemon 独占该唤醒 fd。
         unsafe {
@@ -1073,9 +1085,10 @@ fn wait_for_daemon_events(
             );
         }
     }
-    host_pidfd >= 0
+    let host_exited = host_pidfd >= 0
         && fds[1].fd == host_pidfd
-        && (host_revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+        && (host_revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
+    (host_exited, control_woken)
 }
 
 fn start_file_monitor_thread() -> Option<Arc<FileMonitorSync>> {

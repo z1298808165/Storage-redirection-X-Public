@@ -303,6 +303,40 @@ fn main() {
         hook_install_fn = extract_fn(policy, "is_media_intermediate_package")
         self.assertIn("is_file_monitor_ui_package", hook_install_fn)
 
+    def test_intermediate_ebpf_events_never_fall_back_to_owner_uid(self) -> None:
+        """eBPF 中间层代写事件反查 miss 必须丢弃，不得兜底到文件属主归属。
+
+        回归背景（2026-12-05 ishtar）：MIUI daemon 打开 miservice 创建的
+        `result_reason` 文件，MP 代写事件反查 miss 后被 resolve_monitor_identity
+        的兜底链落成 owner_uid（backend 文件属主），与相邻 provider_open 记录的
+        com.miui.daemon 归属同屏冲突。中间层代写的归属只来自请求提示反查链；
+        文件属主是「历史上谁创建的」，不是「本次谁发起的」。
+        """
+        events = read("src/daemon_monitor/events.rs")
+        emit_fn = extract_fn(events, "emit_ebpf_observation")
+        self.assertIn('resolve_recent_path_caller_identity(display_path, "ebpf")', emit_fn)
+        # 空包分支（root/系统 uid）仍允许走一次完整兜底链（root 直写取证依赖
+        # owner_uid）；中间层分支必须只走反查链，因此全函数至多出现一次兜底调用。
+        self.assertLessEqual(
+            emit_fn.count("resolve_monitor_identity("),
+            1,
+            "emit_ebpf_observation 的中间层分支不得再走 resolve_monitor_identity 兜底链",
+        )
+
+    def test_public_root_skips_media_provider_fallback_identity(self) -> None:
+        """公共根链对 media_provider_fallback 身份必须丢弃。
+
+        回归背景（2026-12-05 ishtar）：MP 打开 MIUI 互传目录 Mirror/MainCache
+        反查不出归属，fallback 身份被放行显示为观察记录。MP/系统 uid 的自身
+        维护动作不是「谁动了用户存储」的来源；与 emit_ebpf_observation 中间层
+        「归属不出即丢弃」的语义对齐。allowed_real_path / read_only_path 链
+        不经过本函数，fallback 行为不变。
+        """
+        events = read("src/daemon_monitor/events.rs")
+        skip_fn = extract_fn(events, "should_skip_public_root_event_identity")
+        self.assertIn("if is_media_provider_fallback_identity(identity) {", skip_fn)
+        self.assertIn("return true;", skip_fn)
+
     def test_attribution_sites_use_attribution_variant(self) -> None:
         """归因站点必须用归因专用判定，FUSE 访问决策仍用含 UI 名单的原判定。"""
         for path in (

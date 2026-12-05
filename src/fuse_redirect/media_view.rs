@@ -164,7 +164,22 @@ fn pending_child_alive() -> bool {
 /// 经 MediaProvider 视图删除 `rel`（相对用户存储根的路径）。
 ///
 /// `user_id` 用于定位 `/mnt/user/<user>/emulated` 这条 MP 视图挂载。
+/// ENOENT（MP 本就不知道该名字）按环境级失败处理并进入失败冷却——调用方
+/// （sqlite `-shm` 治愈）在 LOOKUP 热路径上，任何非成功都不值得按事件频率重试。
 pub(crate) fn unlink_relative(user_id: i32, rel: &str) -> ViewUnlink {
+    unlink_relative_impl(user_id, rel, true)
+}
+
+/// 幽灵治愈入口：ENOENT 是**正常结论**（旁路建又旁路删的文件 MP 本就不知情），
+/// 不进入失败冷却，避免旁路删除风暴把 `-shm` 治愈挤出冷却窗口。
+// quality-allow(lint-suppression): 调用方 ebpf_monitor 幽灵治愈仅由 bin #[path] 再编译，
+// lib 目标无消费者；与严格口径 `unlink_relative` 共用实现，不拆分。
+#[allow(dead_code)]
+pub(crate) fn unlink_relative_tolerant(user_id: i32, rel: &str) -> ViewUnlink {
+    unlink_relative_impl(user_id, rel, false)
+}
+
+fn unlink_relative_impl(user_id: i32, rel: &str, cooldown_on_enoent: bool) -> ViewUnlink {
     if user_id < 0 || rel.is_empty() {
         return ViewUnlink::Skipped;
     }
@@ -192,9 +207,13 @@ pub(crate) fn unlink_relative(user_id: i32, rel: &str) -> ViewUnlink {
     match outcome {
         ChildOutcome::Completed(0) => ViewUnlink::Removed,
         ChildOutcome::Completed(code) => {
-            // 失败一律进冷却：连接类错误说明视图停摆，非连接类（`EPERM` 表示本环境不
-            // 允许 `setns`+`unshare` 这套流程、`ENOENT` 表示 MP 侧本来就没有该节点）
-            // 说明这条路在本机走不通。两种情况都不值得按 LOOKUP 频率反复起子进程。
+            // 连接类错误说明视图停摆；`EPERM` 表示本环境不允许 `setns`+`unshare`
+            // 这套流程；`ENOENT` 在宽容口径下是正常结论（MP 本就不知情），不进冷却。
+            // 其余情况都不值得按事件频率反复起子进程。
+            if code == libc::ENOENT && !cooldown_on_enoent {
+                log::info!("fuse media view unlink absent errno=ENOENT rel={}", rel);
+                return ViewUnlink::Failed;
+            }
             enter_fail_cooldown();
             if is_connection_errno(code) {
                 log::warn!(
