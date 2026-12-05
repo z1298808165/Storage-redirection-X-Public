@@ -31,6 +31,15 @@ arm64 的 path-only 变体套用过 x86_64 的寄存器下标、`renameat` 漏�
 
 - 不能出现字符串字面量：会生成 `.rodata` 重定位，而我们的加载器只搬 `.text`，
   verifier 会把这种指针当标量拒绝。格式串要么放栈上逐字符构造，要么不用。
+- **禁用原子指令（`__sync_*` / `__atomic_*` 内建）**：它们生成 `BPF_STX|BPF_ATOMIC`，
+  5.15 及更早的 arm64 JIT 只认 imm=纯 `BPF_ADD` 的变体，`BPF_ADD|BPF_FETCH`
+  （fetch 原子加）直接 -EINVAL → 程序加载失败返回内核内部错误码
+  ENOTSUPP=524，16 条程序全军覆没（2026-12-05 实测）。计数类需求用 per-CPU
+  map 值普通累加替代（kprobe 原子上下文内同 CPU 独占，语义等价）。
+- **指令集天花板 = 内核 5.1**（JMP32 与符号跳转类）：eBPF 后端的能力地板是
+  `bpf_ringbuf_output` = 内核 5.8，5.1 < 5.8，因此白名单内指令对一切支持
+  ringbuf 的内核可用，无需逐内核适配。`.github/tests/test_ebpf_blob_constraints.py`
+  把该约束解码成机器断言，新 opcode 必须核对内核 JIT 门槛后加白名单并注明依据。
 - map 指针用 64 位魔法常量占位，加载期由 `patch_map_fd` 改成 `BPF_PSEUDO_MAP_FD` + 真实 fd：
   `0x5a5a123400000000` ringbuf、`0x5a5a777700000000` 丢事件计数。
   （模块自身进程不再用表排除，改由 BPF 侧 `bpf_get_current_comm` 判断 comm 前缀。）
