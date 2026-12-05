@@ -684,7 +684,16 @@ try {
     Invoke-AdbChecked -AdbPath $adbCommand.Source -Serial $serial -Arguments @("push", $zipPath, $remoteZip)
     $ksudPath = Get-DeviceKsudPath -AdbPath $adbCommand.Source -Serial $serial
     Invoke-AdbChecked -AdbPath $adbCommand.Source -Serial $serial -Arguments @("shell", "su -c 'rm -rf /data/adb/modules_update/storage.redirect.x'")
-    Invoke-AdbChecked -AdbPath $adbCommand.Source -Serial $serial -Arguments @("shell", "su -c '$ksudPath module install $remoteZip'")
+    try {
+        Invoke-AdbChecked -AdbPath $adbCommand.Source -Serial $serial -Arguments @("shell", "su -c '$ksudPath module install $remoteZip'")
+    } catch {
+        # 安装失败时 customize.sh 可能已执行到中段（config 备份等）并留下残缺的
+        # modules_update：不清掉的话，下次重启 KSU 会把残缺模块 swap 进活动模块，
+        # 覆盖用户配置（实测：config/apps、global.json 全丢，仅剩 .backup_config）。
+        Write-Warning "模块刷入失败，清理残缺的 modules_update"
+        Invoke-AdbChecked -AdbPath $adbCommand.Source -Serial $serial -Arguments @("shell", "su -c 'rm -rf /data/adb/modules_update/storage.redirect.x'") | Out-Null
+        throw
+    }
     Write-Host "模块刷入命令已完成。" -ForegroundColor Green
 
     if (Confirm-YesNo "现在重启设备吗？") {
