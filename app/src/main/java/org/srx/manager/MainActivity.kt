@@ -605,7 +605,14 @@ private fun SrxManagerApp(
     if (navBackStack.lastOrNull() == SrxRoute.Main) {
       when (page) {
         Page.Dashboard -> viewModel.refreshDashboard()
-        Page.Logs -> viewModel.refreshLogs()
+        Page.Logs -> {
+          // Pager 预组合相邻页（beyondViewportPageCount=1），LogsScreen 在滑走后
+          // 仍常驻组合树，其内部 LaunchedEffect(Unit) 只在首次组合时滚顶，滑回
+          // 时不会再执行——这里在页面切换时机补滚顶。停留期间的自动刷新不经过
+          // 本块，不抢阅读位置。
+          logsListState.scrollToItem(0)
+          viewModel.refreshLogs()
+        }
         else -> Unit
       }
     }

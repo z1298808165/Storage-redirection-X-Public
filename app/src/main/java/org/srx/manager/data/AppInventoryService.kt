@@ -221,15 +221,13 @@ class AppInventoryService : RootService() {
       ) {
         "应用归属无效：$name"
       }
-      val label =
-          try {
-            info.loadLabel(pm).toString().ifBlank { name }
-          } catch (_: android.content.res.Resources.NotFoundException) {
-            name
-          }
+      // 标签不在这里解析：loadLabel 会为每个应用创建 Resources，把 APK 的资源页映射
+      // 常驻进这个长期存活的 root 进程（实测模拟器 203 个包约 90MB，且 AssetManager
+      // 缓存进程级持有、永不释放，还会累积已卸载 APK 的陈旧映射）。label 一律传包名，
+      // 由主进程结合本地快照与 PackageManager 解析（见 SrxRepository.resolveAppLabel）。
       entries[name] =
           PackageEntry(
-              label,
+              name,
               info.flags and
                   (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0,
               info,
