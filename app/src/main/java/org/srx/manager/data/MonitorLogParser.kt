@@ -15,10 +15,12 @@ internal fun parseMonitorLogEntries(
       .mapNotNull { parseMonitorLogLine(it, labelCache, labelResolver, callerUidResolver) }
       .filterNot { it.path.substringAfterLast('/').matches(TempJsLogPathRegex) }
       .filterNot { it.isMediaStorePendingIntermediateRecord() }
+      .filterNot { it.isFuseSessionBootstrapMkdir() }
       .filterNot { compiledFilters != null && it.matchesMonitorFilters(compiledFilters) }
       .toList()
       .coalesceMonitorLogEntries()
       .dropRequestsCoveredByAppExportRegistration()
+      .map { if (it.isAttemptOnlyObservation()) it.copy(attemptOnly = true) else it }
       .asReversed()
 }
 
@@ -45,8 +47,21 @@ private fun parseMonitorLogLine(
   val extras = if (encoded) rawExtras.mapValues { decodeMonitorLogField(it.value) } else rawExtras
   if (extras["op"] == "monitor_watch") return null
   val ret = extras["ret"]?.toIntOrNull()
+  // ret_verified=1 显式声明 ret/errno 来自内核真实返回（kretprobe 配对探针，
+  // 仅 mkdir/mkdirat）；缺省时是入口占位值，不能当结果用。
+  val retVerified = !ambiguous && extras["ret_verified"] == "1"
+  // exists=1/0：daemon 在上报时刻对 backend 落盘路径实测 stat 的结果（仅 eBPF
+  // 观察行携带）。它回答「文件现在是否真实存在」，与 syscall 返回是两套独立证据：
+  // 即使 ret 是占位值，exists=1 也证明落盘实据存在；字段缺失（旧日志）视为未知。
+  val existsOnDisk =
+      if (ambiguous) null
+      else
+          when (extras["exists"]) {
+            "1" -> true
+            "0" -> false
+            else -> null
+          }
   val ok = !ambiguous && (ret?.let { it >= 0 } ?: !line.contains("error", true))
-  val resultGroup = if (ambiguous) "unknown:log_fields" else monitorResultGroup(ok, extras)
   val processPkg = parts.getOrNull(1).orEmpty()
   val callerPkg = if (ambiguous) "-" else parts.getOrNull(2).orEmpty()
   val watchPkg = extras["watch_package"].orEmpty()
@@ -64,6 +79,17 @@ private fun parseMonitorLogLine(
   val correlationId = extras["correlation_id"].orEmpty()
   val observerPackage = extras["observer_package"].orEmpty()
   val source = extras["source"].orEmpty()
+  // eBPF 探针挂在系统调用入口（kprobe __arm64_sys_*），open 系观察行的 ret/errno
+  // 是 daemon 侧硬编码占位（daemon_monitor/events.rs）而非真实结果——结果未知
+  // 绝不能被 ret=0 占位伪装成成功。mkdir/mkdirat 自 2026-12-06 起改为入口+返回
+  // 配对探针：返回探针带回内核真实 ret 并写 ret_verified=1，按真实结果分组。
+  // inotify 观察行只在真实文件系统变化后触发，仍按真实结果分组。
+  val resultGroup =
+      when {
+        ambiguous -> "unknown:log_fields"
+        eventRole == "observation" && source == "ebpf" && !retVerified -> "unverified:observation"
+        else -> monitorResultGroup(ok, extras)
+      }
   val decision = extras["action"].orEmpty()
   val filterOperation = if (pickerResult) rawOperation else extras["op_filter"] ?: rawOperation
   val operationIntent = monitorOperationIntent(filterOperation)
@@ -122,7 +148,7 @@ private fun parseMonitorLogLine(
       errorText =
           if (ambiguous) "结果未知：日志字段冲突" else if (ok) "" else describeMonitorFailure(ret, extras),
       fromPath = extras["from"].orEmpty(),
-      backendPath = extras["backend"].orEmpty(),
+      backendPath = normalizeBackendDisplayPath(extras["backend"].orEmpty()),
       landingPath = landingPath,
       watchPackage = watchPkg,
       identifyMethod = identifyMethod,
@@ -142,6 +168,8 @@ private fun parseMonitorLogLine(
       operationIntent = operationIntent,
       decision = decision,
       isModuleExportRecord = isModuleExport,
+      retVerified = retVerified,
+      existsOnDisk = existsOnDisk,
   )
 }
 
@@ -365,6 +393,7 @@ private fun describeMonitorErrno(ret: Int?, errno: Int?): String {
     1 -> "失败：无权限"
     2 -> "失败：路径不存在"
     13 -> "失败：权限被拒绝"
+    17 -> "失败：目标已存在"
     20 -> "失败：不是目录"
     21 -> "失败：是目录"
     28 -> "失败：空间不足"
@@ -901,6 +930,141 @@ private fun wildcardMatches(pattern: String, value: String): Boolean {
 private val TempJsLogPathRegex = Regex("^\\.[^/]+\\.js$", RegexOption.IGNORE_CASE)
 private val DiagnosticLogArchiveRegex =
     Regex("^storage-redirect-x-logs-.+\\.tar\\.gz$", RegexOption.IGNORE_CASE)
+
+/**
+ * FUSE 会话自举三连的顶层路径：`/storage/emulated`、`/<user>`、`/<user>/Android`。 每次应用 FUSE 会话
+ * attach，MediaProvider 都按标准 mkdirs 自举这三层，目标早已存在、 不产生任何真实变化；旧 inotifyd 后端只报目录内容真实变化所以天然看不见，eBPF 后端
+ * 挂在系统调用层就会逐次上报（2026-12-06 日志实测 5 小时 140/257 行全是这类噪声， 归属既有 android.process.media 也有触发会话的普通应用）。只滤
+ * eBPF 观察侧： 请求侧（真实创建顶层目录）与更深层路径一律保留。
+ */
+private val MonitorBootstrapDirPathRegex = Regex("^/storage/emulated(/\\d+)?(/Android)?$")
+
+private fun LogEntry.isFuseSessionBootstrapMkdir(): Boolean =
+    source == "ebpf" &&
+        eventRole == "observation" &&
+        filterOperation == "mkdir" &&
+        MonitorBootstrapDirPathRegex.matches(path)
+
+/**
+ * 归并后仍孤立的 eBPF 观察行 = 没有任何配对请求行的观察（宿主直写公共存储的典型形态）。 可见性不再一刀切，按证据分级：
+ * - 带内核真实返回（ret_verified=1）→ 显示：syscall 结果确证。
+ * - 带磁盘实据（exists=1，daemon 上报时对 backend 路径实测 stat 有文件）→ 显示： 落盘实据确证。下载中断的半截文件、王者荣耀这类直写噪声里真实落地的文件， 与
+ *   inotifyd 后端「真实文件系统变化才记录」的观感对齐（2026-12-06 用户拍板： 「只要开始无论最终落地是否成功都会产生文件，那就应该有记录」）。
+ * - 其余（ret 占位未验证且 exists=0 或字段缺失）→ 仅入口记录，合并视图隐藏、 完整逐条模式可查。王者荣耀大量 open 失败/临时探测噪声没有实据支撑，
+ *   不应作为记录呈现（用户反馈：「都显示了，但没有实际的文件或路径」）。 旧日志（无 exists 字段、kretprobe 之前）保守按隐藏处理。 配对成功的观察行（归并进请求行）不受影响。
+ */
+private fun LogEntry.isAttemptOnlyObservation(): Boolean =
+    eventRole == "observation" && source == "ebpf" && !retVerified && existsOnDisk != true
+
 private const val ModulePackageName = "storage.redirect.x"
 private const val ModuleDisplayLabel = "存储重定向X"
 private const val UnattributedSourceLabel = "未知来源"
+
+// ===================== 展示层写入会话 =====================
+// 既有合并（coalesceMonitorLogEntries）的语义是「同一物理动作的两面」：同秒配对、
+// 同分钟同线程。跨线程（多线程分段下载的每个 worker 各开一次句柄）、跨分钟
+// （每写一个数据块就 reopen）与 eBPF 观察链（executor/ebpf_uid）都不在其判定内。
+// 那是取证语义，不能放宽；「一文件一行」的聚合是展示层职责，在解析结果之上做，
+// 日志文件仍逐条落盘、逐条可查。
+//
+// 归并键 = 应用组 + 归一目标路径 + 归一操作，作用于整份日志（无时间窗切分）：
+// 复刻 inotifyd 后端「一个文件一条记录」的用户观感（2026-12-06 用户拍板），
+// 同键全部条目折成一行、×N 徽章、展开才看成员明细。渲染时无状态归并，
+// 零轮询、零常驻、零功耗增量。键按构造唯一，LazyColumn 无重复 key 风险。
+
+/** 一个写入会话：同应用、同目标路径、同操作的全部记录。 [entries] 保持最新在前，与会话页列表的顺序约定一致。 */
+internal data class MonitorLogSession(
+    val appKey: Pair<String, String>,
+    val targetPath: String,
+    val operation: String,
+    val entries: List<LogEntry>,
+) {
+  val count: Int
+    get() = entries.size
+
+  val latestEntry: LogEntry
+    get() = entries.first()
+
+  val earliestEntry: LogEntry
+    get() = entries.last()
+
+  val requestCount: Int
+    get() = entries.count { it.eventRole == "request" }
+
+  val observationCount: Int
+    get() = entries.count { it.eventRole == "observation" }
+
+  val distinctThreadCount: Int
+    get() = entries.mapNotNull { it.callerPid }.distinct().size
+
+  /** 会话内容的稳定指纹，用作 LazyColumn 的 key。 归并键（应用组/目标路径/操作）在整份日志内按构造唯一，直接作 key 即可。 */
+  fun contentKey(): String =
+      listOf(appKey.first, appKey.second, targetPath, operation).joinToString("|")
+}
+
+internal fun buildMonitorLogSessions(
+    entries: List<LogEntry>,
+    appKeyResolver: (LogEntry) -> Pair<String, String>,
+): List<MonitorLogSession> {
+  if (entries.isEmpty()) return emptyList()
+  val groups = LinkedHashMap<Triple<Pair<String, String>, String, String>, MutableList<LogEntry>>()
+  for (entry in entries) {
+    val key = Triple(appKeyResolver(entry), entry.sessionTargetPath(), entry.sessionOperation())
+    groups.getOrPut(key) { mutableListOf() }.add(entry)
+  }
+  val sessions =
+      groups.map { (key, members) ->
+        // 组内成员强制最新在前（与监视页顺序约定一致），不依赖输入顺序；
+        // 时间戳解析失败的成员排到最后。
+        MonitorLogSession(
+            key.first,
+            key.second,
+            key.third,
+            members.sortedWith(
+                compareByDescending<LogEntry> {
+                      it.timestamp.sessionTimestamp() ?: java.time.LocalDateTime.MIN
+                    }
+                    .thenByDescending { it.timestamp }
+            ),
+        )
+      }
+  // 会话按最近活动时间倒序，与监视页「最新在前」的列表约定一致；
+  // 时间戳全部解析失败的会话排到最后。
+  return sessions.sortedWith(
+      compareByDescending<MonitorLogSession> {
+            it.latestEntry.timestamp.sessionTimestamp()?.toEpochSecond(java.time.ZoneOffset.UTC)
+          }
+          .thenByDescending { it.latestEntry.timestamp }
+  )
+}
+
+/**
+ * 会话用时间戳解析。模块日志的时间分隔是空格（`2026-12-05 19:18:00`），不是 ISO 的 `T`——直接 LocalDateTime.parse
+ * 会全部失败，导致每条记录独立成会话、折叠率归零 （2026-12-05 模拟器实测 402 条折叠为 402 组）。归一成 ISO 后再解析。
+ */
+private fun String.sessionTimestamp(): java.time.LocalDateTime? =
+    runCatching { java.time.LocalDateTime.parse(take(19).replace(' ', 'T')) }.getOrNull()
+
+/**
+ * 会话的目标路径归一：把重定向锚点与下层真实路径都折回统一的 /storage/emulated 视图， 请求行（backend=real_media_anchor）与 eBPF
+ * 观察行（backend=/data/media）才能落进同一会话。 锚点目录按 `real_media_anchor` 标记匹配、不写死模块目录名。
+ */
+private fun LogEntry.sessionTargetPath(): String =
+    coalescePathIdentity()
+        .replace(AnchorBackendPrefixRegex) { "/storage/emulated/${it.groupValues[1]}/" }
+        .normalizedStoragePathForCoalesce()
+
+/**
+ * backend 字段的展示归一：宿主数据面（fuse_redirect 行）的落盘位置经 real_media_anchor 锚点解析，backend 会带内部锚点绝对路径并直接出现在监视页
+ * 主路径上（logEntryPrimaryPath 对 fuse_redirect 显示 backend）。展示折回规范名 `/data/media/<u>/...`，与 inotify 侧
+ * backend 形态一致；会话分组另经 [sessionTargetPath] 折回 /storage 视图，两条归一互补、互不影响。
+ */
+private fun normalizeBackendDisplayPath(raw: String): String =
+    raw.replace(AnchorBackendPrefixRegex) { "/data/media/${it.groupValues[1]}/" }
+
+/** 锚点 backend 前缀：按 `real_media_anchor` 标记匹配，不写死模块目录名。 */
+private val AnchorBackendPrefixRegex = Regex("^/data/adb/modules/[^/]+/real_media_anchor/(\\d+)/")
+
+/** 会话的操作归一：open/create/fuse_create 等全部视作同一写动作，mkdir 等仍各自成键。 */
+private fun LogEntry.sessionOperation(): String =
+    filterOperation.ifBlank { operation }.normalizedMonitorOperation()

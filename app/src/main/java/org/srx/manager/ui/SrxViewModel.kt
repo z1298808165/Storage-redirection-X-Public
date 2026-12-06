@@ -270,6 +270,7 @@ class SrxViewModel(
                             ),
                     )
                 refreshStorageBackendStatus()
+                refreshMonitorBackendState()
               }
               .onFailure {
                 // 计数刷新失败时数字会停留在旧值，与「确实没有已启用应用」无法区分，
@@ -292,6 +293,24 @@ class SrxViewModel(
             _state.value =
                 _state.value.copy(
                     dashboard = _state.value.dashboard.copy(storageBackend = status),
+                )
+          }
+    }
+  }
+
+  /**
+   * 单独刷新设置页「监视采集方式」的实际生效状态（logs/.ebpf_state）。
+   *
+   * 失败时保持旧值不清空，理由同 [refreshStorageBackendStatus]；daemon 从未启动过 eBPF 时 状态文件不存在，读到 null
+   * 属正常（界面按"未在运行"展示）。
+   */
+  private fun refreshMonitorBackendState() {
+    viewModelScope.launch {
+      runCatching { repository.readMonitorBackendState() }
+          .onSuccess { state ->
+            _state.value =
+                _state.value.copy(
+                    dashboard = _state.value.dashboard.copy(monitorBackendState = state),
                 )
           }
     }
@@ -637,6 +656,14 @@ class SrxViewModel(
             autoTemplateFallbackNoticeId = "",
         )
     globalConfigSaveRequests.trySend(normalized)
+    // 监视采集方式切换由 daemon 秒级过渡生效，落盘后延迟一次读取，让界面如实反映切换结果；
+    // 只刷这一项，失败保持旧值（见 refreshMonitorBackendState）。
+    if (normalized.monitorBackend != current.monitorBackend) {
+      viewModelScope.launch {
+        delay(4_000L)
+        refreshMonitorBackendState()
+      }
+    }
   }
 
   fun refreshTemplates() {
@@ -816,6 +843,10 @@ class SrxViewModel(
 
   fun setLogsGroupedByApp(enabled: Boolean) {
     viewModelScope.launch { prefs.setLogsGroupedByApp(enabled) }
+  }
+
+  fun setLogsShowRawEntries(enabled: Boolean) {
+    viewModelScope.launch { prefs.setLogsShowRawEntries(enabled) }
   }
 
   fun setAutoCheckUpdates(enabled: Boolean) {

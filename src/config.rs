@@ -33,6 +33,38 @@ impl StorageBackendMode {
     }
 }
 
+/// 文件监视的采集后端，由用户在管理端「监视采集方式」设置项选择。
+///
+/// `Inotify` 是默认值：内核目录监听，路径完整、所有内核可用；`Ebpf` 由用户显式开启，
+/// 内核探针归因更准、覆盖更全，但依赖 kprobe/tracefs，不支持时运行时自动回退 inotify
+/// 并写回状态。历史上 eBPF 可用即自动接管，2026-12-06 起改为用户可配置。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MonitorBackendMode {
+    #[default]
+    Inotify,
+    Ebpf,
+}
+
+impl MonitorBackendMode {
+    /// 缺失或无法识别的值一律回落默认 inotify，与全局配置其它键的缺失语义一致。
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("ebpf") => Self::Ebpf,
+            _ => Self::Inotify,
+        }
+    }
+
+    // quality-allow(lint-suppression): 只被 daemon 二进制侧的 sync_backend 日志消费，
+    // cdylib 目标自己的死代码分析看不到跨 crate 调用链。
+    #[allow(dead_code)]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inotify => "inotify",
+            Self::Ebpf => "ebpf",
+        }
+    }
+}
+
 #[path = "config/consensus.rs"]
 mod consensus;
 #[path = "config/fingerprint.rs"]
@@ -276,6 +308,7 @@ struct SettingsState {
     is_file_monitor_enabled: bool,
     is_fuse_fix_enabled: bool,
     storage_backend_mode: StorageBackendMode,
+    monitor_backend: MonitorBackendMode,
     is_verbose_logging_enabled: bool,
     monitor_filters: MonitorFilterConfig,
     apps: HashMap<String, AppProfile>,
@@ -299,6 +332,7 @@ impl SettingsState {
             is_file_monitor_enabled: false,
             is_fuse_fix_enabled: true,
             storage_backend_mode: StorageBackendMode::Auto,
+            monitor_backend: MonitorBackendMode::Inotify,
             is_verbose_logging_enabled: false,
             monitor_filters: MonitorFilterConfig::default(),
             apps: HashMap::new(),

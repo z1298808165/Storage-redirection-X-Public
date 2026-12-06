@@ -133,6 +133,15 @@ impl SettingsHub {
         state.storage_backend_mode
     }
 
+    /// 文件监视采集后端的用户配置值。实际生效可能因 eBPF 不可用而回退，
+    /// 以 daemon 写出的运行状态文件为准。
+    // quality-allow(lint-suppression): 该方法只由 daemon 二进制调用，cdylib 目标不会使用。
+    #[allow(dead_code)]
+    pub fn monitor_backend(&self) -> super::MonitorBackendMode {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.monitor_backend
+    }
+
     pub fn should_redirect(&self, package_name: &str, app_uid: i32) -> bool {
         self.get_resolved_user_profile_flags(package_name, app_uid)
             .is_some()

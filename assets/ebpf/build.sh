@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# 重新生成全部 eBPF 指令块（16 条程序 × 2 个架构）。
+# 重新生成全部 eBPF 指令块（18 条程序 × 2 个架构）。
 #
 # 为什么要用脚本：每个程序要取哪些寄存器、是否读 dirfd，全靠编译期宏；
-# 手敲 32 条命令必然会错（历史上就错过多：arm64 的 path-only 变体套用过 x86_64 下标、
-# renameat 漏传第二路径）。改 events.c 后只跑这一个脚本即可。
+# 手敲 36 条命令必然会错（历史上就错过多：arm64 的 path-only 变体套用过
+# x86_64 下标、renameat 漏传第二路径）。改 events.c 后只跑这一个脚本即可。
 #
 # 用法：ANDROID_NDK=/path/to/ndk ./build.sh
 set -euo pipefail
@@ -38,6 +38,7 @@ for arch in arm64 x86_64; do
         D2=(-DPTREGS_ARG=0 -DFNAME_ARG=0 -DDFD_NONE -DPATH2_ARG=1)
         L=(-DPTREGS_ARG=0 -DFNAME_ARG=3 -DDFD_ARG=2)   # linkat: newname=x3, newdfd=x2
         S=(-DPTREGS_ARG=0 -DFNAME_ARG=2 -DDFD_ARG=1)   # symlinkat: linkpath=x2, newdfd=x1
+        RT=(-DRET_ARG=0)   # kretprobe 返回值在 x0
     else
         P=(-DPTREGS_ARG=14 -DDFD_ARG=14 -DFNAME_ARG=13 -DFLAGS_ARG=12)
         R=(-DPTREGS_ARG=14 -DDFD_ARG=14 -DFNAME_ARG=13 -DFLAGS_ARG=12 -DPATH2_ARG=7 -DDFD2_ARG=12)
@@ -45,24 +46,29 @@ for arch in arm64 x86_64; do
         D2=(-DPTREGS_ARG=14 -DFNAME_ARG=14 -DDFD_NONE -DPATH2_ARG=13)
         L=(-DPTREGS_ARG=14 -DFNAME_ARG=7 -DDFD_ARG=12)
         S=(-DPTREGS_ARG=14 -DFNAME_ARG=12 -DDFD_ARG=13)
+        RT=(-DRET_ARG=10)  # kretprobe 返回值在 rax（r15..di 布局第 10 项）
     fi
 
     build "$arch" openat    1  "${P[@]}"
     build "$arch" openat2   3  "${P[@]}"
     build "$arch" unlinkat  2  "${P[@]}"
     build "$arch" renameat2 4  "${R[@]}"
-    build "$arch" mkdirat   6  "${P[@]}"
     build "$arch" renameat  10 "${R[@]}"
     build "$arch" fchmodat  12 "${P[@]}"
     build "$arch" fchownat  13 "${P[@]}"
     build "$arch" utimensat 14 "${P[@]}"
     build "$arch" unlink    7  "${D[@]}"
     build "$arch" rmdir     8  "${D[@]}"
-    build "$arch" mkdir     9  "${D[@]}"
     build "$arch" truncate  15 "${D[@]}"
     build "$arch" rename    11 "${D2[@]}"
     build "$arch" linkat    16 "${L[@]}"
     build "$arch" symlinkat 17 "${S[@]}"
+    # mkdir/mkdirat 用入口+返回配对探针（见 events.c 头注释）：
+    # KENTRY 暂存事件到 inflight map，KRET 读真实返回值后上送。
+    build "$arch" mkdirat_kentry 6 "${P[@]}" -DKENTRY
+    build "$arch" mkdirat_kret   6 "${RT[@]}" -DKRET
+    build "$arch" mkdir_kentry   9 "${D[@]}" -DKENTRY
+    build "$arch" mkdir_kret     9 "${RT[@]}" -DKRET
 done
 
 echo "已生成 $(( $(ls ev_*_arm64.bin | wc -l) + $(ls ev_*_x86_64.bin | wc -l) )) 个指令块"

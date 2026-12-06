@@ -36,6 +36,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -43,6 +45,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import org.srx.manager.CenteredDialog
 import org.srx.manager.EmptyText
 import org.srx.manager.GlassCard
@@ -53,6 +56,7 @@ import org.srx.manager.SrxProgressivePage
 import org.srx.manager.data.FileMonitorFilters
 import org.srx.manager.data.InstalledApp
 import org.srx.manager.data.LogEntry
+import org.srx.manager.data.buildMonitorLogSessions
 import org.srx.manager.data.packageUser
 import org.srx.manager.glassSurfaceColor
 import org.srx.manager.root.isSafePackageName
@@ -77,7 +81,9 @@ internal fun LogsScreen(
     listState: LazyListState,
     bottomPadding: Dp,
     groupedByApp: Boolean,
-    onToggleGrouped: () -> Unit,
+    onSetGrouped: (Boolean) -> Unit,
+    showRawEntries: Boolean,
+    onSetShowRawEntries: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onClear: () -> Unit,
     onOpenApp: (InstalledApp) -> Unit,
@@ -139,6 +145,23 @@ internal fun LogsScreen(
   var detailKey by remember { mutableStateOf<Pair<String, String>?>(null) }
   val detailGroup = appLogGroups.firstOrNull { (it.userId to it.packageName) == detailKey }
   var detailQuery by remember { mutableStateOf("") }
+  // 视图模式三态整体持久化在 DataStore（随 prefs 流下发，切换写回）：
+  // showRawEntries 曾是 rememberSaveable，挺不过切页，每次进监视页都回到合并视图
+  // （2026-12-06 用户要求持久保存、默认逐条）。合并视图为默认的时代注释：同应用
+  // 同路径同操作的相邻活动折成一行（×N 徽章，展开看成员）。
+  // 合并视图隐藏「未证实落地」的 eBPF 观察行（attemptOnly）：既无内核真实
+  // 返回也无磁盘实据的宿主直写记录只添乱（2026-12-06 用户拍板），完整逐条模式
+  // 保留全量可查。
+  val mergedVisible = remember(filtered) { filtered.filterNot { it.attemptOnly } }
+  val hiddenAttemptOnly = filtered.size - mergedVisible.size
+  // 明细视图的会话归并在搜索过滤之后做：搜索命中若干条时，会话只覆盖命中的部分。
+  val flatSessions =
+      remember(mergedVisible, appsByPackage, state.selectedUser) {
+        buildMonitorLogSessions(
+            mergedVisible,
+            appKeyResolver = { it.aggregateGroupKey(appsByPackage, state.selectedUser) },
+        )
+      }
   // 只在页面首次出现时回到顶部。停留期间的自动刷新绝不能滚回去——用户可能正
   // 在看下面的记录，滚回顶部等于把阅读位置抢走。下拉刷新本身就发生在顶部，无需处理。
   LaunchedEffect(Unit) { listState.scrollToItem(0) }
@@ -165,25 +188,83 @@ internal fun LogsScreen(
   ) { pageModifier, innerPadding, scrollModifiers ->
     Column(modifier = pageModifier.padding(horizontal = 16.dp)) {
       Spacer(Modifier.height(innerPadding.calculateTopPadding() + 14.dp))
+      // 视图是三态（按应用 / 会话合并 / 完整逐条）：入口收进搜索框右侧的下拉箭头，
+      // 点开走项目统一的锚定选项菜单（SrxAnchoredOptionMenu，与应用列表「U0」切换器、
+      // 主题风格下拉同源的弹层材质）。先前两个独立图标并排在 trailing 的单个 Box 槽里
+      // 会完全重叠（后画的盖住先画的，按应用视图入口不可达，2026-12-06 实测）；改成
+      // Row 后聚合模式下 Notes 图标又不起作用（groupedByApp 优先），分段控件占一整行
+      // 也被否了——单图标 + 三选项下拉是唯一同时满足「三态显式、不占额外行、语义干净」的形态。
+      var viewMenuExpanded by remember { mutableStateOf(false) }
+      var viewMenuBounds by remember { mutableStateOf<androidx.compose.ui.unit.IntRect?>(null) }
+      val viewOptions = listOf(0 to "按应用", 1 to "合并", 2 to "逐条")
+      val currentViewIndex =
+          when {
+            groupedByApp -> 0
+            showRawEntries -> 2
+            else -> 1
+          }
       SrxSearchField(
           query,
           { query = it },
           if (groupedByApp) "搜索应用名或包名" else "搜索应用名、包名或路径",
           trailing = {
-            // 和「私有目录」切换按钮同一套材质（强调色淡底 + 强调色图标），
-            // 不再套顶栏那层玻璃——贴在输入框里会显得比输入框还重。
-            SrxInlineToggleIcon(
-                icon = if (groupedByApp) SrxIcons.Grid else SrxIcons.List,
-                contentDescription = if (groupedByApp) "切换到明细视图" else "切换到按应用视图",
-                active = groupedByApp,
-                onClick = onToggleGrouped,
-            )
+            Box(
+                modifier =
+                    Modifier.onGloballyPositioned { coordinates ->
+                      val bounds = coordinates.boundsInWindow()
+                      viewMenuBounds =
+                          androidx.compose.ui.unit.IntRect(
+                              bounds.left.roundToInt(),
+                              bounds.top.roundToInt(),
+                              bounds.right.roundToInt(),
+                              bounds.bottom.roundToInt(),
+                          )
+                    },
+            ) {
+              SrxInlineToggleIcon(
+                  icon = SrxIcons.ExpandMore,
+                  contentDescription = "切换视图",
+                  active = groupedByApp,
+                  onClick = { viewMenuExpanded = true },
+              )
+              SrxAnchoredOptionMenu(
+                  expanded = viewMenuExpanded,
+                  onDismiss = { viewMenuExpanded = false },
+                  options = viewOptions,
+                  selected = currentViewIndex,
+                  onSelect = { index ->
+                    when (index) {
+                      0 -> onSetGrouped(true)
+                      2 -> {
+                        onSetGrouped(false)
+                        onSetShowRawEntries(true)
+                      }
+                      else -> {
+                        onSetGrouped(false)
+                        onSetShowRawEntries(false)
+                      }
+                    }
+                  },
+                  bounds = viewMenuBounds,
+              )
+            }
           },
       )
       Spacer(Modifier.height(10.dp))
       Text(
           text =
-              if (query.isBlank()) "共 ${logs.size} 条" else "匹配 ${filtered.size} / ${logs.size} 条",
+              when {
+                query.isNotBlank() && !groupedByApp && !showRawEntries ->
+                    "匹配 ${mergedVisible.size} / ${logs.size} 条 · 合并为 ${flatSessions.size} 条"
+                query.isNotBlank() -> "匹配 ${filtered.size} / ${logs.size} 条"
+                !groupedByApp && !showRawEntries -> "共 ${logs.size} 条 · 合并为 ${flatSessions.size} 条"
+                else -> "共 ${logs.size} 条"
+              } +
+                  if (hiddenAttemptOnly > 0 && !showRawEntries && !groupedByApp) {
+                    " · 隐藏 ${hiddenAttemptOnly} 条未证实落地记录"
+                  } else {
+                    ""
+                  },
           modifier = Modifier.fillMaxWidth(),
           color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
           fontSize = 11.sp,
@@ -205,7 +286,15 @@ internal fun LogsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             overscrollEffect = null,
         ) {
-          if (if (groupedByApp) visibleGroups.isEmpty() else filtered.isEmpty()) {
+          if (
+              if (groupedByApp) {
+                visibleGroups.isEmpty()
+              } else if (showRawEntries) {
+                filtered.isEmpty()
+              } else {
+                flatSessions.isEmpty()
+              }
+          ) {
             item { EmptyText(if (query.isBlank()) "暂无文件操作记录" else "没有匹配的日志") }
           } else if (groupedByApp) {
             items(visibleGroups, key = { "${it.userId}:${it.packageName}" }) { group ->
@@ -218,7 +307,7 @@ internal fun LogsScreen(
                   },
               )
             }
-          } else {
+          } else if (showRawEntries) {
             itemsIndexed(
                 filtered,
                 // key 不能包含列表下标：日志是最新在前，新增一条会让其后所有条目的下标
@@ -247,6 +336,26 @@ internal fun LogsScreen(
                   showFullTime = showFullTime,
                   onToggleTime = { showFullTime = !showFullTime },
                   onOpenApp = onOpenApp,
+              )
+            }
+          } else {
+            items(flatSessions, key = { it.contentKey() }) { session ->
+              // 会话的 appKey 由 aggregateGroupKey 解析而来，本身就是 appsByPackage 的键形状，
+              // 直接用会话键查表；不要拿 appKey.first（userId）去调 packageUser——
+              // 那个参数是包名，传错会让多用户记录查不到应用、图标缺失。
+              val app =
+                  if (session.latestEntry.isModuleExportRecord) null
+                  else appsByPackage[session.appKey]
+              // 内联合并：普通行 + ×N 徽章，展开看成员明细；单条记录就是普通 LogCard。
+              LogCard(
+                  entry = session.latestEntry,
+                  userId = session.appKey.first,
+                  app = app,
+                  showFullTime = showFullTime,
+                  onToggleTime = { showFullTime = !showFullTime },
+                  onOpenApp = onOpenApp,
+                  mergeCount = session.count,
+                  members = session.entries,
               )
             }
           }
@@ -303,6 +412,10 @@ private fun LogCard(
     showFullTime: Boolean,
     onToggleTime: () -> Unit,
     onOpenApp: (InstalledApp) -> Unit,
+    /** 内联合并：>1 时行尾显示 ×N 徽章，展开后渲染 [members] 里的其余成员。 */
+    mergeCount: Int = 1,
+    /** 与 [entry] 同键的成员列表（最新在前，首个即 [entry] 自身）。 */
+    members: List<LogEntry> = emptyList(),
 ) {
   val context = LocalContext.current
   var expanded by
@@ -312,6 +425,8 @@ private fun LogCard(
   val isFilesystemObservation = entry.eventRole == "observation"
   val isMediaProviderFallback = entry.identifyMethod == "media_provider_fallback"
   val hasAttributedCaller = isAttributedFilesystemObservation(entry)
+  val unverifiedResult = entry.resultGroup == "unverified:observation"
+  val hasMoreMembers = mergeCount > 1 && members.size > 1
   val displayName =
       when {
         entry.isModuleExportRecord -> entry.label.ifBlank { "存储重定向X" }
@@ -341,7 +456,9 @@ private fun LogCard(
           primaryPath.length > 48 ||
           requestPath.isNotBlank() ||
           actualPath.isNotBlank() ||
-          (!entry.ok && entry.errorText.isNotBlank())
+          (!entry.ok && entry.errorText.isNotBlank()) ||
+          unverifiedResult ||
+          hasMoreMembers
   GlassCard(
       modifier = Modifier,
       // 横向 16dp 与其他卡片一致；纵向 8dp。首行只有 34dp 图标 + 单行标题，
@@ -375,7 +492,16 @@ private fun LogCard(
               clipboard.setPrimaryClip(ClipData.newPlainText("操作规则", value))
               Toast.makeText(context, "已复制操作规则：$value", Toast.LENGTH_SHORT).show()
             },
+            unverified = unverifiedResult,
         )
+        if (mergeCount > 1) {
+          Text(
+              "×$mergeCount",
+              color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+              fontSize = 11.sp,
+              fontWeight = FontWeight.Bold,
+          )
+        }
         LogTimeText(
             text = formatLogEntryTime(entry, showFullTime),
             showFullTime = showFullTime,
@@ -438,6 +564,30 @@ private fun LogCard(
             lineHeight = 16.sp,
             fontWeight = FontWeight.Bold,
         )
+      }
+      if (expanded && unverifiedResult) {
+        Text(
+            "eBPF 观察为调用入口记录：已发起该调用，落盘结果未确认，不代表执行成功。",
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+        )
+      }
+      if (expanded && hasMoreMembers) {
+        // 内联合并的成员明细：同键的其余记录逐条渲染，一条不少；
+        // 首个成员就是代表行自身，跳过避免重复。
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          members.drop(1).forEach { member ->
+            LogCard(
+                entry = member,
+                userId = userId,
+                app = app,
+                showFullTime = showFullTime,
+                onToggleTime = onToggleTime,
+                onOpenApp = onOpenApp,
+            )
+          }
+        }
       }
     }
   }
@@ -686,21 +836,41 @@ internal fun buildLogEntryKeys(entries: List<LogEntry>): List<String> {
  * - 拿进程名当键会让 `appsByPackage` 查不到应用：卡片只能显示进程名、没有图标。
  * - 同一应用的主进程与子进程记录也会裂成两组。
  * - 这里与明细卡片的身份解析同序（显示包名 → 调用方 → 监视包名），再补「落盘进程去 `:子进程`」。
- * - 都查不到时退回记录自己的显示包名，「未知来源」这类非应用身份仍能成组、不与他组合并。
+ * - 都查不到时先按 [ProcessPackageNameAliases] 把已知进程名归一到承载包再试， 仍查不到才退回记录自己的显示包名；「未知来源」这类非应用身份仍能成组、不与他组合并。
  */
 internal fun LogEntry.aggregateGroupKey(
     appsByPackage: Map<Pair<String, String>, InstalledApp>,
     selectedUser: String,
 ): Pair<String, String> {
   val writer = processPackage.substringBefore(':')
-  for (pkg in listOf(packageName, callerPackage, watchPackage, writer)) {
+  val rawIdentities = listOf(packageName, callerPackage, watchPackage, writer)
+  for (pkg in rawIdentities) {
     if (pkg.isBlank() || pkg == "-") continue
+    val key = packageUser(pkg, selectedUser) to pkg
+    if (key in appsByPackage) return key
+  }
+  for (pkg in rawIdentities.flatMap { ProcessPackageNameAliases[it].orEmpty() }) {
     val key = packageUser(pkg, selectedUser) to pkg
     if (key in appsByPackage) return key
   }
   val pkg = packageName.ifBlank { writer }
   return packageUser(pkg, selectedUser) to pkg
 }
+
+/**
+ * 系统进程名 → 实际承载包：部分系统服务的落盘身份是进程名而非包名，聚合键拿 进程名查已装清单永远不命中，同一应用会裂成两张卡（2026-12-06 ishtar 日志实证：
+ * MediaProvider 的 `com.android.providers.media.module` 请求行与 `android.process.media` executor
+ * 观察行各成一组）。 映射只在承载包确实已装时替换，未装退回原兜底键。 候选顺序：AOSP module → GMS module → 旧形态单包。
+ */
+private val ProcessPackageNameAliases =
+    mapOf(
+        "android.process.media" to
+            listOf(
+                "com.android.providers.media.module",
+                "com.google.android.providers.media.module",
+                "com.android.providers.media",
+            ),
+    )
 
 private fun String.isIntermediateLogPackage(): Boolean =
     this == "com.google.android.providers.media.module" ||
@@ -804,9 +974,16 @@ private fun LogOperationBadge(
     filterOperation: String,
     ok: Boolean,
     onCopy: (String) -> Unit,
+    unverified: Boolean = false,
 ) {
   // 成功态跟强调色走：日志卡片上每行都有一枚绿徽章，和整体色调不搭。
-  val color = if (ok) MiuixTheme.colorScheme.primary else MiuixTheme.colorScheme.error
+  // 结果未确认的观察行（eBPF 入口探针）用中性灰——既不是成功也不是失败。
+  val color =
+      when {
+        unverified -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+        ok -> MiuixTheme.colorScheme.primary
+        else -> MiuixTheme.colorScheme.error
+      }
   val copyValue = filterOperation.ifBlank { operation }.ifBlank { "unknown" }
   Text(
       text = operation.ifBlank { "unknown" },
@@ -922,6 +1099,17 @@ private fun AppLogsDialog(
             }
       }
   val rowKeys = remember(entries) { buildLogEntryKeys(entries) }
+  // 详情弹窗与明细视图同规：合并为默认，「完整逐条」走开关。
+  var showRawEntries by remember { mutableStateOf(false) }
+  // 与明细视图一致：合并视图隐藏无配对的 eBPF 观察行（attemptOnly）。
+  val mergedEntries = remember(entries) { entries.filterNot { it.attemptOnly } }
+  val sessions =
+      remember(mergedEntries, group.userId, group.packageName) {
+        buildMonitorLogSessions(
+            mergedEntries,
+            appKeyResolver = { group.userId to group.packageName },
+        )
+      }
   CenteredDialog(show = true, onDismiss = onDismiss) {
     Column(
         modifier = Modifier.fillMaxWidth().height(560.dp),
@@ -955,15 +1143,28 @@ private fun AppLogsDialog(
             iconSize = 15.dp,
         )
       }
-      SrxSearchField(query, onQueryChange, "搜索路径")
+      SrxSearchField(
+          query,
+          onQueryChange,
+          "搜索路径",
+          trailing = {
+            SrxInlineToggleIcon(
+                icon = SrxIcons.Notes,
+                contentDescription = if (showRawEntries) "切换到合并视图" else "切换到完整逐条",
+                active = showRawEntries,
+                onClick = { showRawEntries = !showRawEntries },
+            )
+          },
+      )
       LazyColumn(
           modifier = Modifier.fillMaxSize(),
           verticalArrangement = Arrangement.spacedBy(10.dp),
           contentPadding = PaddingValues(bottom = 8.dp),
       ) {
-        if (entries.isEmpty()) {
+        val empty = if (showRawEntries) entries.isEmpty() else sessions.isEmpty()
+        if (empty) {
           item { EmptyText("没有匹配的记录") }
-        } else {
+        } else if (showRawEntries) {
           itemsIndexed(entries, key = { index, _ -> rowKeys[index] }) { _, entry ->
             LogCard(
                 userId = group.userId,
@@ -972,6 +1173,19 @@ private fun AppLogsDialog(
                 showFullTime = showFullTime,
                 onToggleTime = onToggleTime,
                 onOpenApp = onOpenApp,
+            )
+          }
+        } else {
+          items(sessions, key = { it.contentKey() }) { session ->
+            LogCard(
+                entry = session.latestEntry,
+                userId = group.userId,
+                app = app,
+                showFullTime = showFullTime,
+                onToggleTime = onToggleTime,
+                onOpenApp = onOpenApp,
+                mergeCount = session.count,
+                members = session.entries,
             )
           }
         }

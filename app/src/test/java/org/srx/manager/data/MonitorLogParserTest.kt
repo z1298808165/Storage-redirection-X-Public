@@ -105,6 +105,45 @@ class MonitorLogParserTest {
   }
 
   @Test
+  fun anchorBackendFoldsToCanonicalDataMediaForDisplay() {
+    val anchor =
+        "2026-12-06 02:00:01|com.example.app|com.example.app|CREATE|" +
+            "/storage/emulated/0/Download/第三方下载/1DMP/app.apk|ret=0|errno=0|" +
+            "event_role=request|op=fuse_create|identify_method=fuse_redirect|" +
+            "identify_reliability=high|source=fuse_redirect|" +
+            "backend=/data/adb/modules/storage.redirect.x/real_media_anchor/0/Download/第三方下载/1DMP/app.apk"
+    val entry = parseMonitorLogEntries(anchor).single()
+    assertEquals("/data/media/0/Download/第三方下载/1DMP/app.apk", entry.backendPath)
+    // 非锚点 backend 原样保留，不因归一改变既有展示。
+    val plain =
+        "2026-12-06 02:00:02|com.example.app|com.example.app|CREATE|" +
+            "/storage/emulated/0/Download/a.txt|ret=0|errno=0|event_role=request|" +
+            "op=fuse_create|identify_method=fuse_redirect|identify_reliability=high|" +
+            "source=fuse_redirect|backend=/data/media/0/Download/a.txt"
+    assertEquals("/data/media/0/Download/a.txt", parseMonitorLogEntries(plain).single().backendPath)
+  }
+
+  @Test
+  fun anchorBackendAndDataMediaBackendJoinSameSession() {
+    val request =
+        "2026-12-06 02:00:03|com.example.app|com.example.app|CREATE|" +
+            "/storage/emulated/0/Download/第三方下载/1DMP/app.apk|ret=0|errno=0|" +
+            "event_role=request|op=fuse_create|identify_method=fuse_redirect|" +
+            "identify_reliability=high|source=fuse_redirect|" +
+            "backend=/data/adb/modules/storage.redirect.x/real_media_anchor/0/Download/第三方下载/1DMP/app.apk"
+    val observation =
+        "2026-12-06 02:00:03|com.example.app|com.example.app|CREATE|" +
+            "/storage/emulated/0/Download/第三方下载/1DMP/app.apk|ret=0|errno=0|" +
+            "event_role=observation|op=create|source=ebpf|" +
+            "backend=/data/media/0/Download/第三方下载/1DMP/app.apk|observer_package=srx_daemon"
+    val sessions =
+        buildMonitorLogSessions(parseMonitorLogEntries("$request\n$observation")) { entry ->
+          Pair(entry.packageName, entry.watchPackage)
+        }
+    assertEquals(1, sessions.size)
+  }
+
+  @Test
   fun successfulCreateDoesNotHideFailedWrite() {
     val create =
         "2026-11-16 12:34:01|com.example.app|com.example.app|CREATE|" +
@@ -1664,4 +1703,169 @@ class MonitorLogParserTest {
       "2026-07-25 12:30:41|com.example.app|com.example.app|OPEN|" +
           "/storage/emulated/0/$relativePath|ret=10|errno=0|op=${operation.substringBefore(':')}|" +
           "op_filter=$operation"
+
+  /**
+   * FUSE 会话自举三连（2026-12-06 实证 140/257 行纯噪声）：每次会话 attach， MediaProvider 自举 mkdir
+   * /storage/emulated、/<user>、/<user>/Android，eBPF 观察侧 逐次上报——归属既有 android.process.media
+   * 也有触发会话的普通应用。解析层过滤 eBPF 观察侧的这类行；请求侧、深层路径与非 eBPF 来源一律保留。
+   */
+  @Test
+  fun dropsFuseSessionBootstrapMkdirs() {
+    val ebpfMkdir: (String, String) -> String = { proc, path ->
+      "2026-12-05 19:18:00|$proc|$proc|CREATE|$path|field_encoding=percent|ret=0|errno=0|" +
+          "identify_method=ebpf_uid|identify_reliability=high|event_role=observation|" +
+          "op=mkdir|source=ebpf|mask=0x100|observer_package=srx_daemon"
+    }
+    val trio =
+        listOf(
+            ebpfMkdir("android.process.media", "/storage/emulated"),
+            ebpfMkdir("android.process.media", "/storage/emulated/0"),
+            ebpfMkdir("com.miui.voiceassist", "/storage/emulated/0/Android"),
+            ebpfMkdir("com.example.game", "/storage/emulated/10"),
+        )
+    val kept =
+        listOf(
+            // 请求侧（真实创建）必须保留。
+            "2026-12-05 19:18:01|com.android.providers.media.module|com.example.game|MKDIR|" +
+                "/storage/emulated/0/Android|ret=0|errno=0|event_role=request|op=mkdir|" +
+                "source=fuse_redirect|action=passthrough",
+            // 深层路径（应用真实建目录）必须保留。
+            ebpfMkdir("com.example.game", "/storage/emulated/0/tencent/tbs"),
+            // 非 eBPF 来源不按本判据过滤。
+            "2026-12-05 19:18:02|com.example.app|com.example.app|CREATE|" +
+                "/storage/emulated/0|ret=0|errno=0|event_role=observation|op=mkdir|" +
+                "source=fuse_monitor_only",
+        )
+
+    assertEquals(emptyList<LogEntry>(), parseMonitorLogEntries(trio.joinToString("\n")))
+    assertEquals(3, parseMonitorLogEntries(kept.joinToString("\n")).size)
+  }
+
+  /**
+   * eBPF 探针挂在系统调用入口，观察行的 ret=0 是 daemon 硬编码占位而非真实结果 （2026-12-06 用户实证：路径未创建却有 ret=0 的 CREATE
+   * 记录）。解析层必须把 这类行标为「结果未确认」，绝不能被占位值伪装成成功；inotify 等真实观察链不受影响。
+   */
+  @Test
+  fun ebpfObservationResultsStayUnverified() {
+    val ebpfMkdir =
+        parseMonitorLogEntries(
+                "2026-12-05 22:56:16|com.tencent.tmgp.sgame|com.tencent.tmgp.sgame|CREATE|" +
+                    "/storage/emulated/0/tencent/tbs|field_encoding=percent|ret=0|errno=0|" +
+                    "identify_method=ebpf_uid|identify_reliability=high|event_role=observation|" +
+                    "op=mkdir|source=ebpf|mask=0x100|backend=/data/media/0/tencent/tbs|" +
+                    "observer_package=srx_daemon"
+            )
+            .single()
+    assertTrue(ebpfMkdir.ok)
+    assertEquals("unverified:observation", ebpfMkdir.resultGroup)
+
+    val inotifyMkdir =
+        parseMonitorLogEntries(
+                "2026-12-05 22:56:16|com.example.app|com.example.app|CREATE|" +
+                    "/storage/emulated/0/Download/dir|ret=0|errno=0|event_role=observation|" +
+                    "op=mkdir|source=fuse_monitor_only"
+            )
+            .single()
+    assertTrue(inotifyMkdir.ok)
+    assertEquals("ok", inotifyMkdir.resultGroup)
+
+    val ebpfOpen =
+        parseMonitorLogEntries(
+                "2026-12-05 22:56:13|com.example.app|com.example.app|OPEN|" +
+                    "/storage/emulated/0/.sys|ret=0|errno=0|identify_method=ebpf_uid|" +
+                    "identify_reliability=high|event_role=observation|op=open:write|" +
+                    "source=ebpf|mask=0x8|observer_package=srx_daemon"
+            )
+            .single()
+    assertEquals("unverified:observation", ebpfOpen.resultGroup)
+  }
+
+  /** eBPF mkdir 观察行模板：ret/errno 段可替换，用于验证不同结果语义。 */
+  private fun ebpfMkdirObservation(resultFields: String): String =
+      "2026-12-05 22:56:16|com.tencent.tmgp.sgame|com.tencent.tmgp.sgame|CREATE|" +
+          "/storage/emulated/0/tencent/tbs|field_encoding=percent|$resultFields|" +
+          "identify_method=ebpf_uid|identify_reliability=high|event_role=observation|" +
+          "op=mkdir|source=ebpf|mask=0x100|backend=/data/media/0/tencent/tbs|" +
+          "observer_package=srx_daemon"
+
+  /**
+   * kretprobe 配对探针的新格式：ret_verified=1 表示 ret/errno 来自内核真实返回， 按真实结果分组（成功 ok、失败按 errno
+   * 给可读文案）；不带该字段的行仍是 入口占位（unverified:observation）。带真实返回的孤立观察行不是 仅入口记录，照常显示（可见性判据见 exists 用例）。
+   */
+  @Test
+  fun verifiedEbpfResultsGroupByRealResult() {
+    val success =
+        parseMonitorLogEntries(ebpfMkdirObservation("ret=0|errno=0|ret_verified=1|exists=1"))
+            .single()
+    assertTrue(success.ok)
+    assertEquals("ok", success.resultGroup)
+    assertFalse(success.attemptOnly)
+    assertEquals(true, success.existsOnDisk)
+
+    val denied =
+        parseMonitorLogEntries(ebpfMkdirObservation("ret=-1|errno=1|ret_verified=1|exists=0"))
+            .single()
+    assertFalse(denied.ok)
+    assertEquals("error:1", denied.resultGroup)
+    assertEquals("失败：无权限", denied.errorText)
+    // 有内核真实返回即显示：失败也属于真实结果（目录没建出来），不受 exists=0 影响。
+    assertFalse(denied.attemptOnly)
+    assertEquals(false, denied.existsOnDisk)
+  }
+
+  /**
+   * exists= 磁盘实据判据：daemon 上报时刻对 backend 路径实测 stat 的结果， 是独立于 syscall 返回的第二套证据。
+   * - exists=1 且无真实返回 → 显示：落盘实据确证（下载中断的半截文件也有记录）。
+   * - exists=0 且无真实返回 → 隐藏：只有入口记录、没有实据（王者荣耀直写噪声）。
+   * - 字段缺失（kretprobe 之前的旧日志）→ 保守按隐藏处理。
+   */
+  @Test
+  fun existsOnDiskEvidenceControlsAttemptOnlyVisibility() {
+    val evidence = parseMonitorLogEntries(ebpfMkdirObservation("ret=0|errno=0|exists=1")).single()
+    assertEquals("unverified:observation", evidence.resultGroup)
+    assertFalse(evidence.attemptOnly)
+    assertEquals(true, evidence.existsOnDisk)
+
+    val noEvidence = parseMonitorLogEntries(ebpfMkdirObservation("ret=0|errno=0|exists=0")).single()
+    assertEquals("unverified:observation", noEvidence.resultGroup)
+    assertTrue(noEvidence.attemptOnly)
+    assertEquals(false, noEvidence.existsOnDisk)
+
+    val legacyNoField = parseMonitorLogEntries(ebpfMkdirObservation("ret=0|errno=0")).single()
+    assertTrue(legacyNoField.attemptOnly)
+    assertEquals(null, legacyNoField.existsOnDisk)
+
+    // 字段冲突（ambiguous）时不能采信任何证据行，保守隐藏。
+    val ambiguousLine = ebpfMkdirObservation("ret=0|errno=0|ret_verified=1|ret=0|exists=1")
+    val ambiguous = parseMonitorLogEntries(ambiguousLine).single()
+    assertTrue(ambiguous.attemptOnly)
+    assertEquals(null, ambiguous.existsOnDisk)
+  }
+
+  @Test
+  fun unpairedEbpfObservationsHiddenAsAttemptOnly() {
+    // 请求行与非 eBPF 观察行不是「仅入口」记录，永不隐藏。
+    val request =
+        parseMonitorLogEntries(
+                "2026-12-05 22:56:16|com.android.providers.media.module|com.example.game|MKDIR|" +
+                    "/storage/emulated/0/Android|ret=0|errno=0|event_role=request|op=mkdir|" +
+                    "source=fuse_redirect|action=passthrough"
+            )
+            .single()
+    assertFalse(request.attemptOnly)
+    val inotifyObservation =
+        parseMonitorLogEntries(
+                "2026-12-05 22:56:16|com.example.app|com.example.app|CREATE|" +
+                    "/storage/emulated/0/Download/dir|ret=0|errno=0|event_role=observation|" +
+                    "op=mkdir|source=fuse_monitor_only"
+            )
+            .single()
+    assertFalse(inotifyObservation.attemptOnly)
+
+    // 无任何证据（无真实返回、无 exists 字段）的孤立 eBPF 观察行保守隐藏；
+    // 带证据的可见性由 existsOnDiskEvidenceControlsAttemptOnlyVisibility 单独覆盖。
+    val legacy = parseMonitorLogEntries(ebpfMkdirObservation("ret=0|errno=0")).single()
+    assertEquals("unverified:observation", legacy.resultGroup)
+    assertTrue(legacy.attemptOnly)
+  }
 }

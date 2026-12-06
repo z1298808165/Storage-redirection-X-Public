@@ -339,6 +339,8 @@ struct WatchStart {
 }
 
 /// 供 `ebpf_monitor` 调用：把一条内核侧采集的事件按监视记录格式落盘。
+// quality-allow(lint-suppression): 参数随真实结果透传增长，打包重构波及两个后端调用链。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_ebpf_observation(
     package_name: &str,
     display_path: &str,
@@ -347,6 +349,8 @@ pub(crate) fn emit_ebpf_observation(
     mask: u32,
     tgid: u32,
     uid: i32,
+    ret: i32,
+    ret_verified: bool,
 ) {
     events::emit_ebpf_observation(
         package_name,
@@ -356,6 +360,8 @@ pub(crate) fn emit_ebpf_observation(
         mask,
         tgid,
         uid,
+        ret,
+        ret_verified,
     );
 }
 
@@ -1514,6 +1520,8 @@ impl RegularAppMonitor {
                 watcher.source,
                 mask,
                 operation_name,
+                0,
+                false,
             );
         }
     }

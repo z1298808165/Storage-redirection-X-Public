@@ -665,20 +665,6 @@ pub fn main_entry() -> i32 {
     write_daemon_pid_file();
     log::info!("daemon start");
 
-    // eBPF 采集：能挂上就与 inotify 并行跑（同一写入会被日志层的短窗去重合并），
-    // 挂不上（无 BTF / tracefs 不可写 / bpf() 被拒）则完全不启动，退回 inotify。
-    // 探针加载有可观的耗时（16 个符号查找 + 逐个加载），同步执行会拖慢 daemon
-    // 就绪，让启动窗口内特化的应用拿不到存储视图（CI Android 15 冷启动实测，
-    // 子进程一律 126 退出）——因此放到后台线程，不阻塞主启动路径。
-    // 会话泄漏到进程退出：perf 挂载随进程消亡自动解除；tracefs 里残留的 kprobe
-    // 事件由下一个 daemon 启动时的 remove_stale_probes 兜底清理。
-    let _ = std::thread::Builder::new()
-        .name("srx-ebpf-start".to_string())
-        .spawn(|| {
-            let session = crate::ebpf_monitor::start();
-            std::mem::forget(session);
-        });
-
     // legacy scoped 会话清理不依赖运行开关：即使模块停用，历史泄漏的 srx_fuse 仍会占用 pid 与线程预算，启动阶段能清就清。
     let legacy_scoped_retired = retire_legacy_scoped_sessions();
 
@@ -692,6 +678,17 @@ pub fn main_entry() -> i32 {
     if !config.init(None) {
         log::warn!("daemon config init failed");
         return 1;
+    }
+
+    // eBPF 采集：按「监视采集方式」配置决定是否拉起（默认 inotify，不启动）。探针
+    // 加载有可观的耗时（16 个符号查找 + 逐个加载），同步执行会拖慢 daemon 就绪，
+    // 让启动窗口内特化的应用拿不到存储视图（CI Android 15 冷启动实测，子进程一律
+    // 126 退出）——因此放到后台线程，不阻塞主启动路径。挂不上钩子时状态文件记录
+    // 原因，inotify 目录树照常接管。会话由 ebpf_monitor 持有：运行期「采集方式」
+    // 切换走 sync_backend（stop 走 Drop 解绑路径），不再泄漏到进程退出。
+    // tracefs 里残留的 kprobe 事件由下一个 daemon 启动时的 remove_stale_probes 兜底清理。
+    if config.monitor_backend() == crate::config::MonitorBackendMode::Ebpf {
+        spawn_ebpf_backend_thread();
     }
     crate::fuse_redirect::config::refresh_fuse_capability_snapshot("daemon_start");
     policy::refresh_shared_uid_cache();
@@ -812,6 +809,22 @@ pub fn main_entry() -> i32 {
             });
         }
         let current = config.config_version();
+        // 「监视采集方式」切换：配置变化时把 eBPF 会话同步到请求的后端。
+        // 启动路径放后台线程（探针加载秒级）；停止路径同样秒级，完成后置位的
+        // FALLBACK_REQUESTED 正好被本轮随后的 reconfigure 消费，强制重建目录树，
+        // 切换秒级生效、无监测空窗。重复唤醒无害：sync_backend 内部有启动在途
+        // 与已激活的把关，多余调用直接返回。
+        if did_reload || current != before {
+            match config.monitor_backend() {
+                crate::config::MonitorBackendMode::Ebpf if !crate::ebpf_monitor::is_active() => {
+                    spawn_ebpf_backend_thread();
+                }
+                crate::config::MonitorBackendMode::Inotify if crate::ebpf_monitor::is_active() => {
+                    crate::ebpf_monitor::sync_backend(crate::config::MonitorBackendMode::Inotify);
+                }
+                _ => {}
+            }
+        }
         let control_reconcile = crate::log_daemon::take_reconcile_request();
         let policy_register = crate::log_daemon::take_policy_register_request();
         let periodic_reconcile = should_periodic_reconcile(&mut last_periodic_reconcile_ms);
@@ -1089,6 +1102,23 @@ fn wait_for_daemon_events(
         && fds[1].fd == host_pidfd
         && (host_revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0;
     (host_exited, control_woken)
+}
+
+/// 后台线程内同步 eBPF 会话与配置请求的采集后端。
+///
+/// 只在「监视采集方式」切到 ebpf 且会话未在跑时真正启动（start 秒级、含重试）；
+/// 切回 inotify 的停止路径秒级，由配置变更回调在线程内同步执行。START_INFLIGHT
+/// 由 [`crate::ebpf_monitor::sync_backend`] 内部把关，重复唤醒不会重入启动。
+fn spawn_ebpf_backend_thread() {
+    let _ = std::thread::Builder::new()
+        .name("srx-ebpf-start".to_string())
+        .spawn(|| {
+            let backend = SettingsHub::instance().monitor_backend();
+            if backend != crate::config::MonitorBackendMode::Ebpf {
+                return;
+            }
+            crate::ebpf_monitor::sync_backend(backend);
+        });
 }
 
 fn start_file_monitor_thread() -> Option<Arc<FileMonitorSync>> {

@@ -135,6 +135,79 @@ class LogsScreenAggregationTest {
   }
 
   @Test
+  fun mediaProviderProcessNameGroupsUnderItsPackage() {
+    // android.process.media 是 MediaProvider 的进程名而非包名：executor 观察行的
+    // 落盘身份是它，聚合时必须归一到已装承载包，否则同一应用裂成两张卡
+    // （2026-12-06 ishtar 日志实证：module 请求行与 android.process.media 观察行各成一组）。
+    val apps = appIndex("com.android.providers.media.module")
+    val writer =
+        entry(
+            processPackage = "android.process.media",
+            identifyMethod = "executor",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+    val packageRow =
+        entry(
+            processPackage = "com.android.providers.media.module",
+            identifyMethod = "executor",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+
+    assertEquals(packageRow.aggregateGroupKey(apps, "0"), writer.aggregateGroupKey(apps, "0"))
+  }
+
+  @Test
+  fun mediaProviderProcessNameFallsBackToLegacyPackage() {
+    // 旧形态设备的承载包是 com.android.providers.media：module 未装时归到旧包。
+    val apps = appIndex("com.android.providers.media")
+    val writer =
+        entry(
+            processPackage = "android.process.media",
+            identifyMethod = "executor",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+
+    assertEquals("com.android.providers.media", writer.aggregateGroupKey(apps, "0").second)
+  }
+
+  @Test
+  fun mediaProviderProcessNameResolvesGmsVariant() {
+    // GMS 设备的承载包是 com.google.android.providers.media.module：AOSP 名单
+    // 之外还有这一形态，缺失会让 GMS 设备上同样裂成两张卡。
+    val apps = appIndex("com.google.android.providers.media.module")
+    val writer =
+        entry(
+            processPackage = "android.process.media",
+            identifyMethod = "executor",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+
+    assertEquals(
+        "com.google.android.providers.media.module",
+        writer.aggregateGroupKey(apps, "0").second,
+    )
+  }
+
+  @Test
+  fun processNameWithoutInstalledHostKeepsRawGroup() {
+    // 承载候选包都不在已装清单时不得误并进其它组：保持原兜底键独立成组。
+    val apps = appIndex(IdmPackage)
+    val writer =
+        entry(
+            processPackage = "android.process.media",
+            identifyMethod = "executor",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+
+    assertEquals("android.process.media", writer.aggregateGroupKey(apps, "0").second)
+  }
+
+  @Test
   fun ebpfUidObservationWithPackageNameIsAttributed() {
     // eBPF 后端的观察记录（uid→唯一包解析）必须显示真实来源应用，
     // 不能落进「文件系统观察」兜底（ishtar 日志里 QQ 记录的显示问题）。

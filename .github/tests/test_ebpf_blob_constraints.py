@@ -29,6 +29,8 @@ LD_IMM64 = 0x18
 # 加载器约定的 map 占位常量（高 32 位），见 assets/ebpf/README.md。
 MAGIC_RING = 0x5A5A1234
 MAGIC_DROP = 0x5A5A7777
+# 配对探针（mkdir/mkdirat）的暂存表占位常量。
+MAGIC_INFLIGHT = 0x5A5A8888
 
 # 允许出现的 opcode 白名单（ld_imm64 的第二半是 0x00，一并放行）。
 # 标注为各 opcode 首次可用的内核版本；全部 ≤5.1，而 ringbuf 地板是 5.8。
@@ -98,7 +100,26 @@ class EbpfBlobConstraintTest(unittest.TestCase):
     def setUp(self):
         blobs = sorted(EBPF_DIR.glob("ev_*.bin"))
         self.blobs = blobs
-        self.assertEqual(len(blobs), 32, "应有 16 条程序 × 2 架构 = 32 个指令块")
+        self.assertEqual(
+            len(blobs),
+            36,
+            "应有 18 条程序（含 mkdir/mkdirat 的 kentry/kret 配对）× 2 架构 = 36 个指令块",
+        )
+
+    @staticmethod
+    def expected_magics(name: str):
+        """按程序变体要求不同的 map 占位常量集合。
+
+        - kentry（配对入口）：只暂存到 inflight map，不写 ringbuf；
+          暂存失败计丢事件（drop）。
+        - kret（配对返回）：ringbuf 上送 + 丢事件计数 + inflight 查删。
+        - 直报（其余全部）：ringbuf 上送 + 丢事件计数。
+        """
+        if "_kentry_" in name:
+            return {MAGIC_INFLIGHT, MAGIC_DROP}
+        if "_kret_" in name:
+            return {MAGIC_RING, MAGIC_DROP, MAGIC_INFLIGHT}
+        return {MAGIC_RING, MAGIC_DROP}
 
     def test_no_atomic_instructions(self):
         """fetch 原子指令是 5.15 arm64 JIT 524 的直接根因，全量禁用。"""
@@ -131,8 +152,12 @@ class EbpfBlobConstraintTest(unittest.TestCase):
         """加载器按魔法常量识别 map 指针并改写 fd，丢了就无法加载。"""
         for blob in self.blobs:
             _, magic_imms = decode_instructions(blob.read_bytes())
-            self.assertIn(MAGIC_RING, magic_imms, f"{blob.name} 缺 ringbuf map 占位常量")
-            self.assertIn(MAGIC_DROP, magic_imms, f"{blob.name} 缺丢事件计数 map 占位常量")
+            missing = self.expected_magics(blob.name) - set(magic_imms)
+            self.assertEqual(
+                missing,
+                set(),
+                f"{blob.name} 缺 map 占位常量 {[hex(m) for m in missing]}",
+            )
 
     def test_events_c_has_no_gcc_atomics(self):
         """源码层面禁用 __sync_* 内建：会生成 BPF_ATOMIC（理由同上）。

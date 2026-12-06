@@ -5,6 +5,17 @@
 //   所以先按 PTREGS_ARG 取出那个指针，再按各架构的寄存器序号取值。
 // - arm64：x0..x30 + sp/pc/pstate，openat 是 (x0 dfd, x1 name, x2 flags)。
 // - x86_64：r15..ss 共 21 项，openat 是 (di dfd, si name, dx flags, r10 mode)。
+//
+// 配对探针（仅 mkdir/mkdirat，build.sh 用 -DKENTRY/-DKRET 各编出一条程序）：
+// - KENTRY（入口）：事件只暂存 inflight map（key=pid_tgid），不上送；
+// - KRET（返回）：查表取回暂存事件、读真实返回值、填进 evt 的 ret 字段后
+//   一次性上送再删表项。
+//   为什么必须配对：kprobe 挂在入口，此处拿不到返回值；daemon 硬编码
+//   ret=0 会把失败伪装成成功（王者 tencent/tbs 实证：路径从未落盘却显示
+//   成功）。真实结果只有内核知道，必须从返回探针读。返回值寄存器：
+//   arm64 是 x0 = regs[0]，x86_64 是 rax = regs[10]。事件数不变（每次
+//   调用恰一条），mkdir 低频，LRU map 自淘汰无泄漏；同线程 syscall 串行，
+//   键无碰撞（信号处理器打断+重启的两次进入各自完整配对，计数仍正确）。
 typedef unsigned int __u32;
 typedef unsigned long long __u64;
 
@@ -26,6 +37,11 @@ typedef unsigned long long __u64;
 #endif
 #ifndef PTREGS_ARG
 #define PTREGS_ARG 0
+#endif
+// kretprobe 的 ctx 是返回点的 pt_regs 本体（不再是 syscall 包装函数的
+// 参数指针），返回值所在寄存器下标由 build.sh 按架构传入。
+#ifndef RET_ARG
+#define RET_ARG 0
 #endif
 #ifndef KIND
 #define KIND 1
@@ -49,7 +65,10 @@ struct evt {
     int dfd;
     int dfd2;
     __u32 flags;
-    __u32 pad;
+    // 配对探针（KRET）填内核真实返回值：>=0 成功，<0 为 -errno。
+    // 直报事件与 KENTRY 暂存时的值恒为 0（入口处拿不到结果，
+    // 用户态据 ret_verified 字段区分占位与真实结果）。
+    int ret;
     char path[PATH_MAX];
     char path2[PATH_MAX];
 };
@@ -64,6 +83,8 @@ static long (*bpf_ringbuf_output)(void *ringbuf, void *data, __u64 size, __u64 f
 // 这样不需要排除表，也就不需要任何周期性刷新。
 static long (*bpf_get_current_comm)(void *buf, __u32 size) = (void *)16;
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
+static long (*bpf_map_update_elem)(void *map, const void *key, const void *value, __u64 flags) = (void *)2;
+static long (*bpf_map_delete_elem)(void *map, const void *key) = (void *)3;
 
 #define W(a, b, c, d, e, f, g, h) \
     ((__u64)(a) | ((__u64)(b) << 8) | ((__u64)(c) << 16) | ((__u64)(d) << 24) | \
@@ -76,6 +97,9 @@ static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 // 用户态周期读取并在变化时告警——inotify 有 IN_Q_OVERFLOW 补偿，ring 没有，
 // 至少要能观测到"丢了"。
 #define DROP_MAP_PTR ((void *)(long)0x5a5a777700000000ULL)
+// 配对探针的暂存表（BPF_MAP_TYPE_LRU_HASH，key=pid_tgid，容量见
+// ebpf_monitor.rs 的创建参数）。入口存、返回取，超时残留由 LRU 自淘汰。
+#define INFLIGHT_MAP_PTR ((void *)(long)0x5a5a888800000000ULL)
 
 // 与监视器的口径对齐：只记写打开。
 #define O_ACCMODE_MASK 3u
@@ -119,33 +143,33 @@ static int path_allowed(const struct evt *e)
     return 0;
 }
 
-__attribute__((section(".text"), used))
-int probe_evt(struct probe_ctx *ctx)
+// 入口侧公共逻辑：读 pt_regs、读路径、跑过滤器。返回 0 表示 e 已就绪；
+// 非 0 表示丢弃（模块自身进程 / 非写打开 / 路径不在监视范围 / 读取失败）。
+static int collect_evt(struct probe_ctx *ctx, struct evt *e)
 {
     struct kernel_pt_regs *regs = (struct kernel_pt_regs *)ctx->regs[PTREGS_ARG];
 
     if (is_module_process())
-        return 0;
+        return -1;
     __u64 pidtgid = bpf_get_current_pid_tgid();
     __u32 tgid = (__u32)(pidtgid >> 32);
 
     void *fname = 0;
     if (bpf_probe_read_kernel(&fname, sizeof(fname), &regs->regs[FNAME_ARG]) != 0)
-        return 0;
+        return -1;
 
-    struct evt e = {};
-    e.kind = KIND;
-    e.tgid = tgid;
-    e.pid = (__u32)pidtgid;
-    e.uid = (__u32)bpf_get_current_uid_gid();
+    e->kind = KIND;
+    e->tgid = tgid;
+    e->pid = (__u32)pidtgid;
+    e->uid = (__u32)bpf_get_current_uid_gid();
 #if READ_DFD
-    if (bpf_probe_read_kernel(&e.dfd, sizeof(e.dfd), &regs->regs[DFD_ARG]) != 0)
-        e.dfd = -100;
+    if (bpf_probe_read_kernel(&e->dfd, sizeof(e->dfd), &regs->regs[DFD_ARG]) != 0)
+        e->dfd = -100;
 #else
-    e.dfd = -100;
+    e->dfd = -100;
 #endif
 
-    e.flags = FLAGS_NA;
+    e->flags = FLAGS_NA;
 #if KIND == 1 || KIND == 3
 #if KIND == 3
     // openat2(dfd, filename, struct open_how *how, size)：flags 在 how 的第一个字段。
@@ -153,45 +177,94 @@ int probe_evt(struct probe_ctx *ctx)
     if (bpf_probe_read_kernel(&how_ptr, sizeof(how_ptr), &regs->regs[FLAGS_ARG]) == 0 && how_ptr != 0) {
         __u64 how_flags = 0;
         if (bpf_probe_read_user(&how_flags, sizeof(how_flags), (const void *)how_ptr) == 0)
-            e.flags = (__u32)how_flags;
+            e->flags = (__u32)how_flags;
     }
 #else
     unsigned long long raw_flags = 0;
     if (bpf_probe_read_kernel(&raw_flags, sizeof(raw_flags), &regs->regs[FLAGS_ARG]) == 0)
-        e.flags = (__u32)raw_flags;
+        e->flags = (__u32)raw_flags;
 #endif
-    if (e.flags != FLAGS_NA && !is_writable_open(e.flags))
-        return 0;
+    if (e->flags != FLAGS_NA && !is_writable_open(e->flags))
+        return -1;
 #endif
 
-    if (bpf_probe_read_user_str(e.path, sizeof(e.path), fname) < 1)
-        return 0;
+    if (bpf_probe_read_user_str(e->path, sizeof(e->path), fname) < 1)
+        return -1;
 
 #ifdef PATH2_ARG
     void *fname2 = 0;
     if (bpf_probe_read_kernel(&fname2, sizeof(fname2), &regs->regs[PATH2_ARG]) == 0)
-        bpf_probe_read_user_str(e.path2, sizeof(e.path2), fname2);
+        bpf_probe_read_user_str(e->path2, sizeof(e->path2), fname2);
 #if READ_DFD
-    if (bpf_probe_read_kernel(&e.dfd2, sizeof(e.dfd2), &regs->regs[DFD2_ARG]) != 0)
-        e.dfd2 = -100;
+    if (bpf_probe_read_kernel(&e->dfd2, sizeof(e->dfd2), &regs->regs[DFD2_ARG]) != 0)
+        e->dfd2 = -100;
 #else
-    e.dfd2 = -100;
+    e->dfd2 = -100;
 #endif
 #endif
 
-    if (!path_allowed(&e))
-        return 0;
-    if (bpf_ringbuf_output(RING_MAP_PTR, &e, sizeof(e), 0) != 0) {
-        __u32 key = 0;
-        __u64 *dropped = bpf_map_lookup_elem(DROP_MAP_PTR, &key);
-        if (dropped)
-            // 普通累加而非 __sync_fetch_and_add：后者生成 BPF_STX|BPF_ATOMIC 且
-            // imm=BPF_ADD|BPF_FETCH，5.15 的 arm64 JIT 只认纯 BPF_ADD（5.10 甚至
-            // 没有任何 BPF_ATOMIC 分支），fetch 变体直接 -EINVAL → 程序加载失败
-            // （errno=524 ENOTSUPP），16 条程序全军覆没。这里是 per-CPU 数组 map
-            // 的本 CPU 值，kprobe 原子上下文内同 CPU 不会并发跑两条程序，普通
-            // 累加语义等价。
-            (*dropped) += 1;
-    }
+    if (!path_allowed(e))
+        return -1;
     return 0;
 }
+
+// 暂存/上送失败都算丢事件：同一张 per-CPU 计数表（key 恒为 0）。
+// 普通累加而非 __sync_fetch_and_add：后者生成 BPF_STX|BPF_ATOMIC 且
+// imm=BPF_ADD|BPF_FETCH，5.15 的 arm64 JIT 只认纯 BPF_ADD（5.10 甚至
+// 没有任何 BPF_ATOMIC 分支），fetch 变体直接 -EINVAL → 程序加载失败
+// （errno=524 ENOTSUPP）。这里是 per-CPU 数组 map 的本 CPU 值，kprobe
+// 原子上下文内同 CPU 不会并发跑两条程序，普通累加语义等价。
+static void count_drop(void)
+{
+    __u32 key = 0;
+    __u64 *dropped = bpf_map_lookup_elem(DROP_MAP_PTR, &key);
+    if (dropped)
+        (*dropped) += 1;
+}
+
+#if defined(KENTRY)
+// 入口（配对）：只暂存。返回探针查不到这条调用时记录会缺一条，
+// 暂存失败与 ringbuf 满同责，计入丢事件。
+__attribute__((section(".text"), used))
+int probe_evt(struct probe_ctx *ctx)
+{
+    struct evt e = {};
+    if (collect_evt(ctx, &e) != 0)
+        return 0;
+    __u64 key = bpf_get_current_pid_tgid();
+    if (bpf_map_update_elem(INFLIGHT_MAP_PTR, &key, &e, 0) != 0)
+        count_drop();
+    return 0;
+}
+#elif defined(KRET)
+// 返回（配对）：读真实返回值、上送、删表项。查表未命中（暂存失败 /
+// 残留被 LRU 淘汰）直接退出，不伪造事件。
+__attribute__((section(".text"), used))
+int probe_evt(struct probe_ctx *ctx)
+{
+    __u64 key = bpf_get_current_pid_tgid();
+    struct evt *e = bpf_map_lookup_elem(INFLIGHT_MAP_PTR, &key);
+    if (!e)
+        return 0;
+    unsigned long long result = 0;
+    if (bpf_probe_read_kernel(&result, sizeof(result), &ctx->regs[RET_ARG]) != 0)
+        return 0;
+    e->ret = (int)result;
+    if (bpf_ringbuf_output(RING_MAP_PTR, e, sizeof(*e), 0) != 0)
+        count_drop();
+    bpf_map_delete_elem(INFLIGHT_MAP_PTR, &key);
+    return 0;
+}
+#else
+// 直报（其余 syscall）：入口即上送，ret 恒 0（入口处拿不到真实结果）。
+__attribute__((section(".text"), used))
+int probe_evt(struct probe_ctx *ctx)
+{
+    struct evt e = {};
+    if (collect_evt(ctx, &e) != 0)
+        return 0;
+    if (bpf_ringbuf_output(RING_MAP_PTR, &e, sizeof(e), 0) != 0)
+        count_drop();
+    return 0;
+}
+#endif

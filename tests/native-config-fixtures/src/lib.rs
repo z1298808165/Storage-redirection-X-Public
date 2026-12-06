@@ -248,10 +248,35 @@ struct SettingsState {
     is_fuse_fix_enabled: bool,
     is_fuse_daemon_redirect_enabled: bool,
     storage_backend_mode: StorageBackendMode,
+    monitor_backend: MonitorBackendMode,
     is_verbose_logging_enabled: bool,
     monitor_filters: MonitorFilterConfig,
     apps: HashMap<String, AppProfile>,
     should_log_summary: bool,
+}
+
+/// 与主仓库 `src/config.rs` 的同名类型语义一致：缺失/未知值回落默认 inotify。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MonitorBackendMode {
+    #[default]
+    Inotify,
+    Ebpf,
+}
+
+impl MonitorBackendMode {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("ebpf") => Self::Ebpf,
+            _ => Self::Inotify,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inotify => "inotify",
+            Self::Ebpf => "ebpf",
+        }
+    }
 }
 
 impl SettingsState {
@@ -261,6 +286,7 @@ impl SettingsState {
             is_fuse_fix_enabled: true,
             is_fuse_daemon_redirect_enabled: false,
             storage_backend_mode: StorageBackendMode::Auto,
+            monitor_backend: MonitorBackendMode::Inotify,
             is_verbose_logging_enabled: false,
             monitor_filters: MonitorFilterConfig::default(),
             apps: HashMap::new(),
@@ -377,6 +403,13 @@ pub fn parse_storage_backend_mode(json: &str, legacy_fuse_enabled: bool) -> &'st
     state.is_fuse_daemon_redirect_enabled = legacy_fuse_enabled;
     assert!(ingest::parse_global_config(&mut state, json));
     state.storage_backend_mode.as_str()
+}
+
+/// 解析全局配置里的「监视采集方式」，供 Python 守卫用 JSON 夹具对齐 daemon 行为。
+pub fn parse_monitor_backend(json: &str) -> &'static str {
+    let mut state = SettingsState::new();
+    assert!(ingest::parse_global_config(&mut state, json));
+    state.monitor_backend.as_str()
 }
 
 /// 以给定的“上一次生效排除列表”为起点解析监视过滤配置，返回解析结果与解析后的列表。

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,6 +17,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -34,6 +36,7 @@ import org.srx.manager.SrxProgressiveListPage
 import org.srx.manager.data.AppConfig
 import org.srx.manager.data.ConfigDir
 import org.srx.manager.data.ConfigTemplate
+import org.srx.manager.data.EbpfMonitorState
 import org.srx.manager.data.GlobalConfig
 import org.srx.manager.data.UiPreferences
 import org.srx.manager.srxSuccessColor
@@ -107,6 +110,8 @@ internal fun SettingsScreen(
   var showAutoTemplatePicker by remember { mutableStateOf(false) }
   var showAutoTemplateEmptyEnable by remember { mutableStateOf(false) }
   var showAutoTemplateEmptyInfo by remember { mutableStateOf(false) }
+  /** 待确认的监视采集方式切换目标；确认弹窗的「确认切换」真正写回配置。 */
+  var pendingMonitorBackend by remember { mutableStateOf<String?>(null) }
   val autoTemplateInUseId = global.autoEnableNewAppsTemplateId
   val autoTemplate =
       remember(state.templates, global.autoEnableNewAppsTemplateId) {
@@ -160,6 +165,25 @@ internal fun SettingsScreen(
               checked = global.fileMonitorEnabled,
               onCheckedChange = { onGlobal(global.copy(fileMonitorEnabled = it)) },
           )
+        }
+        item {
+          org.srx.manager.SrxDropdownRow(
+              title = "监视采集方式",
+              items = listOf("inotify（默认）", "eBPF"),
+              selectedIndex = if (global.monitorBackend == "ebpf") 1 else 0,
+              onSelectedIndexChange = { index ->
+                val target = if (index == 1) "ebpf" else "inotify"
+                if (target != global.monitorBackend) pendingMonitorBackend = target
+              },
+              startAction = { SettingsRowIcon(SrxIcons.Tune) },
+          )
+        }
+        // 实际生效后端只在配置为 eBPF 时才有展示价值（inotify 恒为 inotify）；
+        // 行数保持恒定，显隐在行内判断：分组的 item 增删不可靠（关闭开关后行不消失）。
+        item {
+          if (global.monitorBackend == "ebpf") {
+            MonitorBackendStatusLine(state = state.dashboard.monitorBackendState)
+          }
         }
         item {
           CompactSwitchRow(
@@ -386,6 +410,44 @@ internal fun SettingsScreen(
         primary = true,
     )
   }
+  pendingMonitorBackend?.let { target ->
+    CenteredDialog(
+        title = "切换监视采集方式",
+        show = true,
+        onDismiss = { pendingMonitorBackend = null },
+    ) {
+      Column(Modifier.fillMaxWidth()) {
+        Text(
+            "切换后文件监视将改用${if (target == "ebpf") "eBPF" else "inotify"}采集记录：",
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+        )
+        Spacer(Modifier.height(10.dp))
+        MonitorBackendCompareTable()
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "切换即时生效（秒级过渡）",
+            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+            fontSize = 11.sp,
+            lineHeight = 15.sp,
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+          GlassTextButton("取消", { pendingMonitorBackend = null }, modifier = Modifier.weight(1f))
+          GlassTextButton(
+              "确认切换",
+              {
+                pendingMonitorBackend = null
+                onGlobal(global.copy(monitorBackend = target))
+              },
+              modifier = Modifier.weight(1f),
+              primary = true,
+          )
+        }
+      }
+    }
+  }
   editingTemplate?.let { template ->
     TemplateEditorDialog(
         template = template,
@@ -433,5 +495,96 @@ internal fun SettingsScreen(
         }
       }
     }
+  }
+}
+
+/**
+ * 「监视采集方式」配置为 eBPF 时的实际生效状态行。
+ *
+ * 配置值与实际生效可能不一致：内核不支持 kprobe 时 daemon 启动失败会自动回退 inotify， 这里如实显示回退结果而不是照抄配置值。状态来自
+ * logs/.ebpf_state（daemon 侧落盘）。
+ */
+@Composable
+private fun MonitorBackendStatusLine(state: EbpfMonitorState?) {
+  val summaryColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
+  val (text, color) =
+      when {
+        state == null -> "实际生效：未知（尚未读到 daemon 状态）" to summaryColor
+        state.running && state.degraded ->
+            "实际生效：eBPF（部分关键钩子缺失，记录可能不全）" to MiuixTheme.colorScheme.error
+        state.running -> "实际生效：eBPF" to srxSuccessColor()
+        else -> "实际生效：已回退 inotify（内核不支持 kprobe）" to MiuixTheme.colorScheme.error
+      }
+  Text(
+      text,
+      color = color,
+      fontSize = 12.sp,
+      lineHeight = 16.sp,
+      modifier =
+          Modifier.fillMaxWidth().padding(start = 24.dp, end = 16.dp, top = 2.dp, bottom = 9.dp),
+  )
+}
+
+/** 监视采集方式确认弹窗里的对比表：三列矩阵，事项列窄、两侧值列宽，行间用分组分隔线。 */
+@Composable
+private fun MonitorBackendCompareTable() {
+  val rows =
+      listOf(
+          Triple("内存占用", "占用偏大，随目录增长", "固定，占用小"),
+          Triple("覆盖范围", "✓", "✓"),
+          Triple("归因", "✓", "✓"),
+          Triple("rename 记录", "拆成两条", "一条带新旧路径 ✓"),
+          Triple("持续写入", "一条记录", "多条记录"),
+          Triple("内核要求", "无", "需 kprobe（不支持会自动回退）"),
+      )
+  Column(Modifier.fillMaxWidth()) {
+    MonitorBackendCompareRow("事项", "inotify", "eBPF", header = true)
+    ConfigDivider()
+    rows.forEachIndexed { index, (item, inotify, ebpf) ->
+      MonitorBackendCompareRow(item, inotify, ebpf)
+      if (index != rows.lastIndex) ConfigDivider()
+    }
+  }
+}
+
+@Composable
+private fun MonitorBackendCompareRow(
+    item: String,
+    inotify: String,
+    ebpf: String,
+    header: Boolean = false,
+) {
+  val weight = if (header) FontWeight.Bold else FontWeight.Normal
+  val color =
+      if (header) MiuixTheme.colorScheme.onSurface
+      else MiuixTheme.colorScheme.onSurfaceVariantSummary
+  Row(
+      modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+      verticalAlignment = Alignment.Top,
+  ) {
+    Text(
+        item,
+        modifier = Modifier.weight(1f),
+        color = color,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontWeight = weight,
+    )
+    Text(
+        inotify,
+        modifier = Modifier.weight(1.35f),
+        color = color,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontWeight = weight,
+    )
+    Text(
+        ebpf,
+        modifier = Modifier.weight(1.5f),
+        color = color,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+        fontWeight = weight,
+    )
   }
 }

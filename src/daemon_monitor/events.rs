@@ -141,6 +141,8 @@ fn is_exact_provider_caller_identity(identity: &MonitorIdentity) -> bool {
 /// 共享 uid 组时，沿用与 inotify 完全一致的反查链（path_owner → 请求提示 →
 /// owner_uid → 公共路径归属）；反查链也失败时按执行者身份记录（完整 cmdline
 /// 优先，comm 兜底），不构造伪造包名。
+// quality-allow(lint-suppression): 参数随真实结果与磁盘实据透传增长，打包重构波及面不抵收益。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_ebpf_observation(
     package_name: &str,
     display_path: &str,
@@ -149,6 +151,8 @@ pub(super) fn emit_ebpf_observation(
     mask: u32,
     tgid: u32,
     uid: i32,
+    ret: i32,
+    ret_verified: bool,
 ) {
     // 总开关优先：inotify 侧在关闭监视时根本不建树，eBPF 也必须停笔，
     // 否则"关掉文件监控"之后日志还在长。
@@ -248,9 +252,13 @@ pub(super) fn emit_ebpf_observation(
         "ebpf",
         mask,
         operation_name,
+        ret,
+        ret_verified,
     );
 }
 
+// quality-allow(lint-suppression): 请求行与观察行共用落盘入口，参数为两链路字段的并集。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_monitor_event(
     identity: &MonitorIdentity,
     paths: &MonitorEventPaths,
@@ -258,6 +266,8 @@ pub(super) fn emit_monitor_event(
     source: &str,
     mask: u32,
     operation_name: &str,
+    ret: i32,
+    ret_verified: bool,
 ) {
     if identity.package_name.is_empty() || paths.display_path.is_empty() {
         return;
@@ -284,19 +294,53 @@ pub(super) fn emit_monitor_event(
     ) {
         return;
     }
+    // 结果字段：请求行/观察行共用同一套编码（成功 ret=<fd 或 0>、errno=0；
+    // 失败 ret=-1、errno=<具体值>）。`ret_verified=1` 显式声明这两个值来自
+    // 内核真实返回（kretprobe 配对探针，仅 mkdir/mkdirat）；缺省时仍是
+    // 入口占位值，解析层据该字段决定结果可信与否，旧日志不受影响。
+    // exists=：上报时刻对落盘路径的一次 stat 实据（仅 eBPF 观察行携带）。
+    // eBPF 挂在系统调用层，「调用发生过」不等于「文件落下了」——解析层以该
+    // 字段区分真实落地（exists=1）与探测空转（exists=0），未验证且实测无文件
+    // 的行默认隐藏（用户拍板的磁盘实据判据）。事件驱动零轮询，挂在过滤后
+    // 的低频 emit 路径上。
+    // 时点差异（2026-12-06 模拟器实测）：mkdir/mkdirat 由 kretprobe 出口上报，
+    // stat 是事后实据，exists=1 即「已落地」；open 系在入口上报（无返回探针，
+    // 高频配对已否决），stat 是事前实况——即将创建的文件此刻还不存在，exists=0
+    // 只说明「上报前无文件」，不代表不会落地。因此解析层可见性只采信
+    // exists=1 与 ret_verified，exists=0 与字段缺失同为隐藏：真实落地的 open
+    // 行会与同秒的 MP 请求行归并（可见），或被后续重开行为以 exists=1 再证。
+    let exists_field = if source == "ebpf" && !paths.backend_path.is_empty() {
+        format!(
+            "|exists={}",
+            i32::from(std::path::Path::new(&paths.backend_path).metadata().is_ok())
+        )
+    } else {
+        String::new()
+    };
+    let result_fields = if ret_verified {
+        if ret < 0 {
+            format!("ret=-1|errno={}|ret_verified=1", -ret)
+        } else {
+            format!("ret={ret}|errno=0|ret_verified=1")
+        }
+    } else {
+        "ret=0|errno=0".to_string()
+    };
     let mut line = format!(
-        "{}|{}|{}|{}|{}|field_encoding=percent|ret=0|errno=0|identify_method={}|identify_reliability={}|event_role=observation|op={}|source={}|mask=0x{:x}|backend={}",
+        "{}|{}|{}|{}|{}|field_encoding=percent|{}|identify_method={}|identify_reliability={}|event_role=observation|op={}|source={}|mask=0x{:x}|backend={}{}",
         build_timestamp(),
         identity.package_name,
         identity.package_name,
         event_kind,
         crate::platform::log_fields::encode(&paths.display_path),
+        result_fields,
         identity.identify_method,
         identity.identify_reliability,
         operation_name,
         source,
         mask,
-        crate::platform::log_fields::encode(&paths.backend_path)
+        crate::platform::log_fields::encode(&paths.backend_path),
+        exists_field
     );
     if watch_package_name != identity.package_name {
         line.push_str("|watch_package=");

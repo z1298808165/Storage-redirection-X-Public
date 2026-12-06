@@ -866,7 +866,9 @@ private fun SrxManagerApp(
                 listState = logsListState,
                 bottomPadding = padding.calculateBottomPadding(),
                 groupedByApp = prefs.logsGroupedByApp,
-                onToggleGrouped = { viewModel.setLogsGroupedByApp(!prefs.logsGroupedByApp) },
+                onSetGrouped = { viewModel.setLogsGroupedByApp(it) },
+                showRawEntries = prefs.logsShowRawEntries,
+                onSetShowRawEntries = { viewModel.setLogsShowRawEntries(it) },
                 onRefresh = viewModel::refreshLogs,
                 onClear = viewModel::clearLogs,
                 onOpenApp = { app ->

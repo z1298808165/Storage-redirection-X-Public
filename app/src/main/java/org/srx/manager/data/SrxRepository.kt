@@ -91,6 +91,9 @@ internal class SrxRepository(
   suspend fun readStorageBackendStatus(): StorageBackendStatus? =
       moduleController.storageBackendStatus()
 
+  /** 读取 eBPF 监视后端状态指示；daemon 从未启动过 eBPF 时状态文件不存在，返回 null。 */
+  suspend fun readMonitorBackendState(): EbpfMonitorState? = moduleController.monitorBackendState()
+
   suspend fun readGlobalConfig(): GlobalConfig {
     return when (
         val result = SrxConfigDecoder.decode<GlobalConfig>(json, readFile(GlobalConfigPath))

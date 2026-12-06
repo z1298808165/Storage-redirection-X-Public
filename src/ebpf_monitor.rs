@@ -18,6 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -34,10 +35,8 @@ mod insns {
     pub const OPENAT2: &[u8] = include_bytes!("../assets/ebpf/ev_openat2_arm64.bin");
     pub const UNLINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_unlinkat_arm64.bin");
     pub const RENAMEAT2: &[u8] = include_bytes!("../assets/ebpf/ev_renameat2_arm64.bin");
-    pub const MKDIRAT: &[u8] = include_bytes!("../assets/ebpf/ev_mkdirat_arm64.bin");
     pub const UNLINK: &[u8] = include_bytes!("../assets/ebpf/ev_unlink_arm64.bin");
     pub const RMDIR: &[u8] = include_bytes!("../assets/ebpf/ev_rmdir_arm64.bin");
-    pub const MKDIR: &[u8] = include_bytes!("../assets/ebpf/ev_mkdir_arm64.bin");
     pub const RENAME: &[u8] = include_bytes!("../assets/ebpf/ev_rename_arm64.bin");
     pub const RENAMEAT: &[u8] = include_bytes!("../assets/ebpf/ev_renameat_arm64.bin");
     pub const FCHMODAT: &[u8] = include_bytes!("../assets/ebpf/ev_fchmodat_arm64.bin");
@@ -46,6 +45,11 @@ mod insns {
     pub const TRUNCATE: &[u8] = include_bytes!("../assets/ebpf/ev_truncate_arm64.bin");
     pub const LINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_linkat_arm64.bin");
     pub const SYMLINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_symlinkat_arm64.bin");
+    // mkdir/mkdirat 配对探针：入口（KENTRY）暂存、返回（KRET）带上真实 ret 上送。
+    pub const MKDIRAT_KENTRY: &[u8] = include_bytes!("../assets/ebpf/ev_mkdirat_kentry_arm64.bin");
+    pub const MKDIRAT_KRET: &[u8] = include_bytes!("../assets/ebpf/ev_mkdirat_kret_arm64.bin");
+    pub const MKDIR_KENTRY: &[u8] = include_bytes!("../assets/ebpf/ev_mkdir_kentry_arm64.bin");
+    pub const MKDIR_KRET: &[u8] = include_bytes!("../assets/ebpf/ev_mkdir_kret_arm64.bin");
     pub const SYSCALL_PREFIX: &str = "__arm64_sys_";
 }
 
@@ -55,10 +59,8 @@ mod insns {
     pub const OPENAT2: &[u8] = include_bytes!("../assets/ebpf/ev_openat2_x86_64.bin");
     pub const UNLINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_unlinkat_x86_64.bin");
     pub const RENAMEAT2: &[u8] = include_bytes!("../assets/ebpf/ev_renameat2_x86_64.bin");
-    pub const MKDIRAT: &[u8] = include_bytes!("../assets/ebpf/ev_mkdirat_x86_64.bin");
     pub const UNLINK: &[u8] = include_bytes!("../assets/ebpf/ev_unlink_x86_64.bin");
     pub const RMDIR: &[u8] = include_bytes!("../assets/ebpf/ev_rmdir_x86_64.bin");
-    pub const MKDIR: &[u8] = include_bytes!("../assets/ebpf/ev_mkdir_x86_64.bin");
     pub const RENAME: &[u8] = include_bytes!("../assets/ebpf/ev_rename_x86_64.bin");
     pub const RENAMEAT: &[u8] = include_bytes!("../assets/ebpf/ev_renameat_x86_64.bin");
     pub const FCHMODAT: &[u8] = include_bytes!("../assets/ebpf/ev_fchmodat_x86_64.bin");
@@ -67,20 +69,25 @@ mod insns {
     pub const TRUNCATE: &[u8] = include_bytes!("../assets/ebpf/ev_truncate_x86_64.bin");
     pub const LINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_linkat_x86_64.bin");
     pub const SYMLINKAT: &[u8] = include_bytes!("../assets/ebpf/ev_symlinkat_x86_64.bin");
+    pub const MKDIRAT_KENTRY: &[u8] = include_bytes!("../assets/ebpf/ev_mkdirat_kentry_x86_64.bin");
+    pub const MKDIRAT_KRET: &[u8] = include_bytes!("../assets/ebpf/ev_mkdirat_kret_x86_64.bin");
+    pub const MKDIR_KENTRY: &[u8] = include_bytes!("../assets/ebpf/ev_mkdir_kentry_x86_64.bin");
+    pub const MKDIR_KRET: &[u8] = include_bytes!("../assets/ebpf/ev_mkdir_kret_x86_64.bin");
     pub const SYSCALL_PREFIX: &str = "__x64_sys_";
 }
 
 /// 全部探针的唯一清单：挂载循环与"清理历史残留探针"共用这一份，避免两处各自维护。
+/// mkdir/mkdirat 的入口指令块是 KENTRY 变体（只暂存），返回探针见 KRET_SPECS。
 type HookSpec = (&'static str, &'static str, &'static [u8]);
 const HOOK_SPECS: &[HookSpec] = &[
     ("srx_openat", "openat", insns::OPENAT),
     ("srx_openat2", "openat2", insns::OPENAT2),
     ("srx_unlinkat", "unlinkat", insns::UNLINKAT),
     ("srx_renameat2", "renameat2", insns::RENAMEAT2),
-    ("srx_mkdirat", "mkdirat", insns::MKDIRAT),
+    ("srx_mkdirat", "mkdirat", insns::MKDIRAT_KENTRY),
     ("srx_unlink", "unlink", insns::UNLINK),
     ("srx_rmdir", "rmdir", insns::RMDIR),
-    ("srx_mkdir", "mkdir", insns::MKDIR),
+    ("srx_mkdir", "mkdir", insns::MKDIR_KENTRY),
     ("srx_rename", "rename", insns::RENAME),
     ("srx_renameat", "renameat", insns::RENAMEAT),
     ("srx_fchmodat", "fchmodat", insns::FCHMODAT),
@@ -91,9 +98,26 @@ const HOOK_SPECS: &[HookSpec] = &[
     ("srx_symlinkat", "symlinkat", insns::SYMLINKAT),
 ];
 
+/// 入口+返回配对探针（仅 mkdir/mkdirat）：入口探针（KENTRY 指令块）只把事件
+/// 暂存 inflight map，返回探针（KRET 指令块）读 syscall 真实返回值后一次性
+/// 上送——入口处拿不到返回值，硬编码 ret=0 会把失败伪装成成功。
+/// `(入口探针名, 返回探针名, syscall, 返回探针指令块)`。
+/// 返回探针必须先于入口探针挂上，否则入口暂存的事件没有上送方（静默缺口）。
+type KretSpec = (&'static str, &'static str, &'static str, &'static [u8]);
+const KRET_SPECS: &[KretSpec] = &[
+    (
+        "srx_mkdirat",
+        "srx_mkdirat_ret",
+        "mkdirat",
+        insns::MKDIRAT_KRET,
+    ),
+    ("srx_mkdir", "srx_mkdir_ret", "mkdir", insns::MKDIR_KRET),
+];
+
 const BPF_MAP_CREATE: libc::c_int = 0;
 const BPF_PROG_LOAD: libc::c_int = 5;
 const BPF_MAP_TYPE_HASH: u32 = 1;
+const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 const BPF_MAP_TYPE_RINGBUF: u32 = 27;
 const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 const BPF_MAP_LOOKUP_ELEM: libc::c_int = 1;
@@ -120,6 +144,9 @@ fn tracefs_path(relative: &str) -> String {
     format!("{}/{}", tracefs_root(), relative)
 }
 const RING_BYTES: u32 = 1024 * 1024;
+/// 配对探针暂存表容量：mkdir 低频（毫秒级返回），1024 条 ≈352KB 内核内存，
+/// 现实中在途数远达不到上限；超过即 LRU 淘汰最旧表项（该次调用拿不到记录）。
+const INFLIGHT_MAX_ENTRIES: u32 = 1024;
 const PATH_MAX: usize = 160;
 const EVENT_LEN: usize = 32 + PATH_MAX * 2;
 /// ringbuf fd 的等待超时：无事件时阻塞这么久，用于周期性刷新包名映射。
@@ -149,6 +176,68 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// 不能只依赖 `authoritative()` 变 false：reconfigure 的"配置版本未变就沿用现有树"
 /// 捷径会直接返回，而 eBPF 存活期间树从未建过，结果就是永远不建。
 static FALLBACK_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 运行期持有的采集会话。历史上 `start()` 的返回值被 `std::mem::forget` 泄漏到
+/// 进程退出（perf/kprobe 随进程消亡自动解除）；引入「监视采集方式」设置后，切换到
+/// inotify 需要在运行期摘除探针，会话改由这里持有，Drop 走既有解绑路径（stop 标志
+/// → join 消费线程 → 关 fd/删 kprobe）。
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// 启动在途标志：start 含 16 个符号查找与逐个加载（秒级），同一时刻只允许一个
+/// 启动流程在跑，配置变更回调不会重入。
+static START_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// 按「监视采集方式」配置同步 eBPF 会话，返回同步后 eBPF 是否实际在采集。
+///
+/// - `Ebpf`：未在跑时启动。耗时秒级，调用方放后台线程；内核不支持返回 false
+///   （状态文件已记录原因），inotify 目录树经 `authoritative()` 自动接管。
+/// - `Inotify`：会话在跑时摘除（秒级，消费线程 join），置位 FALLBACK_REQUESTED
+///   并唤醒 daemon，下一轮 reconfigure 强制重建目录树——与线程死亡回退同一通道，
+///   切换秒级生效。
+///
+/// 互斥由 SESSION 锁串行化：启动进行中到达的停止请求会等启动完成后再摘除，
+/// 不会出现半启动状态。
+pub fn sync_backend(requested: crate::config::MonitorBackendMode) -> bool {
+    let mut guard = SESSION.lock().unwrap_or_else(|err| err.into_inner());
+    match requested {
+        crate::config::MonitorBackendMode::Ebpf => {
+            if ACTIVE.load(Ordering::Relaxed) {
+                return true;
+            }
+            if START_INFLIGHT.swap(true, Ordering::Relaxed) {
+                return false;
+            }
+            // 残留会话（消费线程已死亡、只剩对象未回收）先丢弃再重启。
+            if let Some(stale) = guard.take() {
+                drop(stale);
+            }
+            let started = match start() {
+                Some(session) => {
+                    *guard = Some(session);
+                    true
+                }
+                None => false,
+            };
+            START_INFLIGHT.store(false, Ordering::Relaxed);
+            if started {
+                log::info!(
+                    "ebpf monitor started reason=config_switch requested={}",
+                    requested.as_str()
+                );
+            }
+            started
+        }
+        crate::config::MonitorBackendMode::Inotify => {
+            if let Some(session) = guard.take() {
+                drop(session);
+                FALLBACK_REQUESTED.store(true, Ordering::Relaxed);
+                record_state("stopped reason=config_switch");
+                crate::log_daemon::wake_daemon_for_retry();
+                log::info!("ebpf monitor stopped reason=config_switch");
+            }
+            false
+        }
+    }
+}
 
 /// 取出并清除"需要重建目录树"的请求（由 reconfigure 调用）。
 pub fn take_fallback_request() -> bool {
@@ -233,6 +322,7 @@ struct Hook {
 pub struct Session {
     ring_fd: i32,
     drop_fd: i32,
+    inflight_fd: Option<i32>,
     hooks: Vec<Hook>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -247,10 +337,13 @@ impl Drop for Session {
         for hook in self.hooks.drain(..) {
             detach_hook(&hook);
         }
-        // SAFETY: 两个 fd 由本会话的 bpf 系统调用创建。
+        // SAFETY: 这些 fd 由本会话的 bpf 系统调用创建。
         unsafe {
             libc::close(self.ring_fd);
             libc::close(self.drop_fd);
+            if let Some(fd) = self.inflight_fd {
+                libc::close(fd);
+            }
         }
         ACTIVE.store(false, Ordering::Relaxed);
     }
@@ -335,8 +428,30 @@ fn try_start() -> Result<Session, i32> {
         unsafe { libc::close(ring_fd) };
         return Err(last_errno());
     };
+    // 配对探针（mkdir/mkdirat）的事件暂存表：入口存、返回取。LRU 变体让
+    // 极端情况下的残留表项（返回探针未命中的进程异常）自淘汰，无需任何
+    // 周期性清理。value 尺寸即 evt 全长（EVENT_LEN）。
+    // 创建失败只牺牲 mkdir/mkdirat 配对（critical 判定让目录树兜底），
+    // open 等直报探针照常挂——不至于整个后端不可用。
+    let inflight_fd = create_map(
+        BPF_MAP_TYPE_LRU_HASH,
+        8,
+        EVENT_LEN as u32,
+        INFLIGHT_MAX_ENTRIES,
+        b"srxinflight",
+    );
+    if inflight_fd.is_none() {
+        log::warn!(
+            "ebpf inflight map create failed errno={}, mkdir/mkdirat paired probes disabled",
+            last_errno()
+        );
+    }
 
-    let probe_names: Vec<&'static str> = HOOK_SPECS.iter().map(|spec| spec.0).collect();
+    let probe_names: Vec<&'static str> = HOOK_SPECS
+        .iter()
+        .map(|spec| spec.0)
+        .chain(KRET_SPECS.iter().map(|spec| spec.1))
+        .collect();
     remove_stale_probes(&probe_names);
 
     let mut hooks = Vec::new();
@@ -344,22 +459,76 @@ fn try_start() -> Result<Session, i32> {
     let mut first_errno = 0;
     for (probe_name, syscall, insns) in HOOK_SPECS {
         let symbol = format!("{}{syscall}", insns::SYSCALL_PREFIX);
-        match attach_hook(probe_name, &symbol, insns, ring_fd, drop_fd) {
-            Ok(hook) => hooks.push(hook),
+        // 配对探针：返回探针先挂（否则入口暂存的事件没有上送方），再挂入口。
+        // 返回探针挂不上时入口探针一并跳过——KENTRY 只存不报是静默记录缺口，
+        // 宁可整对失败走 critical 兜底，也不留"看起来挂上了实际缺记录"的状态。
+        let ret_hook = match KRET_SPECS.iter().find(|spec| spec.0 == *probe_name) {
+            Some((_, ret_name, _, ret_insns)) => match inflight_fd {
+                Some(fd) => {
+                    match attach_hook(
+                        ret_name,
+                        &symbol,
+                        ret_insns,
+                        ring_fd,
+                        drop_fd,
+                        Some(fd),
+                        true,
+                    ) {
+                        Ok(hook) => Some(hook),
+                        Err(errno) => {
+                            if first_errno == 0 {
+                                first_errno = errno;
+                            }
+                            failed.push(probe_name);
+                            log::warn!(
+                                "ebpf kret hook attach failed probe={ret_name} errno={errno}"
+                            );
+                            continue;
+                        }
+                    }
+                }
+                None => {
+                    failed.push(probe_name);
+                    continue;
+                }
+            },
+            None => None,
+        };
+        match attach_hook(
+            probe_name,
+            &symbol,
+            insns,
+            ring_fd,
+            drop_fd,
+            inflight_fd,
+            false,
+        ) {
+            Ok(hook) => {
+                if let Some(ret_hook) = ret_hook {
+                    hooks.push(ret_hook);
+                }
+                hooks.push(hook);
+            }
             Err(errno) => {
                 if first_errno == 0 {
                     first_errno = errno;
                 }
                 failed.push(probe_name);
+                if let Some(ret_hook) = ret_hook {
+                    detach_hook(&ret_hook);
+                }
                 log::warn!("ebpf hook attach failed probe={probe_name} errno={errno}");
             }
         }
     }
     if hooks.is_empty() {
-        // SAFETY: 两个 fd 都由本函数的 bpf 调用创建，且没有交给 Session。
+        // SAFETY: 这些 fd 都由本函数的 bpf 调用创建，且没有交给 Session。
         unsafe {
             libc::close(ring_fd);
             libc::close(drop_fd);
+            if let Some(fd) = inflight_fd {
+                libc::close(fd);
+            }
         }
         return Err(if first_errno == 0 { -1 } else { first_errno });
     }
@@ -433,6 +602,7 @@ fn try_start() -> Result<Session, i32> {
     Ok(Session {
         ring_fd,
         drop_fd,
+        inflight_fd,
         hooks,
         stop,
         thread,
@@ -547,26 +717,35 @@ fn create_map(map_type: u32, key_size: u32, value_size: u32, max: u32, name: &[u
     Some(fd as i32)
 }
 
-/// 建一条 kprobe、加载对应程序并挂上 perf 事件。
+/// 建一条 kprobe/kretprobe、加载对应程序并挂上 perf 事件。
 ///
 /// 模块自身进程的排除在 BPF 侧按 comm 前缀完成（见 events.c 的 is_module_process）：
 /// 宿主代开后端文件会把一次访问放大成两条，真机实测 4 秒 8 万条里 99.9% 来自宿主自己，
 /// 必须在采集侧就丢掉，不能等用户态过滤。
+///
+/// `ret=true` 时按 kretprobe 建（tracefs `r:` 行），程序是 KRET 变体：
+/// 查 inflight map 取回入口暂存的事件、读真实返回值后上送。其余参数与
+/// 入口探针一致；tracepoint id / perf 挂接 / 程序加载对两类探针完全相同。
 fn attach_hook(
     probe_name: &'static str,
     symbol: &str,
     insns: &'static [u8],
     ring_fd: i32,
     drop_fd: i32,
+    inflight_fd: Option<i32>,
+    ret: bool,
 ) -> Result<Hook, i32> {
     let mut patched = insns.to_vec();
     patch_map_fd(&mut patched, ring_fd, 0x5a5a_1234);
     patch_map_fd(&mut patched, drop_fd, 0x5a5a_7777);
+    if let Some(fd) = inflight_fd {
+        patch_map_fd(&mut patched, fd, 0x5a5a_8888);
+    }
 
     // 幂等：同名探测点可能来自上次异常退出（或调试期的临时探针），先删再建，
     // 否则 create 直接 EEXIST，表现为"钩子全部挂不上"且没有任何日志。
     remove_probe(probe_name);
-    let line = format!("p:{probe_name} {symbol}\n");
+    let line = format!("{}:{probe_name} {symbol}\n", if ret { 'r' } else { 'p' });
     if let Err(error) = fs::OpenOptions::new()
         .append(true)
         .open(tracefs_path("kprobe_events"))
@@ -732,9 +911,13 @@ fn remove_stale_probes(keep: &[&'static str]) {
         return;
     };
     for line in text.lines() {
-        // 行格式是 `p:kprobes/srx_openat __arm64_sys_openat ...`，
-        // 注意带 group 前缀，不是 `p:srx_...`（按后者解析永远匹配不到，实测踩过）。
-        let Some(rest) = line.strip_prefix("p:kprobes/") else {
+        // 行格式是 `p:kprobes/srx_openat __arm64_sys_openat ...`（返回探针是
+        // `r:kprobes/srx_mkdirat_ret ...`），注意带 group 前缀，不是 `p:srx_...`
+        // （按后者解析永远匹配不到，实测踩过）。
+        let rest = line
+            .strip_prefix("p:kprobes/")
+            .or_else(|| line.strip_prefix("r:kprobes/"));
+        let Some(rest) = rest else {
             continue;
         };
         let Some(name) = rest.split_whitespace().next() else {
@@ -1021,6 +1204,10 @@ fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
     let kind = read_u32(12);
     let dfd = read_u32(16) as i32;
     let dfd2 = read_u32(20) as i32;
+    // 配对探针（mkdir/mkdirat，KRET 变体）从 syscall 返回侧带来的真实返回值；
+    // 直报事件恒 0（入口处拿不到结果）。ret_verified 区分占位与真实结果。
+    let ret = read_u32(28) as i32;
+    let ret_verified = matches!(kind, 6 | 9);
     let raw_path = read_str(32, PATH_MAX);
     let raw_path2 = read_str(32 + PATH_MAX, PATH_MAX);
 
@@ -1040,18 +1227,26 @@ fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
     let display_path = to_display_path(&resolved);
     let unresolved = display_path.starts_with("<unresolved");
     if unresolved {
-        // 未解析（dirfd 在解析前已关闭）时无法判定前缀。root/系统进程（uid<10000）
-        // 的相对路径访问直接丢弃：inotify 后端只对 /storage/emulated 下挂了 watch
-        // 的目录上报，结构上不存在"范围外记录"；未解析逃生门若对系统 uid 放行，
-        // vendor 开机动作（root 的 cp 复制 modem 配置等）会借道冒进监视页
-        // （2026-12-05 ishtar：18:30:39 六条 <unresolved dfd=N>，cp 毫秒级退出，
-        // /proc/<tgid>/fd/<dfd> 已消失）。应用 uid 保留上报：相对路径经 dirfd 写
-        // 公共存储的典型是 mtio 类工具，正是逃生门的存在意义；静默丢会被误读成
-        // "这次访问没发生"。
-        if uid < 10000 {
-            return;
-        }
-    } else if !is_target_path(&display_path) {
+        // 未解析（dirfd 在解析前已关闭）时连前缀都判不出来，范围检查（is_target_path）
+        // 也做不了：范围检查要求路径落在 /storage/emulated 的监视目录内，未解析行是
+        // 监视记录里唯一可能指向公共存储之外（典型是应用私有目录）的来源。早期只对
+        // root/系统 uid 丢弃（防 vendor 开机动作借道冒进，2026-12-05 ishtar 六条
+        // <unresolved dfd=N> 即 root 的 cp 毫秒级退出），应用 uid 走"逃生门"保留，
+        // 初衷是 mtio 类工具经 dirfd 写公共存储的场景。但真机观测两批未解析行全是
+        // 噪音（2026-12-06 XTao 设备 5/5：抖音 tombstone.txt/dlog.txt、饿了么
+        // font-family，都是应用经已关闭句柄写自己私有目录，解析成功就会被用户的
+        // Android/data 过滤器滤掉），逃生门从未产出过有效记录，保留下来只会把
+        // <unresolved dfd=N> 占位符原样带进监视页。现在一律丢弃，留一条 info 级
+        // 日志（running.log 默认 WARN 不可见，开详细日志即可追溯）供诊断；句柄
+        // 存活的绝大多数场景仍能正常解析并上报，不受影响。若留痕中出现"相对路径
+        // 写公共存储且句柄秒关"的真实实例，升级方向是 BPF 源头解析（syscall 入口
+        // 事件点内核侧 d_path，入口处句柄必然有效，竞态归零）。
+        log::info!(
+            "ebpf unresolved dirfd dropped uid={uid} tgid={tgid} dfd={dfd} kind={kind} raw={raw_path}"
+        );
+        return;
+    }
+    if !is_target_path(&display_path) {
         return;
     }
     let (operation, mask) = match kind {
@@ -1085,13 +1280,15 @@ fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
         mask,
         tgid,
         uid as i32,
+        ret,
+        ret_verified,
     );
     if kind == 4 {
         let target = to_display_path(&resolve_path(&raw_path2, tgid, dfd2));
-        // rename 目标与源同判：未解析目标对系统 uid 同样不放行（与主路径的
-        // 范围对齐一致），应用 uid 保留。
+        // rename 目标与源同判：目标未解析时同样直接丢弃（与主路径的未解析策略
+        // 对齐，见上），已解析目标照常做范围检查。
         let target_unresolved = target.starts_with("<unresolved");
-        if (target_unresolved && uid >= 10000) || (!target_unresolved && is_target_path(&target)) {
+        if !target_unresolved && is_target_path(&target) {
             let target_backend = to_backend_path(&target);
             crate::daemon_monitor::emit_ebpf_observation(
                 &package,
@@ -1101,6 +1298,8 @@ fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
                 mask,
                 tgid,
                 uid as i32,
+                0,
+                false,
             );
         }
     }

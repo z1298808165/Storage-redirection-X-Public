@@ -127,6 +127,11 @@ data class UiPreferences(
     val updateChannel: UpdateChannel = UpdateChannel.Stable,
     /** 文件监视页按应用聚合展示；false 为逐条明细。 */
     val logsGroupedByApp: Boolean = false,
+    /**
+     * 文件监视页「完整逐条」视图；false 为会话合并视图。与 [logsGroupedByApp] 组成三态 （按应用 / 合并 /
+     * 逐条），持久保存：切页不再丢，默认逐条（2026-12-06 用户拍板）。
+     */
+    val logsShowRawEntries: Boolean = true,
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -165,6 +170,7 @@ class PreferencesRepository(private val context: Context) {
   private val autoCheckUpdatesKey = booleanPreferencesKey("auto_check_updates")
   private val updateChannelKey = stringPreferencesKey("update_channel")
   private val logsGroupedByAppKey = booleanPreferencesKey("logs_grouped_by_app")
+  private val logsShowRawEntriesKey = booleanPreferencesKey("logs_show_raw_entries")
 
   val uiPreferences: Flow<UiPreferences> =
       context.dataStore.data.map { prefs ->
@@ -201,11 +207,16 @@ class PreferencesRepository(private val context: Context) {
                 prefs[updateChannelKey]?.let { parseEnumName<UpdateChannel>(it) }
                     ?: UpdateChannel.Stable,
             logsGroupedByApp = prefs[logsGroupedByAppKey] ?: false,
+            logsShowRawEntries = prefs[logsShowRawEntriesKey] ?: true,
         )
       }
 
   suspend fun setLogsGroupedByApp(enabled: Boolean) {
     context.dataStore.edit { it[logsGroupedByAppKey] = enabled }
+  }
+
+  suspend fun setLogsShowRawEntries(enabled: Boolean) {
+    context.dataStore.edit { it[logsShowRawEntriesKey] = enabled }
   }
 
   suspend fun setBottomBarStyle(style: BottomBarStyle) {
@@ -290,6 +301,7 @@ class PreferencesRepository(private val context: Context) {
         themeStyle = prefs.themeStyle.name,
         pageScale = prefs.pageScale,
         logsGroupedByApp = prefs.logsGroupedByApp,
+        logsShowRawEntries = prefs.logsShowRawEntries,
         autoCheckUpdates = prefs.autoCheckUpdates,
         updateChannel = prefs.updateChannel.name,
     )
@@ -334,6 +346,7 @@ class PreferencesRepository(private val context: Context) {
       }
       preferences.pageScale?.let { value -> it[pageScaleKey] = normalizePageScale(value) }
       preferences.logsGroupedByApp?.let { value -> it[logsGroupedByAppKey] = value }
+      preferences.logsShowRawEntries?.let { value -> it[logsShowRawEntriesKey] = value }
       preferences.autoCheckUpdates?.let { value -> it[autoCheckUpdatesKey] = value }
       preferences.updateChannel?.let { name ->
         parseEnumName<UpdateChannel>(name)?.let { channel -> it[updateChannelKey] = channel.name }

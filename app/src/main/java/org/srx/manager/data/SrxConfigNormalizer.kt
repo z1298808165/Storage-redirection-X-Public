@@ -43,6 +43,8 @@ internal object SrxConfigNormalizer {
   fun normalizeGlobalConfig(config: GlobalConfig): GlobalConfig =
       config.copy(
           storageBackendMode = "auto",
+          // 与 daemon 侧 parse_monitor_backend 同判据：只认 inotify/ebpf，其余按没设过回落 inotify。
+          monitorBackend = if (config.monitorBackend == "ebpf") "ebpf" else "inotify",
           autoEnableNewAppsTemplateId =
               config.autoEnableNewAppsTemplateId.trim().takeIf(::isSafeTemplateId).orEmpty(),
       )

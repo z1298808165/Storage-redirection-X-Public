@@ -109,6 +109,27 @@ class RootModuleController(
   private fun buildStorageBackendStatusCommand(): String =
       withSrxCtlFallback("host-status", "echo unknown")
 
+  /** 读取 eBPF 监视后端状态（logs/.ebpf_state 首行）；文件缺失或内容为空时返回 null。 */
+  suspend fun monitorBackendState(): EbpfMonitorState? {
+    val text =
+        shell
+            .exec(
+                "if [ -r ${shellQuote(EbpfMonitorStatePath)} ]; then head -n 1 " +
+                    shellQuote(EbpfMonitorStatePath) +
+                    "; fi",
+            )
+            .stdout
+            .trim()
+    if (text.isEmpty()) return null
+    return when (text.substringBefore(' ')) {
+      // daemon 侧：ok=全钩子挂载成功；degraded=关键钩子有缺口但会话在跑；
+      // unavailable/stopped=未在运行（配置为 inotify 或启动失败已回退）。
+      "ok" -> EbpfMonitorState(running = true, detail = text)
+      "degraded" -> EbpfMonitorState(running = true, degraded = true, detail = text)
+      else -> EbpfMonitorState(running = false, detail = text)
+    }
+  }
+
   /** 读取共享宿主会话状态指示；输出无法识别时返回 null，由调用方按未知处理。 */
   suspend fun storageBackendStatus(): StorageBackendStatus? {
     val status =
@@ -184,4 +205,11 @@ data class StorageBackendStatus(
     val pid: Int? = null,
     val policyCount: Int? = null,
     val userPolicyCounts: Map<Int, Int> = emptyMap(),
+)
+
+/** eBPF 监视采集后端运行状态；[detail] 为状态文件原始首行，用于诊断展示。 */
+data class EbpfMonitorState(
+    val running: Boolean,
+    val degraded: Boolean = false,
+    val detail: String = "",
 )

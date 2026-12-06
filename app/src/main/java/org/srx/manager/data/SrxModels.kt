@@ -21,6 +21,8 @@ const val SrxCtlPath = "$ModuleDir/bin/srxctl"
 const val SrxDaemonPath = "$ModuleDir/bin/srx_daemon"
 const val DiagnosticArchiveScriptPath = "$ModuleDir/service.d/diagnostic_archive.sh"
 const val FileMonitorLogPath = "$LogsDir/file_monitor.log"
+/** eBPF 监视后端状态文件（daemon 侧 ebpf_monitor.rs 的 STATE_FILE 同名同路径）。 */
+const val EbpfMonitorStatePath = "$LogsDir/.ebpf_state"
 const val BackupMaxBytes = 8 * 1024 * 1024
 
 @Serializable
@@ -29,6 +31,8 @@ data class GlobalConfig(
     @SerialName("fuse_fix_enabled") val fuseFixEnabled: Boolean = true,
     /** 数据面由 native 按设备能力自动选择，字段仅用于保持配置格式稳定。 */
     @SerialName("storage_backend_mode") val storageBackendMode: String = "auto",
+    /** 监视采集方式：inotify（默认）/ ebpf；非法值由归一化与 daemon 双侧回落 inotify。 */
+    @SerialName("monitor_backend") val monitorBackend: String = "inotify",
     @SerialName("verbose_logging_enabled") val verboseLoggingEnabled: Boolean = false,
     @SerialName("auto_enable_redirect_for_new_apps")
     val autoEnableRedirectForNewApps: Boolean = false,
@@ -170,6 +174,12 @@ data class LogEntry(
     /** 本次操作的决策结果：redirect / passthrough / deny / rule_miss（旧记录为空）。 */
     val decision: String = "",
     val isModuleExportRecord: Boolean = false,
+    /** ret/errno 来自内核真实返回（kretprobe 配对探针带 ret_verified=1）；缺省为入口占位值。 */
+    val retVerified: Boolean = false,
+    /** 上报时刻落盘路径的 stat 实据（仅 eBPF 观察行携带）：true=实测有文件、 false=实测无文件、null=该行未携带（inotify 行与旧日志）。 */
+    val existsOnDisk: Boolean? = null,
+    /** 孤立的 eBPF 观察行且无磁盘实据（未验证 + 实测无文件，或旧日志无 exists 字段）：默认合并视图隐藏，完整逐条模式保留。配对成功与有实据的行恒为 false。 */
+    val attemptOnly: Boolean = false,
 ) {
   val hasApplicationIdentity: Boolean
     get() = identifyMethod !in setOf("shared_uid", "executor") && callerBoundary.isBlank()
@@ -182,6 +192,7 @@ data class DashboardState(
     val enabledApps: Int = 0,
     val runtimeActivations: String = "0",
     val storageBackend: StorageBackendStatus? = null,
+    val monitorBackendState: EbpfMonitorState? = null,
 )
 
 @Serializable
@@ -246,6 +257,7 @@ data class BackupUiPreferences(
     @SerialName("theme_style") val themeStyle: String? = null,
     @SerialName("page_scale") val pageScale: Float? = null,
     @SerialName("logs_grouped_by_app") val logsGroupedByApp: Boolean? = null,
+    @SerialName("logs_show_raw_entries") val logsShowRawEntries: Boolean? = null,
     @SerialName("auto_check_updates") val autoCheckUpdates: Boolean? = null,
     @SerialName("update_channel") val updateChannel: String? = null,
 )

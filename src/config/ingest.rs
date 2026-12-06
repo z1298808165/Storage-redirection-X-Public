@@ -1,4 +1,7 @@
-use super::{AppProfile, MonitorFilterConfig, SettingsState, StorageBackendMode, UserProfile};
+use super::{
+    AppProfile, MonitorBackendMode, MonitorFilterConfig, SettingsState, StorageBackendMode,
+    UserProfile,
+};
 use crate::domain::{PathMapping, filter_valid_path_mapping_chains};
 use crate::platform::paths;
 use serde_json::Value;
@@ -31,6 +34,8 @@ pub fn parse_global_config(state: &mut SettingsState, json_content: &str) -> boo
         parsed.get("storage_backend_mode").and_then(Value::as_str),
         false,
     );
+    state.monitor_backend =
+        MonitorBackendMode::parse(parsed.get("monitor_backend").and_then(Value::as_str));
     state.is_verbose_logging_enabled = parsed
         .get("verbose_logging_enabled")
         .and_then(Value::as_bool)
