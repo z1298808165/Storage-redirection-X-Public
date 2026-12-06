@@ -69,6 +69,7 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.shadow.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
@@ -1225,10 +1226,18 @@ internal fun SrxWaveProgressBar(progress: Float, modifier: Modifier = Modifier) 
 @Composable
 internal fun ToastPill(text: String, modifier: Modifier = Modifier) {
   val shape = CircleShape
+  // 长文本（如导出完成提示里带完整文件名的日志包）会把胶囊撑到整屏宽。限到
+  // 屏宽 86% 内换行：留出边距、不截断信息，且对全部 toast 生效，不用在消息
+  // 生成侧逐个截短文件名。
+  val maxPillWidth = LocalConfiguration.current.screenWidthDp.dp * 0.86f
   Text(
       text = text,
       modifier =
-          modifier.glassPanel(shape).clip(shape).padding(horizontal = 18.dp, vertical = 11.dp),
+          modifier
+              .widthIn(max = maxPillWidth)
+              .glassPanel(shape)
+              .clip(shape)
+              .padding(horizontal = 18.dp, vertical = 11.dp),
       color = LocalSrxColorScheme.current.onSurface,
       fontWeight = FontWeight.SemiBold,
       fontSize = 13.sp,

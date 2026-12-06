@@ -18,6 +18,7 @@ internal fun parseMonitorLogEntries(
       .filterNot { compiledFilters != null && it.matchesMonitorFilters(compiledFilters) }
       .toList()
       .coalesceMonitorLogEntries()
+      .dropRequestsCoveredByAppExportRegistration()
       .asReversed()
 }
 
@@ -562,25 +563,39 @@ private fun mergeUncorrelatedRequestObservation(
         else -> return null
       }
   val observation = if (request === existing) candidate else existing
-  if (request.correlationId.isNotBlank() || observation.correlationId.isNotBlank()) return null
-  if (request.identifyReliability != "high") return null
-  val isFuseRequest =
-      request.identifyMethod in setOf("fuse_redirect", "fuse_monitor_only") &&
-          request.source in
-              setOf(
-                  "path_mapping",
-                  "redirect_root",
-                  "sandbox_path",
-                  "fuse_redirect",
-                  "fuse_monitor_only",
-              )
-  val isProviderRequest =
-      request.identifyMethod in setOf("provider_open", "provider_mkdir", "saf_provider")
-  if (!isFuseRequest && !isProviderRequest) return null
-  val observationMethods =
-      if (isFuseRequest) setOf("daemon_inotify")
-      else setOf("media_provider_fallback", "daemon_inotify")
-  if (observation.identifyMethod !in observationMethods) return null
+  // 双链独立归属到同一应用的重复（2026-12-05 ishtar）：请求链 caller 归属与观察链
+  // provider_open / executor 归属同秒同路径且身份一致时，是同一物理动作的两面。
+  // 观察链的 correlation_id 只标注提示链会话号，请求行不带该 id，correlated 合并
+  // 够不着这对记录；归属一致即可合并——保留请求行（显示调用方），观察计数 +1。
+  // 归属比对用请求行的 native=（eBPF 执行者反查包名，与观察链 packageName 同源）。
+  val callerAttributedPair =
+      request.correlationId.isBlank() &&
+          request.identifyMethod == "caller" &&
+          request.identifyReliability == "high" &&
+          request.nativeIdentity.isNotBlank() &&
+          request.nativeIdentity == observation.packageName &&
+          observation.identifyMethod in setOf("provider_open", "provider_mkdir", "executor")
+  if (!callerAttributedPair) {
+    if (request.correlationId.isNotBlank() || observation.correlationId.isNotBlank()) return null
+    if (request.identifyReliability != "high") return null
+    val isFuseRequest =
+        request.identifyMethod in setOf("fuse_redirect", "fuse_monitor_only") &&
+            request.source in
+                setOf(
+                    "path_mapping",
+                    "redirect_root",
+                    "sandbox_path",
+                    "fuse_redirect",
+                    "fuse_monitor_only",
+                )
+    val isProviderRequest =
+        request.identifyMethod in setOf("provider_open", "provider_mkdir", "saf_provider")
+    if (!isFuseRequest && !isProviderRequest) return null
+    val observationMethods =
+        if (isFuseRequest) setOf("daemon_inotify")
+        else setOf("media_provider_fallback", "daemon_inotify")
+    if (observation.identifyMethod !in observationMethods) return null
+  }
   if (request.timestamp.take(19) != observation.timestamp.take(19)) return null
   if (
       request.coalescePathIdentity().normalizedStoragePathForCoalesce().trimEnd('/') !=
@@ -601,6 +616,46 @@ private fun preferMonitorLogEntry(existing: LogEntry, candidate: LogEntry): LogE
       candidate.logRank() > existing.logRank() -> candidate
       else -> existing
     }
+
+// SAF 导出的同一动作会落两条记录（2026-12-05 ishtar）：本 app 导出成功后补记的
+// 登记行（identify_method=caller/high、source=app_export|app_backup）与 MP 代写
+// 产生的请求行（caller_pid 只能命中 com.android.externalstorage 这类 SAF 中间层
+// ——App 经 SAF 跨进程发起导出，归属链断在 SAF，MP 看到的直接 caller 是代写执行
+// 者而非真实发起者）。登记行才是真实发起者，时间窗内同路径且归属落在中间层的
+// 请求行一律并入登记行丢弃；登记行缺席时不丢，中间层仍是当时可得的最准确身份。
+// 时间窗按分钟对齐：登记行在导出成功后落盘，与 MP 请求行常跨秒边界
+// （2026-12-05 ishtar 180656：MP 行 18:06:32、登记行 18:06:33），按秒精确匹配
+// 会漏配；且导出文件名自带秒级时间戳，同分钟同路径不可能是另一次导出。
+private fun List<LogEntry>.dropRequestsCoveredByAppExportRegistration(): List<LogEntry> {
+  val registrationKeys =
+      filter { it.isAppExportRegistrationRecord() }.map { it.exportActionIdentity() }.toSet()
+  if (registrationKeys.isEmpty()) return this
+  return filterNot {
+    it.eventRole == "request" &&
+        !it.isAppExportRegistrationRecord() &&
+        it.exportAttributionFallsToIntermediate() &&
+        it.exportActionIdentity() in registrationKeys
+  }
+}
+
+private fun LogEntry.isAppExportRegistrationRecord(): Boolean =
+    source in setOf("app_export", "app_backup") &&
+        identifyMethod == "caller" &&
+        identifyReliability == "high" &&
+        (processPackage.isManagerAppPackage() || callerPackage.isManagerAppPackage())
+
+private fun LogEntry.exportAttributionFallsToIntermediate(): Boolean =
+    processPackage.isIntermediateLogPackage() ||
+        callerPackage.isIntermediateLogPackage() ||
+        packageName.isIntermediateLogPackage()
+
+private fun LogEntry.exportActionIdentity(): String =
+    timestamp.take(16) +
+        "|" +
+        coalescePathIdentity()
+            .diagnosticArchiveCoalescePath()
+            .normalizedStoragePathForCoalesce()
+            .trimEnd('/')
 
 private fun LogEntry.shouldPreferRequestPathRecordOver(other: LogEntry): Boolean =
     hasRequestPathRecord() && other.isIntermediateCreateOpenRecord()

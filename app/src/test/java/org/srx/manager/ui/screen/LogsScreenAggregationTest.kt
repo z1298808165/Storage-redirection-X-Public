@@ -1,7 +1,9 @@
 package org.srx.manager.ui.screen
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.srx.manager.data.InstalledApp
 import org.srx.manager.data.LogEntry
@@ -14,6 +16,9 @@ class LogsScreenAggregationTest {
       watchPackage: String = "",
       callerPid: Int? = null,
       path: String = "/storage/emulated/0/Download/第三方下载/1DMP/storage.redirect.x-v2.3.2-ci.7.zip",
+      identifyMethod: String = "caller",
+      eventRole: String = "request",
+      source: String = "",
   ): LogEntry =
       LogEntry(
           timestamp = "2026-11-28 11:36:32",
@@ -27,11 +32,12 @@ class LogsScreenAggregationTest {
           path = path,
           ok = true,
           watchPackage = watchPackage,
-          identifyMethod = "caller",
+          identifyMethod = identifyMethod,
           identifyReliability = "high",
           callerPid = callerPid,
-          eventRole = "request",
+          eventRole = eventRole,
           filterOperation = "open:write",
+          source = source,
       )
 
   private fun appIndex(vararg packages: String): Map<Pair<String, String>, InstalledApp> =
@@ -126,6 +132,80 @@ class LogsScreenAggregationTest {
             .second
 
     assertEquals(IdmPackage, groupKey)
+  }
+
+  @Test
+  fun ebpfUidObservationWithPackageNameIsAttributed() {
+    // eBPF 后端的观察记录（uid→唯一包解析）必须显示真实来源应用，
+    // 不能落进「文件系统观察」兜底（ishtar 日志里 QQ 记录的显示问题）。
+    val attributed =
+        entry(
+            processPackage = "com.tencent.mobileqq",
+            identifyMethod = "ebpf_uid",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+    assertTrue(isAttributedFilesystemObservation(attributed))
+  }
+
+  @Test
+  fun executorObservationNonPackageStaysUnattributed() {
+    // executor 兜底的包名可能是原生身份（vold 无点、companion 名含空格），
+    // 不具备包形态时仍按「文件系统观察」显示。
+    val vold =
+        entry(
+            processPackage = "vold",
+            identifyMethod = "executor",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+    val companion =
+        entry(
+            processPackage = "zn-zygisk-companion64 storage.redirect.x",
+            packageName = "zn-zygisk-companion64 storage.redirect.x",
+            identifyMethod = "executor",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+    assertFalse(isAttributedFilesystemObservation(vold))
+    assertFalse(isAttributedFilesystemObservation(companion))
+  }
+
+  @Test
+  fun executorObservationWithPackageNameIsAttributed() {
+    // daemon 侧 executor 兜底已经过 uid==事件 uid 校验 + cmdline 解析，
+    // 包形态的执行者（系统应用）应显示为对应应用。
+    val attributed =
+        entry(
+            processPackage = "com.xiaomi.mirror",
+            identifyMethod = "executor",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+    assertTrue(isAttributedFilesystemObservation(attributed))
+  }
+
+  @Test
+  fun mediaProviderEbppfObservationShowsWriterApp() {
+    // eBPF 记录的包名是 uid→唯一包解析出的真实写盘者：媒体存储写 .thumbnails/.nomedia
+    // 这类自身维护动作，直接显示「媒体存储」而不是「文件系统观察」。
+    val mp =
+        entry(
+            processPackage = "com.android.providers.media.module",
+            identifyMethod = "ebpf_uid",
+            eventRole = "observation",
+            source = "ebpf",
+        )
+    assertTrue(isAttributedFilesystemObservation(mp))
+    // 旧链路（inotify/path_owner）的中间层代写仍维持拦截（issue #2 语义）。
+    val legacy =
+        entry(
+            processPackage = "com.android.providers.media.module",
+            identifyMethod = "owner_uid",
+            eventRole = "observation",
+            source = "fuse",
+        )
+    assertFalse(isAttributedFilesystemObservation(legacy))
   }
 
   private companion object {

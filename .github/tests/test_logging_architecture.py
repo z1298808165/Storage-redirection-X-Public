@@ -70,7 +70,17 @@ class LoggingArchitectureTest(unittest.TestCase):
 
     def test_monitor_ui_recognizes_daemon_inotify_mapping_owner(self) -> None:
         screen = read("app/src/main/java/org/srx/manager/ui/screen/LogsScreen.kt")
-        self.assertIn('entry.source == "path_mapping" && entry.identifyMethod == "daemon_inotify"', screen)
+        # 允许两种等价写法：直接比较，或先提取 `val method = entry.identifyMethod`
+        # 再比较（2026-12 LogsScreen 重构后为后者）。识别逻辑本身必须存在。
+        direct = 'entry.source == "path_mapping" && entry.identifyMethod == "daemon_inotify"' in screen
+        extracted = (
+            "val method = entry.identifyMethod" in screen
+            and 'entry.source == "path_mapping" && method == "daemon_inotify"' in screen
+        )
+        self.assertTrue(
+            direct or extracted,
+            "LogsScreen 必须识别 path_mapping 来源的 daemon_inotify 归属记录",
+        )
 
     def test_unconfigured_apps_use_monitor_only_passthrough_without_redirecting_writes(self) -> None:
         config = read("src/config.rs")

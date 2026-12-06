@@ -538,19 +538,30 @@ private fun LogTimeText(
   )
 }
 
-internal fun isAttributedFilesystemObservation(entry: LogEntry): Boolean =
-    entry.eventRole == "observation" &&
-        (entry.source == "path_mapping" && entry.identifyMethod == "daemon_inotify" ||
-            entry.identifyMethod in
-                setOf(
-                    "provider_open",
-                    "saf_provider",
-                    "public_path_package",
-                    "path_owner",
-                    "owner_uid",
-                )) &&
-        entry.packageName.isSinglePackageName() &&
-        !entry.packageName.isIntermediateLogPackage()
+internal fun isAttributedFilesystemObservation(entry: LogEntry): Boolean {
+  val method = entry.identifyMethod
+  val packageShape = entry.packageName.isSinglePackageName()
+  // eBPF 后端：记录的包名是 uid→唯一包解析出的**真实写盘者**（reliability=high），
+  // 即使落在中间层（媒体存储写 .thumbnails/.nomedia、外部存储器代写 SAF 导出），
+  // 也应显示该应用名而不是「文件系统观察」——这是内核层实际执行者的直接证据。
+  val ebpfAttributed =
+      entry.eventRole == "observation" && method in setOf("ebpf_uid", "executor") && packageShape
+  val legacyAttributed =
+      entry.eventRole == "observation" &&
+          (entry.source == "path_mapping" && method == "daemon_inotify" ||
+              method in
+                  setOf(
+                      "provider_open",
+                      "saf_provider",
+                      "public_path_package",
+                      "path_owner",
+                      "owner_uid",
+                  )) &&
+          packageShape &&
+          // 旧链路：中间层代写时显示中间层会误导真实来源（issue #2），维持拦截。
+          !entry.packageName.isIntermediateLogPackage()
+  return ebpfAttributed || legacyAttributed
+}
 
 internal fun logEntrySummary(entry: LogEntry): String {
   if (entry.isModuleExportRecord) return "存储重定向X · ${entry.action.ifBlank { "模块导出" }}"
@@ -718,6 +729,8 @@ internal fun logIdentifyMethodText(method: String): String =
       "download_owner" -> "下载记录"
       "query_access" -> "媒体查询记录"
       "public_path_package" -> "隐藏路径中的应用包名"
+      "ebpf_uid" -> "eBPF 归属"
+      "executor" -> "执行者"
       "module_export" -> "模块导出记录"
       "provider_mkdir" -> "Provider 目录创建请求"
       "provider_open" -> "Provider 打开请求"

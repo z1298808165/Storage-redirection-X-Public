@@ -410,8 +410,9 @@ android {
   kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21) } }
 
   packaging {
-    // 保持发布载荷在 APK 中处于压缩状态，由 Android 在安装时解压。
-    dex.useLegacyPackaging = true
+    // dex 不设 useLegacyPackaging（保持 Android 默认的未压缩存放）：未压缩的 dex 才能
+    // 被 ART 直接从 APK mmap，否则每次进程启动都要把全部 dex 解压进匿名内存并全量
+    // 校验（实测约 54MB 常驻），应用主进程与 RootService root 子进程各付一份。
     jniLibs.useLegacyPackaging = true
     resources.excludes +=
         setOf(

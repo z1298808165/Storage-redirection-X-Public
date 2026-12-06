@@ -254,18 +254,27 @@ internal class SrxRepository(
     if (user.id != requestedUserId || user.serial < 0) throw IOException("用户身份已变化")
     val configs = readConfiguredAppConfigs(force)
     val configured = configs.filterValues { userId in it.users }.keys
-    val previouslyInstalled =
-        appListSnapshots
-            .read(userId, user.serial)
-            .orEmpty()
-            .filter { it.isInstalled }
-            .map { it.packageName }
+    val snapshot = appListSnapshots.read(userId, user.serial).orEmpty()
+    val previouslyInstalled = snapshot.filter { it.isInstalled }.map { it.packageName }
     val inventory = appQuery.query(user, configured + previouslyInstalled, all = true)
     requireInventoryUser(inventory, user)
+    // 标签在主进程解析（root 子进程只回传包名，见 AppInventoryService.queryRows）：
+    // 快照里已有的标签直接复用，仅对新增/未见过的包调用 loadLabel，稳态开销接近零。
+    // APK 资源对所有应用可读，跨用户安装的包在主进程同样能解析。
+    // force 刷新（手动）不复用快照标签：应用更新改名的场景靠它重新解析。
+    val labels =
+        withContext(Dispatchers.IO) {
+          val snapshotLabels =
+              if (force) emptyMap() else snapshot.associate { it.packageName to it.label }
+          snapshotLabels +
+              inventory.packages.entries
+                  .filter { it.key !in snapshotLabels }
+                  .associate { it.key to resolveAppLabel(it.value) }
+        }
     val apps =
         (inventory.packages.keys + configured)
             .filter { it != context.packageName }
-            .map { pkg -> appRow(pkg, userId, inventory.packages[pkg], configs[pkg]) }
+            .map { pkg -> appRow(pkg, userId, inventory.packages[pkg], configs[pkg], labels) }
             .sortedWith(
                 compareBy<InstalledApp> { statusRank(it) }
                     .thenBy { it.searchLabel }
@@ -291,7 +300,10 @@ internal class SrxRepository(
     requireInventoryUser(inventory, user)
     val packages = inventory.packages
     val configs = readConfiguredAppConfigs(force)
-    return names.map { appRow(it, userId, packages[it], configs[it]) }
+    return names.map { pkg ->
+      val entry = packages[pkg]
+      appRow(pkg, userId, entry, configs[pkg], mapOf(pkg to resolveAppLabel(entry)))
+    }
   }
 
   private fun requireUserId(userId: String): Int =
@@ -305,10 +317,26 @@ internal class SrxRepository(
     if (inventory.user != expected) throw IOException("应用清单用户身份已变化")
   }
 
-  private fun appRow(pkg: String, userId: String, entry: PackageEntry?, config: AppConfig?) =
+  /** 主进程解析应用显示名：APK 资源对所有应用可读，跨用户安装的包同样能解析；失败回退空串由调用方兜底。 */
+  private fun resolveAppLabel(entry: PackageEntry?): String =
+      entry?.info?.let { info ->
+        runCatching {
+              info.loadLabel(context.packageManager).toString().ifBlank { info.packageName }
+            }
+            .getOrDefault(info.packageName)
+      } ?: ""
+
+  private fun appRow(
+      pkg: String,
+      userId: String,
+      entry: PackageEntry?,
+      config: AppConfig?,
+      labels: Map<String, String>,
+  ) =
       InstalledApp(
           packageName = pkg,
-          label = entry?.label ?: pkg,
+          label =
+              labels[pkg]?.takeIf { it.isNotEmpty() } ?: entry?.label?.takeIf { it != pkg } ?: pkg,
           isSystem = entry?.system == true,
           appInfo = entry?.info,
           profileEnabled = config?.users?.get(userId)?.enabled,

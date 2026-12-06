@@ -332,6 +332,193 @@ class MonitorLogParserTest {
   }
 
   @Test
+  fun coalescesCallerRequestWithProviderOpenObservation() {
+    // 2026-12-05 ishtar：MIUI daemon 打开系统日志文件的请求链（caller）与公共根
+    // 观察链（provider_open，带提示链会话号）归属同一应用——同一物理动作的两面，
+    // 合并进请求行，观察计数 +1。观察行的 correlation_id 不阻止合并。
+    val raw =
+        listOf(
+                "2026-12-05 17:04:14|com.android.providers.media.module|com.miui.daemon|OPEN|" +
+                    "/storage/emulated/0/MIUI/debug_log/powerinfo/result_reason|ret=166|errno=0|" +
+                    "identify_method=caller|identify_reliability=high|event_role=request|" +
+                    "op=open|op_filter=open:write|flags=0x20002|action=passthrough|" +
+                    "caller_uid=1000|caller_pid=13394|caller_start_time=4315|" +
+                    "caller_context=u:r:system_app:s0|caller_boundary=|" +
+                    "native=com.miui.daemon|caller_evidence=cross_thread",
+                "2026-12-05 17:04:14|com.miui.daemon|com.miui.daemon|OPEN|" +
+                    "/storage/emulated/0/MIUI/debug_log/powerinfo/result_reason|ret=0|errno=0|" +
+                    "identify_method=provider_open|identify_reliability=high|" +
+                    "event_role=observation|op=open:write|source=public_root|mask=0x8|" +
+                    "backend=/data/media/0/MIUI/debug_log/powerinfo/result_reason|" +
+                    "watch_package=com.xtao.icontest.srxnew|correlation_id=p49089-1|" +
+                    "observer_package=srx_daemon",
+            )
+            .joinToString("\n")
+
+    val entries = parseMonitorLogEntries(raw)
+
+    assertEquals(1, entries.size)
+    val entry = entries.single()
+    assertEquals("com.miui.daemon", entry.packageName)
+    assertEquals("caller", entry.identifyMethod)
+    assertEquals("request", entry.eventRole)
+    assertEquals(1, entry.observationCount)
+    assertEquals("srx_daemon", entry.observerPackage)
+  }
+
+  @Test
+  fun coalescesCallerRequestWithExecutorObservation() {
+    // 2026-12-05 ishtar：互传目录 mkdir 的 eBPF 观察链（executor）与请求链（caller）
+    // 归属同一应用（com.xiaomi.mirror），合并进请求行。观察行先到同样能配对。
+    val raw =
+        listOf(
+                "2026-12-05 17:04:20|com.xiaomi.mirror|com.xiaomi.mirror|CREATE|" +
+                    "/storage/emulated/0/MIUI/Mirror/MainCache|ret=0|errno=0|" +
+                    "identify_method=executor|identify_reliability=high|" +
+                    "event_role=observation|op=mkdir|source=ebpf|mask=0x100|" +
+                    "backend=/data/media/0/MIUI/Mirror/MainCache|observer_package=srx_daemon",
+                "2026-12-05 17:04:20|com.android.providers.media.module|com.xiaomi.mirror|MKDIR|" +
+                    "/storage/emulated/0/MIUI/Mirror/MainCache|ret=0|errno=0|" +
+                    "identify_method=caller|identify_reliability=high|event_role=request|" +
+                    "op=mkdir|action=passthrough|caller_uid=1000|caller_pid=16862|" +
+                    "caller_start_time=5437|caller_context=u:r:system_app:s0|" +
+                    "caller_boundary=|native=com.xiaomi.mirror|caller_evidence=cross_thread",
+            )
+            .joinToString("\n")
+
+    val entries = parseMonitorLogEntries(raw)
+
+    assertEquals(1, entries.size)
+    val entry = entries.single()
+    assertEquals("com.xiaomi.mirror", entry.packageName)
+    assertEquals("caller", entry.identifyMethod)
+    assertEquals("request", entry.eventRole)
+    assertEquals(1, entry.observationCount)
+  }
+
+  @Test
+  fun keepsCallerRequestAndObservationFromDifferentApps() {
+    // 归属不一致（请求链 caller 指向 daemon，观察链 owner_uid 指向文件属主
+    // miservice）不是同一动作的两面，两条都必须保留——文件属主与本次调用者
+    // 本来就可能不同，合并会掩盖其中一方的真实行为。
+    val raw =
+        listOf(
+                "2026-12-05 17:04:14|com.android.providers.media.module|com.miui.daemon|OPEN|" +
+                    "/storage/emulated/0/MIUI/debug_log/powerinfo/result_reason|ret=166|errno=0|" +
+                    "identify_method=caller|identify_reliability=high|event_role=request|" +
+                    "op=open|op_filter=open:write|flags=0x20002|action=passthrough|" +
+                    "caller_uid=1000|caller_pid=13394|caller_start_time=4315|" +
+                    "caller_context=u:r:system_app:s0|caller_boundary=|" +
+                    "native=com.miui.daemon|caller_evidence=cross_thread",
+                "2026-12-05 17:04:14|com.miui.miservice|com.miui.miservice|OPEN|" +
+                    "/storage/emulated/0/MIUI/debug_log/powerinfo/result_reason|ret=0|errno=0|" +
+                    "identify_method=owner_uid|identify_reliability=high|" +
+                    "event_role=observation|op=open:write|source=ebpf|mask=0x8|" +
+                    "backend=/data/media/0/MIUI/debug_log/powerinfo/result_reason|" +
+                    "observer_package=srx_daemon",
+            )
+            .joinToString("\n")
+
+    val entries = parseMonitorLogEntries(raw)
+
+    assertEquals(2, entries.size)
+  }
+
+  @Test
+  fun dropsIntermediateRequestsCoveredByAppExport() {
+    // 2026-12-05 ishtar 180656 实证：本 app 经 SAF 导出日志包，登记行（caller/high、
+    // source=app_export）与 MP 代写请求行（caller_pid 只能命中 externalstorage 这类
+    // SAF 中间层）同分钟同路径。两个边界都要覆盖：登记行在导出成功后落盘，与
+    // MP 行常跨秒边界（18:06:32 vs 18:06:33）；daemon 请求行落盘又晚于登记行，
+    // 文件顺序与时间戳顺序相反。归属落到中间层的请求行并入登记行丢弃。
+    val raw =
+        listOf(
+                "2026-12-05 18:06:33|org.srx.manager|org.srx.manager|OPEN|" +
+                    "/storage/emulated/0/Download/第三方下载/storage-redirect-x-logs-20261205-180432.tar.gz|" +
+                    "field_encoding=percent|ret=0|errno=0|identify_method=caller|" +
+                    "identify_reliability=high|op=provider_open|op_filter=provider_open:write|" +
+                    "source=app_export|export_kind=diagnostic",
+                "2026-12-05 18:06:32|com.android.providers.media.module|com.android.externalstorage|OPEN|" +
+                    "/storage/emulated/0/Download/第三方下载/storage-redirect-x-logs-20261205-180432.tar.gz|" +
+                    "field_encoding=percent|ret=202|errno=0|event_role=request|op=open|" +
+                    "op_filter=open:create|flags=0x200c2|action=passthrough|" +
+                    "caller_evidence=cross_thread|caller_uid=10075|caller_pid=31753|" +
+                    "caller_start_time=106581|caller_context=u:r:platform_app:s0:c512,c768|" +
+                    "caller_boundary=|native=com.android.externalstorage|" +
+                    "identify_method=caller_pid|identify_reliability=medium",
+            )
+            .joinToString("\n")
+
+    val entries = parseMonitorLogEntries(raw)
+
+    assertEquals(1, entries.size)
+    val entry = entries.single()
+    assertEquals("org.srx.manager", entry.packageName)
+    assertEquals("Provider 写入请求", entry.action)
+    assertEquals("app_export", entry.source)
+  }
+
+  @Test
+  fun dropsIntermediateRequestsAfterRegistrationArrives() {
+    // 登记行先落盘、MP 请求行后落盘的顺序变体：吸收判据按“同秒同路径”匹配，
+    // 与两条记录的先后无关。
+    val raw =
+        listOf(
+                "2026-12-05 17:06:32|org.srx.manager|org.srx.manager|OPEN|" +
+                    "/storage/emulated/0/Download/第三方下载/storage-redirect-x-logs-20261205-170529.tar.gz|" +
+                    "field_encoding=percent|ret=0|errno=0|identify_method=caller|" +
+                    "identify_reliability=high|op=provider_open|op_filter=provider_open:write|" +
+                    "source=app_export|export_kind=diagnostic",
+                "2026-12-05 17:06:32|com.android.providers.media.module|com.android.externalstorage|OPEN|" +
+                    "/storage/emulated/0/Download/第三方下载/storage-redirect-x-logs-20261205-170529.tar.gz|" +
+                    "field_encoding=percent|ret=195|errno=0|event_role=request|op=open|" +
+                    "op_filter=open:write|flags=0x20002|action=passthrough|" +
+                    "caller_evidence=cross_thread|caller_uid=10075|caller_pid=25517|" +
+                    "caller_start_time=12229|caller_context=u:r:platform_app:s0:c512,c768|" +
+                    "caller_boundary=|native=com.android.externalstorage|" +
+                    "identify_method=caller_pid|identify_reliability=medium",
+            )
+            .joinToString("\n")
+
+    val entries = parseMonitorLogEntries(raw)
+
+    assertEquals(1, entries.size)
+    assertEquals("org.srx.manager", entries.single().packageName)
+  }
+
+  @Test
+  fun keepsIntermediateRequestsWithoutRegistration() {
+    // 没有登记行兜底时不能丢：中间层归属是当时可得的最准确身份，第三方应用经
+    // SAF 写入仍要显示。显示包按既有语义落到落盘进程（中间层），但 caller 字段
+    // 保留 SAF 直接 caller（externalstorage），详情仍可核查。
+    val raw =
+        listOf(
+                "2026-12-05 17:06:32|com.android.providers.media.module|com.android.externalstorage|OPEN|" +
+                    "/storage/emulated/0/Download/第三方下载/other-app-file.tar.gz|" +
+                    "field_encoding=percent|ret=193|errno=0|event_role=request|op=open|" +
+                    "op_filter=open:create|flags=0x200c2|action=passthrough|" +
+                    "caller_evidence=cross_thread|caller_uid=10075|caller_pid=25517|" +
+                    "caller_start_time=12229|caller_context=u:r:platform_app:s0:c512,c768|" +
+                    "caller_boundary=|native=com.android.externalstorage|" +
+                    "identify_method=caller_pid|identify_reliability=medium",
+                "2026-12-05 17:06:32|com.android.providers.media.module|com.android.externalstorage|OPEN|" +
+                    "/storage/emulated/0/Download/第三方下载/other-app-file.tar.gz|" +
+                    "field_encoding=percent|ret=195|errno=0|event_role=request|op=open|" +
+                    "op_filter=open:write|flags=0x20002|action=passthrough|" +
+                    "caller_evidence=cross_thread|caller_uid=10075|caller_pid=25517|" +
+                    "caller_start_time=12229|caller_context=u:r:platform_app:s0:c512,c768|" +
+                    "caller_boundary=|native=com.android.externalstorage|" +
+                    "identify_method=caller_pid|identify_reliability=medium",
+            )
+            .joinToString("\n")
+
+    val entries = parseMonitorLogEntries(raw)
+
+    assertEquals(1, entries.size)
+    assertEquals("com.android.externalstorage", entries.single().callerPackage)
+  }
+
+  @Test
   fun parsesEntriesBeyondPreviousPreviewLimit() {
     val raw =
         (0..500).joinToString("\n") { index ->
@@ -1054,7 +1241,10 @@ class MonitorLogParserTest {
   }
 
   @Test
-  fun keepsAppExportAndProviderRequest() {
+  fun absorbsProviderRequestIntoAppExportRegistration() {
+    // 2026-12-05 ishtar：SAF 导出场景里 MP 的未知归属请求行（identify_method=unknown）
+    // 与本 app 的登记行同秒同路径——同一动作经 SAF 的另一面，归属到中间层必然与
+    // 登记行冲突，并入登记行丢弃（用户诉求：导出只显示本 app 一条记录）。
     val raw =
         listOf(
                 "2026-06-24 18:30:22|com.android.providers.media.module|-|OPEN|" +
@@ -1069,8 +1259,8 @@ class MonitorLogParserTest {
 
     val entries = parseMonitorLogEntries(raw) { "Label:$it" }
 
-    assertEquals(2, entries.size)
-    val entry = entries.single { it.packageName == "org.srx.manager" }
+    assertEquals(1, entries.size)
+    val entry = entries.single()
     assertFalse(entry.isModuleExportRecord)
     assertEquals("org.srx.manager", entry.packageName)
     assertEquals("Label:org.srx.manager", entry.label)
