@@ -103,8 +103,13 @@ pub(super) fn should_skip_public_root_event_identity(
     source: &str,
     watch_package_name: &str,
 ) -> bool {
+    // fallback 身份（媒体提供器/系统 uid 反查不出的维护动作）在公共根链丢弃：
+    // MP 打开互传目录这类自身维护动作不是「谁动了用户存储」的来源，显示出来
+    // 只会与相邻已归属真实调用方的记录冲突（2026-12-05 ishtar：Mirror/MainCache）。
+    // 与 emit_ebpf_observation 中间层"归属不出即丢弃"的语义对齐。
+    // allowed_real_path / read_only_path 链不经过本函数，fallback 行为不变。
     if is_media_provider_fallback_identity(identity) {
-        return false;
+        return true;
     }
 
     if identity.identify_method == "public_path_package"
@@ -130,11 +135,12 @@ fn is_exact_provider_caller_identity(identity: &MonitorIdentity) -> bool {
         && !identity.correlation_id.is_empty()
 }
 
-/// eBPF 后端的观察记录入口：归属直接用调用者 uid 解析出的包名，不经 watch 根。
 /// eBPF 后端的观察记录入口：归属优先用调用者 uid 直接解析出的包名
-/// （`identify_method=ebpf_uid`）；解析不出（root/系统进程）或共享 uid 组时，
-/// 沿用与 inotify 完全一致的反查链（path_owner → 请求提示 → owner_uid →
-/// 公共路径归属），不构造伪造包名。
+/// （`identify_method=ebpf_uid`）；uid 落在媒体链路中间层（代写执行者）时走
+/// 反查链归属真实请求方，归属不出则丢弃；uid 解析不出（root/系统进程）或
+/// 共享 uid 组时，沿用与 inotify 完全一致的反查链（path_owner → 请求提示 →
+/// owner_uid → 公共路径归属）；反查链也失败时按执行者身份记录（完整 cmdline
+/// 优先，comm 兜底），不构造伪造包名。
 pub(super) fn emit_ebpf_observation(
     package_name: &str,
     display_path: &str,
@@ -142,6 +148,7 @@ pub(super) fn emit_ebpf_observation(
     operation_name: &str,
     mask: u32,
     tgid: u32,
+    uid: i32,
 ) {
     // 总开关优先：inotify 侧在关闭监视时根本不建树，eBPF 也必须停笔，
     // 否则"关掉文件监控"之后日志还在长。
@@ -160,20 +167,66 @@ pub(super) fn emit_ebpf_observation(
             // 反查链也给不出包名（典型：root / 系统进程写公共路径）。此时不要丢弃：
             // 按执行者身份记录，与 inotify 对特权域的处置一致——记录语义是
             // 「谁做的、做了什么、哪个路径」，只是主键不是应用包名。
-            let comm = std::fs::read_to_string(format!("/proc/{tgid}/comm"))
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default();
-            if comm.is_empty() {
+            // Android 的 /proc/<pid>/comm 只有进程名尾 15 字符（TASK_COMM_LEN=16 含
+            // 结尾 NUL），直接当来源会显示成 "ndroid.systemui"、"rage.redirect.x"
+            // 这类尾截形态；先读完整 cmdline 解析执行者身份，comm 只作最终兜底。
+            // uid 过滤防 pid 复用：tgid 对应进程退出后被新进程占用时，
+            // /proc 里读到的是别人的身份，不能冒充本次事件的执行者。
+            // exe 路径优先：root 执行者（如文件管理器的 su 常驻子进程）cmdline
+            // 只有工具短名（`mtio`），但 exe 落在发起应用数据目录下
+            // （/data/user/0/bin.mt.plus/mtio），包形目录段才是真实发起应用。
+            // uid 过滤防 pid 复用：tgid 进程的真实 uid 必须等于事件 uid，
+            // 进程退出后被新进程占用时 /proc 里读到的是别人的身份。整条兜底链
+            // （exe → cmdline → comm）都必须在该校验之内：comm 若放在校验之外，
+            // 复用后的新进程名会以 executor/high 落盘，恰是本过滤要防的误归属。
+            let executor = crate::platform::proc_identity::read_proc_uid(tgid as i32)
+                .filter(|proc_uid| *proc_uid == uid)
+                .and_then(|_| {
+                    crate::platform::proc_identity::read_proc_exe_package(tgid as i32)
+                        .or_else(|| {
+                            crate::platform::proc_identity::read_proc_identity(tgid as i32)
+                                .map(|(_, package)| package)
+                        })
+                        .filter(|package| !package.is_empty())
+                        .or_else(|| {
+                            std::fs::read_to_string(format!("/proc/{tgid}/comm"))
+                                .ok()
+                                .map(|text| text.trim().to_string())
+                                .filter(|text| !text.is_empty())
+                        })
+                });
+            let Some(package) = executor else {
+                return;
+            };
+            // 模块自身组件（daemon / zygisk companion）初始化时建公共目录的动作
+            // 不是「谁动了用户存储」的观察对象，记进监视页只会淹没真实记录。
+            if package.contains("storage.redirect.x") || package == "srx_daemon" {
                 return;
             }
             MonitorIdentity {
-                package_name: comm,
+                package_name: package,
                 identify_method: "executor",
                 identify_reliability: "high",
                 correlation_id: String::new(),
             }
         } else {
             resolved
+        }
+    } else if policy::is_attribution_intermediate_package(package_name) {
+        // 中间层 uid（媒体提供器/外置存储桥接）是**代写执行者**，不是来源：
+        // uid 直接命中的包名只说明谁动了磁盘，不说明谁发起。只走反查链归属
+        // 相邻请求登记的真实调用方；反查链未命中即丢弃——绝不能落到
+        // resolve_monitor_identity 的兜底链：owner_uid 反查的是 backend 文件
+        // 属主（历史上谁创建的），不是本次代写的发起者，归属必与相邻
+        // provider_open/caller 记录冲突（2026-12-05 ishtar：result_reason 同时
+        // 归属 com.miui.daemon 与文件属主 com.miui.miservice）。丢弃后归属
+        // 信息不丢——公共根 watch 链稍晚处理同一动作时会命中 hint 产出
+        // provider_open 归属记录。媒体提供器自身维护动作（.thumbnails/.nomedia、
+        // 打开互传目录）本就无请求提示，丢弃即第四轮"归属不出即丢弃"的本意。
+        let resolved = resolve_recent_path_caller_identity(display_path, "ebpf");
+        match resolved {
+            Some(identity) if !identity.package_name.is_empty() => identity,
+            _ => return,
         }
     } else {
         MonitorIdentity {
@@ -314,9 +367,11 @@ fn resolve_recent_path_caller_identity(
     display_path: &str,
     source: &str,
 ) -> Option<MonitorIdentity> {
+    // "ebpf"：内核写盘动作与 FUSE 请求是同一动作的两面——MediaProvider 代写时
+    // （uid 属于媒体链路中间层）靠这里把观察记录归属到相邻请求登记的真实调用方。
     if !matches!(
         source,
-        "allowed_real_path" | "read_only_path" | "public_root"
+        "allowed_real_path" | "read_only_path" | "public_root" | "ebpf"
     ) {
         return None;
     }

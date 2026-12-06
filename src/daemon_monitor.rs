@@ -346,6 +346,7 @@ pub(crate) fn emit_ebpf_observation(
     operation_name: &str,
     mask: u32,
     tgid: u32,
+    uid: i32,
 ) {
     events::emit_ebpf_observation(
         package_name,
@@ -354,6 +355,7 @@ pub(crate) fn emit_ebpf_observation(
         operation_name,
         mask,
         tgid,
+        uid,
     );
 }
 

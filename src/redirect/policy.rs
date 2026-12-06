@@ -358,7 +358,7 @@ pub fn is_shared_uid_process(uid: i32) -> bool {
     state.system_writer_shared_uids.contains(&uid)
 }
 
-fn is_media_provider_candidate(package_name: &str) -> bool {
+pub(crate) fn is_media_provider_candidate(package_name: &str) -> bool {
     package_name == MEDIA_PROVIDER_GOOGLE
         || package_name == MEDIA_PROVIDER_AOSP
         || package_name == MEDIA_PROVIDER_LEGACY

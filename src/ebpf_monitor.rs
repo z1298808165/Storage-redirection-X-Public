@@ -16,9 +16,12 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+use crate::redirect::policy;
 
 /// 由 `assets/ebpf/events.c` 用 NDK clang 编译、`llvm-objcopy` 抽出的 `.text`。
 /// 重新生成见 `assets/ebpf/README.md`。
@@ -151,6 +154,20 @@ static FALLBACK_REQUESTED: AtomicBool = AtomicBool::new(false);
 pub fn take_fallback_request() -> bool {
     FALLBACK_REQUESTED.swap(false, Ordering::Relaxed)
 }
+
+/// 消费线程终止后的统一收尾：清 ACTIVE、请求重建目录树、唤醒 daemon。
+///
+/// 只改状态不够：`daemon_monitor::reconfigure` 对"配置版本未变"有快捷路径，
+/// 而线程死亡不改变配置版本，所以必须置位 FALLBACK_REQUESTED 让下一轮
+/// reconfigure 强制重建；再唤醒 daemon 主循环，否则要等下一个事件才轮到它。
+/// 同步监视线程在无 inotify 事件时会长期休眠，主循环收到唤醒后向它转发一次
+/// 刷新请求（见 daemon.rs），保证 fallback 在秒级生效而不是等下一个文件事件。
+fn mark_backend_dead(hook_count: usize) {
+    ACTIVE.store(false, Ordering::Relaxed);
+    FALLBACK_REQUESTED.store(true, Ordering::Relaxed);
+    record_state(&format!("stopped reason=thread_exit hooks={hook_count}"));
+    crate::log_daemon::wake_daemon_for_retry();
+}
 /// 遇到未知 uid 时置位，由消费线程按需刷新包名映射（不轮询：没有 miss 就不刷新）。
 static PACKAGE_REFRESH_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -224,20 +241,7 @@ impl Drop for Session {
             let _ = thread.join();
         }
         for hook in self.hooks.drain(..) {
-            // SAFETY: fd 均由本会话创建并独占。
-            unsafe {
-                libc::close(hook.perf_fd);
-                libc::close(hook.prog_fd);
-            }
-            // 事件仍启用时 tracefs 拒绝删除（EBUSY），必须先关掉。
-            let _ = fs::write(
-                tracefs_path(&format!("events/kprobes/{}/enable", hook.probe_name)),
-                b"0",
-            );
-            let _ = fs::OpenOptions::new()
-                .append(true)
-                .open(tracefs_path("kprobe_events"))
-                .and_then(|mut file| file.write_all(format!("-:{}\n", hook.probe_name).as_bytes()));
+            detach_hook(&hook);
         }
         // SAFETY: 两个 fd 由本会话的 bpf 系统调用创建。
         unsafe {
@@ -246,6 +250,19 @@ impl Drop for Session {
         }
         ACTIVE.store(false, Ordering::Relaxed);
     }
+}
+
+/// 摘掉一个已挂上的钩子：关 fd、disable、删 kprobe 事件。
+///
+/// Session::Drop 与 spawn 失败清理共用。事件仍启用时 tracefs 拒绝删除
+/// （EBUSY），`remove_probe` 内部会先关使能再删。
+fn detach_hook(hook: &Hook) {
+    // SAFETY: fd 均由本会话创建并独占。
+    unsafe {
+        libc::close(hook.perf_fd);
+        libc::close(hook.prog_fd);
+    }
+    remove_probe(hook.probe_name);
 }
 
 /// 尝试启动 eBPF 采集；不可用时返回 None（调用方继续走 inotify）。
@@ -374,8 +391,40 @@ fn try_start() -> Result<Session, i32> {
         let packages = Arc::new(std::sync::Mutex::new(load_package_map()));
         std::thread::Builder::new()
             .name("srx-ebpf".to_string())
-            .spawn(move || consume_loop(ring_fd, drop_fd, hook_count, packages, stop))
-            .ok()
+            .spawn(move || {
+                // 消费线程的任何退出——mmap 失败提前 return、stop 置位正常退出、
+                // panic 展开——都意味着 eBPF 后端不再可用。panic 若不接住，线程
+                // 静默死亡而 ACTIVE 仍为 true（ACTIVE 只在 Session::Drop 里清除，
+                // 而本会话被 mem::forget 泄漏、Drop 永不运行），daemon_monitor
+                // 会一直认为"eBPF 在接管"，目录树永不重建，监视从此空白。
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    consume_loop(ring_fd, drop_fd, hook_count, packages, stop)
+                }));
+                if let Err(panic) = outcome {
+                    let detail = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "<non-string payload>".to_string());
+                    log::warn!("ebpf consume thread panicked: {detail}");
+                }
+                mark_backend_dead(hook_count);
+            })
+    };
+    let thread = match thread {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            // spawn 失败意味着闭包连同 ring_fd/drop_fd 两个 fd 一起被丢弃
+            //（i32 无 Drop，数字随闭包丢失、无法再关，泄漏数量有限可接受）；
+            // 但会话仍会被调用方 mem::forget、Drop 永不运行——必须就地摘钩子，
+            // 否则 16 个 kprobe 常驻空转而 ringbuf 无人消费，与消费线程死亡
+            // 是同一类静默失败。
+            log::warn!("ebpf consume thread spawn failed error={error}");
+            for hook in hooks.drain(..) {
+                detach_hook(&hook);
+            }
+            return Err(libc::ENOMEM);
+        }
     };
     Ok(Session {
         ring_fd,
@@ -392,6 +441,11 @@ fn tracefs_ready() -> bool {
 }
 
 /// 只有"可能瞬态"的错误才值得重试。
+///
+/// errno=524 不在其中：它是内核内部错误码 ENOTSUPP（不在 libc errno 体系里）
+/// 经 bpf() 透传到用户态，代表 JIT/verifier 层面明确拒绝（例如 5.15 arm64 JIT
+/// 不支持 BPF_ADD|BPF_FETCH 原子指令），不是瞬态故障，重试只会白等。正确处置
+/// 是修指令集——events.c 已约定只用 5.8（ringbuf 地板）前就支持的指令。
 fn is_retryable(errno: i32) -> bool {
     // EEXIST / EBUSY：上次异常退出留下的探测点尚未释放；
     // ENOSPC：verifier 日志或指令预算瞬时打满；ENOMEM：内核内存瞬时紧张。
@@ -596,10 +650,28 @@ fn load_program(insns: &[u8], name: &str) -> Result<i32, i32> {
         Ok(fd) => Ok(fd),
         Err(errno) => {
             log.truncate(log.iter().position(|b| *b == 0).unwrap_or(log.len()));
-            log::warn!(
-                "ebpf prog load failed prog={name} errno={errno} log={}",
-                String::from_utf8_lossy(&log).trim()
-            );
+            // 只打日志尾部：verifier 的结论（invalid / program too big / JIT 错误）
+            // 在轨迹最后几行，而运行日志单条传输有约 16KB 截断，打全量恰好把
+            // 结论截掉（2026-12-05 排查 5.15 errno=524 时实测）。
+            let text = String::from_utf8_lossy(&log).trim().to_string();
+            const LOG_TAIL_BYTES: usize = 4096;
+            let tail = if text.len() <= LOG_TAIL_BYTES {
+                text
+            } else {
+                let mut cut = text.len() - LOG_TAIL_BYTES;
+                // 截点必须落在字符边界上：字节切片遇多字节字符中间会 panic，
+                // 而 load_program 在 daemon 主线程的启动路径上，panic 就是起不来。
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                let line_start = text[cut..]
+                    .find('\n')
+                    .map(|offset| cut + offset + 1)
+                    .unwrap_or(cut)
+                    .min(text.len());
+                format!("…{}", &text[line_start..])
+            };
+            log::warn!("ebpf prog load failed prog={name} errno={errno} log_tail={tail}");
             Err(if errno == 0 { first_errno } else { errno })
         }
     }
@@ -962,10 +1034,20 @@ fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
     // 过滤规则（如 excluded_paths 的 "Android/data"）与展示匹配才能同判。
     let resolved = resolve_path(&raw_path, tgid, dfd);
     let display_path = to_display_path(&resolved);
-    // 未解析（dirfd 在解析前已关闭）时无法判定前缀，保留上报而不是丢弃：
-    // 静默丢一条相对路径会被误读成"这次访问没发生"。
     let unresolved = display_path.starts_with("<unresolved");
-    if !unresolved && !is_target_path(&display_path) {
+    if unresolved {
+        // 未解析（dirfd 在解析前已关闭）时无法判定前缀。root/系统进程（uid<10000）
+        // 的相对路径访问直接丢弃：inotify 后端只对 /storage/emulated 下挂了 watch
+        // 的目录上报，结构上不存在"范围外记录"；未解析逃生门若对系统 uid 放行，
+        // vendor 开机动作（root 的 cp 复制 modem 配置等）会借道冒进监视页
+        // （2026-12-05 ishtar：18:30:39 六条 <unresolved dfd=N>，cp 毫秒级退出，
+        // /proc/<tgid>/fd/<dfd> 已消失）。应用 uid 保留上报：相对路径经 dirfd 写
+        // 公共存储的典型是 mtio 类工具，正是逃生门的存在意义；静默丢会被误读成
+        // "这次访问没发生"。
+        if uid < 10000 {
+            return;
+        }
+    } else if !is_target_path(&display_path) {
         return;
     }
     let (operation, mask) = match kind {
@@ -985,6 +1067,12 @@ fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
         _ => return,
     };
     let backend_path = to_backend_path(&display_path);
+    // 绕过 MP 视图的直删（root 文件管理器对 /data/media 操作）会把 MP 的节点簿记
+    // 留在幽灵态：同名 O_CREAT 恒 ENOENT（模拟器 2026-12-05 四步复现）。治愈只在
+    // 文件 unlink 事件上触发；rmdir 的目录幽灵需要另一条分支，暂不支持。
+    if matches!(kind, 2 | 7) {
+        maybe_heal_bypass_deleted_name(&backend_path, uid, tgid, &package);
+    }
     crate::daemon_monitor::emit_ebpf_observation(
         &package,
         &display_path,
@@ -992,10 +1080,14 @@ fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
         operation,
         mask,
         tgid,
+        uid as i32,
     );
     if kind == 4 {
         let target = to_display_path(&resolve_path(&raw_path2, tgid, dfd2));
-        if target.starts_with("<unresolved") || is_target_path(&target) {
+        // rename 目标与源同判：未解析目标对系统 uid 同样不放行（与主路径的
+        // 范围对齐一致），应用 uid 保留。
+        let target_unresolved = target.starts_with("<unresolved");
+        if (target_unresolved && uid >= 10000) || (!target_unresolved && is_target_path(&target)) {
             let target_backend = to_backend_path(&target);
             crate::daemon_monitor::emit_ebpf_observation(
                 &package,
@@ -1004,6 +1096,7 @@ fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
                 operation,
                 mask,
                 tgid,
+                uid as i32,
             );
         }
     }
@@ -1094,10 +1187,143 @@ fn to_backend_path(path: &str) -> String {
     path.to_string()
 }
 
+/// 只收展示层归一后的用户可见存储路径。`to_display_path` 会把
+/// `/data/media/<u>/...`、`/mnt/runtime/<verb>/emulated/<n>/...`、
+/// `/mnt/user/<u>/emulated/<n>/...` 统一成 `/storage/emulated/<n>/...`；
+/// 归一失败仍保留原前缀的都是挂载管理动作（vold 建挂载点、顶层目录 mkdir），
+/// 不是用户存储里的文件操作，不应出现在监视记录里。
 fn is_target_path(path: &str) -> bool {
-    ["/storage/", "/data/media/", "/mnt/user/", "/mnt/runtime/"]
-        .iter()
-        .any(|prefix| path.starts_with(prefix))
+    path.starts_with("/storage/")
+}
+
+/// 在途幽灵治愈并发上限：`rm -rf` 风暴下超限直接跳过——降级为不治愈
+/// （等价修复前行为），不无限堆线程与视图子进程。
+const GHOST_HEAL_INFLIGHT_CAP: u64 = 8;
+static GHOST_HEAL_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// 在途计数的 RAII 释放器：任何提前返回都不会把名额粘住。
+struct GhostHealInflight;
+impl Drop for GhostHealInflight {
+    fn drop(&mut self) {
+        GHOST_HEAL_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 判定一次 delete 事件是否为「绕过 MediaProvider 视图的直删」，是则异步治愈。
+///
+/// MP 自己的删除（uid 命中媒体提供器）都经它自己的簿记受理，不产生幽灵；
+/// 模块自身进程的直删（`-shm` 治愈兜底等）同样不该触发。空包名（uid 不在
+/// packages.list）按旁路处理：MP 的 uid 必然在名册里，误报的代价只是一次
+/// 自然的空操作治愈。
+fn maybe_heal_bypass_deleted_name(backend_path: &str, uid: u32, tgid: u32, package: &str) {
+    if !package.is_empty() && policy::is_media_provider_candidate(package) {
+        return;
+    }
+    if tgid == std::process::id() {
+        return;
+    }
+    let Some(rest) = backend_path.strip_prefix("/data/media/") else {
+        return;
+    };
+    let Some((user, rel)) = rest.split_once('/') else {
+        return;
+    };
+    let Ok(user_id) = user.parse::<i32>() else {
+        return;
+    };
+    if rel.is_empty() {
+        return;
+    }
+    // sqlite 边车由专用治愈负责：那边是「保名字」语义（补 0 字节常驻占位），
+    // 与这里的「删名字」语义相反，两套治愈不能碰同一批名字。
+    if rel.ends_with("-shm") || rel.ends_with("-wal") {
+        return;
+    }
+    if GHOST_HEAL_INFLIGHT.load(Ordering::Relaxed) >= GHOST_HEAL_INFLIGHT_CAP {
+        return;
+    }
+    let rel = rel.to_string();
+    GHOST_HEAL_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+    // 治愈跑在独立线程：kprobe 在删除入口触发，后端文件可能尚未落幕，需要
+    // 有界等待；视图 unlink 自带 1.5s 预算，不能占着 eBPF 消费线程。
+    let spawn = std::thread::Builder::new()
+        .name("srx-ghost-heal".to_string())
+        .spawn(move || {
+            let _inflight = GhostHealInflight;
+            heal_bypass_deleted_name(user_id, &rel, uid);
+        });
+    if spawn.is_err() {
+        GHOST_HEAL_INFLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 幽灵治愈：补 0 字节占位让 MP 的节点簿记重新有文件可指，再经 MP 视图 unlink
+/// 让它在自己的簿记里显式失效该名称。直接对幽灵名做视图 unlink 会被 MP 以
+/// ENOENT 拒绝（实证），占位是这条治愈路径成立的前提。
+fn heal_bypass_deleted_name(user_id: i32, rel: &str, uid: u32) {
+    let real_path = PathBuf::from(crate::platform::paths::data_media_user_root_for_current_ns(
+        user_id,
+    ))
+    .join(rel);
+    // kprobe 在删除入口触发：等在途 rm 落幕（有界 5×100ms），避免误判
+    // 「删除失败的真实文件」为幽灵。
+    for _ in 0..5 {
+        if !real_path.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if real_path.exists() {
+        // 等待预算内没落幕：这次事件不治愈（幽灵要等下一次同名删除才有机会），
+        // 留一条 info 供 verbose 日志追查"删了却没治"的案例。
+        log::info!(
+            "fuse ghost heal skipped rel={} uid={} target still present",
+            rel,
+            uid
+        );
+        return;
+    }
+    let Ok(c_path) = CString::new(real_path.to_string_lossy().as_bytes()) else {
+        return;
+    };
+    // EEXIST：恰好有人重建了真文件，幽灵没有形成，无需治愈。
+    // SAFETY: c_path 以 NUL 结尾，open 与后续 unlink 调用期间保持有效。
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        // EEXIST 在上方注释解释过（正当情形，静默）；其它 errno 是环境异常
+        //（权限/路径问题），幽灵没治好且不会再有同名删除事件，必须留下痕迹。
+        let errno = std::io::Error::last_os_error();
+        if errno.raw_os_error() != Some(libc::EEXIST) {
+            log::info!(
+                "fuse ghost heal skipped rel={} uid={} open failed errno={}",
+                rel,
+                uid,
+                errno
+            );
+        }
+        return;
+    }
+    // SAFETY: fd 是上方 open 得到的合法描述符，本函数独占，随后只关闭一次。
+    unsafe { libc::close(fd) };
+    let view = crate::fuse_redirect::media_view::unlink_relative_tolerant(user_id, rel);
+    if view != crate::fuse_redirect::media_view::ViewUnlink::Removed {
+        // 视图删除没受理（MP 停摆/并发让位/冷却中）：直删占位，回到治愈前的
+        // 幽灵态——不留一个 MP 视角「存在但 root 属主」的假文件。
+        // SAFETY: c_path 在调用期间保持有效。
+        unsafe { libc::unlink(c_path.as_ptr()) };
+    }
+    log::info!(
+        "fuse ghost heal after bypass delete rel={} uid={} view={}",
+        rel,
+        uid,
+        view.as_str()
+    );
 }
 
 /// `/data/system/packages.list` → uid 到包名。根因：eBPF 只给 uid，

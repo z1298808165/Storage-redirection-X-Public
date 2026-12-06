@@ -200,6 +200,36 @@ pub fn read_proc_identity(pid: i32) -> Option<(i32, String)> {
     Some((uid, package))
 }
 
+/// 从 `/proc/<pid>/exe` 提取发起应用的包名。
+///
+/// root 执行者（如文件管理器的 su 常驻子进程）comm 只有工具短名（`mtio`），
+/// 但 exe 路径落在发起应用的数据目录下（`/data/user/0/bin.mt.plus/mtio`），
+/// 取其中的包形目录段即真实发起应用。只认 `/data/data/<包>` 与
+/// `/data/user/<n>/<包>` 两种规范入口、且包段不能是路径末端文件名——
+/// 避免把 `/data/app/…/base.apk` 这类安装产物路径误判成包名。
+// quality-allow(lint-suppression): 调用方 daemon_monitor/events 的 eBPF executor 兜底仅由
+// bin #[path] 再编译，lib 目标无消费者；与 read_proc_identity 互补，不合并。
+#[allow(dead_code)]
+pub fn read_proc_exe_package(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let path = exe.to_string_lossy();
+    let rest = if let Some(rest) = path.strip_prefix("/data/data/") {
+        rest
+    } else {
+        // `/data/user/<user>/<包>/...`：跳过用户号段。
+        let rest = path.strip_prefix("/data/user/")?;
+        rest.split_once('/')?.1
+    };
+    let (package, tail) = rest.split_once('/')?;
+    if tail.is_empty() || !is_package_shape(package) {
+        return None;
+    }
+    Some(package.to_string())
+}
+
 /// `/proc/<pid>/status` 里的实际 uid，读不到返回 None。
 pub fn read_proc_uid(pid: i32) -> Option<i32> {
     read_proc_uids(pid).map(|uids| uids[0])
@@ -275,11 +305,21 @@ pub fn read_request_task(pid: i32, request_uid: i32) -> Option<RequestIdentity> 
         .unwrap_or_default()
         .trim_matches(['\0', '\n', '\r'])
         .to_string();
+    // root 执行者（su 常驻 worker）argv0 只有工具短名（`mtio`），cmdline 无法归属
+    // 发起应用；exe 落在应用数据目录时取包形目录段，让 request 记录能映射到
+    // 真实应用。task 身份已由 uid 凭据与 start_time 前后核验，无 pid 复用风险。
+    let mut native = native_name(&cmdline);
+    if let Some(package) = (!is_package_shape(&native))
+        .then(|| read_proc_exe_package(pid))
+        .flatten()
+    {
+        native = package;
+    }
     let identity = RequestIdentity {
         uid: request_uid,
         pid,
         start_time: start_before,
-        native: native_name(&cmdline),
+        native,
         boundary: attribution_boundary(&uids, &selinux_context),
         selinux_context,
         ..RequestIdentity::default()
