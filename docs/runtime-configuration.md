@@ -340,7 +340,7 @@ storage-redirect-x-backup-YYYYMMDD-HHMMSS.srxbak.zip
 - `media_provider_state.log`：默认 10 MiB。
 - `app_status.log`：默认 10 MiB。
 - `app-errors.log`：崩溃取证环形副本，4096 KiB × 5 份（与 `logcat -r 4096 -n 5` 对齐），由 daemon 进程内读取 `crash` 缓冲写入。
-- `logs/.ebpf_state`：不参与轮转，记录文件监视后端的选择结果（`ok hooks=N` / `unavailable reason=...`）；判读方式见 [eBPF 文件访问采集](ebpf-file-monitor.md)。
+- `logs/.ebpf_state`：不参与轮转，记录文件监视后端的选择结果（`ok hooks=N` / `degraded ...` / `unavailable reason=...` / `stopped reason=thread_exit`，最后一种表示消费线程退出、已自动退回目录树）；判读方式见 [eBPF 文件访问采集](ebpf-file-monitor.md)。
 
 设置页右上角的文件图标会导出一个 `storage-redirect-x-logs-YYYYMMDD-HHMMSS.tar.gz` 日志包。点击导出后会先立即截取 logcat，再执行可能耗时几十秒的进程、挂载和 dumpsys 采集，最后补抓导出期间的新日志。
 

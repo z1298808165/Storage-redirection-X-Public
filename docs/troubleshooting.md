@@ -73,13 +73,15 @@ M=/data/adb/modules/storage.redirect.x; cat "$M/logs/.ebpf_state"
 | `unavailable reason=no_tracefs` | 该内核没有可用的 tracefs（或未挂载），eBPF 未启用，自动退回 inotify 目录树 |
 | `unavailable reason=errno_13` | `bpf()` 被拒（SELinux 或内核限制 `EACCES`），eBPF 未启用，仅 inotify 覆盖 |
 | `unavailable reason=errno_38` | 内核不支持该 syscall（`ENOSYS`），eBPF 未启用，仅 inotify 覆盖 |
+| `unavailable reason=errno_524` | 内核内部错误码 `ENOTSUPP`（不在 libc errno 体系，`bpf()` 直接透传）：JIT/verifier 明确拒绝程序。典型根因是内核 JIT 缺指令支持（2026-12-05：5.15 arm64 JIT 不支持 `BPF_ADD\|BPF_FETCH` 原子指令，旧版指令块在此全灭）。现在指令块只用 5.1 前支持的 opcode（`.github/tests/test_ebpf_blob_constraints.py` 守卫），若仍出现 524，把 `running.log` 里 `prog load failed` 的 `log_tail=` 发给维护者，verifier/JIT 结论在尾部 |
+| `stopped reason=thread_exit hooks=N` | 消费线程退出（panic 或 mmap 失败）：模块已自动置位 fallback 请求并唤醒 daemon 重建 inotify 目录树，监视功能不中断；`running.log` 里同时会有 `panicked` 详情或 `ring mmap failed` |
 
 补充判据：
 
 - `running.log` 里搜 `ebpf`：`retry attempt=` 表示启动瞬间失败后在重试，`hook attach failed` 会给出具体探针与 errno。
 - 记录里 `source=ebpf` / `identify_method=ebpf_uid` 说明这条来自 eBPF；没有这两个字段的是 inotify 侧或请求侧记录。
 - eBPF 只记**写打开**：只读打开、`faccessat` 这类访问不会产生记录，属预期行为。
-- 用 `openat(dirfd, "相对路径")` 的访问会先在内核放行、再由用户态解析 dirfd；解析失败时路径显示为 `<unresolved dfd=N>xxx`，这是**可见的保留**，不是丢弃。真正会丢的只有 `AT_FDCWD` + 相对路径（应用把工作目录切到存储根再相对打开，很罕见）。
+- 用 `openat(dirfd, "相对路径")` 的访问会先在内核放行、再由用户态解析 dirfd；解析失败时路径显示为 `<unresolved dfd=N>xxx`。**应用 uid（≥10000）**的未解析记录保留显示（相对路径经 dirfd 写公共存储的典型是 mtio 类工具，静默丢会被误读成"访问没发生"）；**root/系统 uid（<10000）**的未解析记录直接丢弃——inotify 后端只对 `/storage/emulated` 的 watch 树上报，结构上不存在范围外记录，vendor 开机动作（root 的 `cp` 复制 modem 配置等）不该借未解析形态冒进监视页（2026-12-05 ishtar 实证）。真正会丢的还有 `AT_FDCWD` + 相对路径的系统进程访问（BPF 侧已过滤，防灌爆 ring）。
 - 监视树覆盖范围外的目录（例如 `Android/data/` 下没有应用归属的空目录），只有 eBPF 能看到；eBPF 未启用时这类路径不会有记录。
 
 ## 判断操作有没有走重定向
