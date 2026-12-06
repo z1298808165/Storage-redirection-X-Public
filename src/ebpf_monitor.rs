@@ -183,6 +183,10 @@ pub fn is_active() -> bool {
 /// 用于对账覆盖率——面向排障，不出现在设置界面。
 const FORCE_DUAL_MARKER: &str = "/data/adb/modules/storage.redirect.x/logs/.ebpf_force_dual";
 
+/// 幽灵治愈启用开关：默认停用，创建 `logs/.ebpf_ghost_heal` 才启用——
+/// 用于受控验证；与并发批量删除的结构性竞态见治愈函数文档。
+const GHOST_HEAL_MARKER: &str = "/data/adb/modules/storage.redirect.x/logs/.ebpf_ghost_heal";
+
 pub fn authoritative() -> bool {
     is_active() && !std::path::Path::new(FORCE_DUAL_MARKER).exists()
 }
@@ -1211,11 +1215,22 @@ impl Drop for GhostHealInflight {
 
 /// 判定一次 delete 事件是否为「绕过 MediaProvider 视图的直删」，是则异步治愈。
 ///
-/// MP 自己的删除（uid 命中媒体提供器）都经它自己的簿记受理，不产生幽灵；
-/// 模块自身进程的直删（`-shm` 治愈兜底等）同样不该触发。空包名（uid 不在
-/// packages.list）按旁路处理：MP 的 uid 必然在名册里，误报的代价只是一次
-/// 自然的空操作治愈。
+/// **默认停用**（`logs/.ebpf_ghost_heal` 标记存在才启用）。事件触发的治愈
+/// 与任何并发批量删除存在结构性竞态——CI A16 场景 3 实证：脚本 `rm -rf`
+/// 清理时，治愈线程在「目录已清空、未 rmdir」的窗口里重建占位文件，rm 以
+/// `Directory not empty` 非零退出。这不是等待参数可调的时序问题：占位重建
+/// 必然把名字塞回正在被遍历删除的目录，无法与逐项删除者互斥。根因级的
+/// 安全形态是「在幽灵咬人时（MP 视图同名 create ENOENT）就地治愈」，需要
+/// 在 MP 视图层挂钩，另立方案。
+///
+/// 启用后的过滤：MP 自己的删除（uid 命中媒体提供器）都经它自己的簿记受理，
+/// 不产生幽灵；模块自身进程的直删（`-shm` 治愈兜底等）同样不该触发。空包名
+/// （uid 不在 packages.list）按旁路处理：MP 的 uid 必然在名册里，误报的代价
+/// 只是一次自然的空操作治愈。
 fn maybe_heal_bypass_deleted_name(backend_path: &str, uid: u32, tgid: u32, package: &str) {
+    if !std::path::Path::new(GHOST_HEAL_MARKER).exists() {
+        return;
+    }
     if !package.is_empty() && policy::is_media_provider_candidate(package) {
         return;
     }
