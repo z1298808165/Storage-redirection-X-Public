@@ -29,7 +29,7 @@
     },
     "downloadUrl": "https://github.com/z1298808165/Storage-redirection-X-Public/releases/download/ci-build-47624230248/storage-redirect-x-manager-v20261206074251.apk",
     "moduleUrl": "https://github.com/z1298808165/Storage-redirection-X-Public/releases/download/ci-build-47624230248/storage.redirect.x-v2.3.2-ci.15.zip",
-    "releaseNotes": "## CI 构建更新日志\n\n- 当前版本：`2.3.2-ci.15`\n- 对比基准：上一版 CI 或 Release 构建 `ci-build-47620072933`\n- 当前提交：`ca4a84823430`\n\n## 模块更新\n\n### 修复了什么问题\n- 监视采集方式可切换并持久保存，监视记录更完整可靠。"
+    "releaseNotes": "# Storage Redirect X 2.3.2-ci.15\n\n本版包含文件监视链的整批改进：eBPF 采集探针重做、监视记录可靠性与可读性提升、管理端新增监视采集方式设置。\n\n## 模块更新\n\n### 修复了什么问题\n\n- 模块刷入失败时自动清理残缺的 modules_update，不再残留半成品影响后续刷入。\n- eBPF mkdir 系探针改用内核函数入口与返回配对探针，监视记录上报真实结果；未解析的 dirfd 记录一律丢弃并留痕，监视页不再出现 `<unresolved dfd=N>` 占位记录。\n- eBPF 归属链收紧：uid 反查落空与公共根回退的记录不再错误归属；幽灵治愈默认停用，仅在明确标记存在时启用。\n- eBPF 指令块加载去原子化并增加 opcode 白名单守卫，提升内核加载兼容性与安全性。\n\n### 增加了什么功能\n\n- 监视采集方式可配置（inotify 默认 / eBPF），支持不重启设备秒级切换；内核不支持 kprobe 时自动回落 inotify 并在状态文件记录原因。\n\n## App 更新\n\n### 修复了什么问题\n\n- MediaProvider 相关监视记录按进程名别名归一聚合，不再裂成多张卡片。\n- 监视记录支持会话合并与磁盘实据可见性分级：多线程分段下载等高频写入不再刷屏，锚点内部路径不再直接外显，无实据噪声默认隐藏；只读规则拒绝与请求行链路保持恒可见。\n- 监视页视图切换不再丢档：按应用聚合与逐条显示持久保存，默认逐条显示。\n- 应用清单加载内存优化，日志合并策略调整。\n\n### 增加了什么功能\n\n- 设置页新增「监视采集方式」：下拉切换 inotify / eBPF，附内存占用、覆盖范围、归因、rename 记录、持续写入与内核要求的对比说明，切换即时秒级生效。\n- 显示实际生效状态：运行中、部分关键钩子缺失、已回落 inotify、未知四态如实区分，不照抄配置值。\n"
   },
   "releases": []
 }
