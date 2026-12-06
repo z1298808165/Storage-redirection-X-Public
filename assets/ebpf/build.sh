@@ -9,8 +9,15 @@
 set -euo pipefail
 
 : "${ANDROID_NDK:?请先设置 ANDROID_NDK（NDK 根目录）}"
-CLANG="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
-OBJCOPY="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy"
+# prebuilt 目录按宿主平台选择（Windows 上重新生成时用 windows-x86_64）。
+case "$(uname -s)" in
+    Linux) PREBUILT=linux-x86_64 ;;
+    Darwin) PREBUILT=darwin-x86_64 ;;
+    MINGW*|MSYS*|CYGWIN*) PREBUILT=windows-x86_64 ;;
+    *) echo "无法识别的宿主平台: $(uname -s)" >&2; exit 1 ;;
+esac
+CLANG="$ANDROID_NDK/toolchains/llvm/prebuilt/$PREBUILT/bin/clang"
+OBJCOPY="$ANDROID_NDK/toolchains/llvm/prebuilt/$PREBUILT/bin/llvm-objcopy"
 
 cd "$(dirname "$0")"
 

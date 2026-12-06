@@ -185,7 +185,13 @@ int probe_evt(struct probe_ctx *ctx)
         __u32 key = 0;
         __u64 *dropped = bpf_map_lookup_elem(DROP_MAP_PTR, &key);
         if (dropped)
-            __sync_fetch_and_add(dropped, 1);
+            // 普通累加而非 __sync_fetch_and_add：后者生成 BPF_STX|BPF_ATOMIC 且
+            // imm=BPF_ADD|BPF_FETCH，5.15 的 arm64 JIT 只认纯 BPF_ADD（5.10 甚至
+            // 没有任何 BPF_ATOMIC 分支），fetch 变体直接 -EINVAL → 程序加载失败
+            // （errno=524 ENOTSUPP），16 条程序全军覆没。这里是 per-CPU 数组 map
+            // 的本 CPU 值，kprobe 原子上下文内同 CPU 不会并发跑两条程序，普通
+            // 累加语义等价。
+            (*dropped) += 1;
     }
     return 0;
 }
