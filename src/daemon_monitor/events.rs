@@ -133,6 +133,46 @@ fn is_exact_provider_caller_identity(identity: &MonitorIdentity) -> bool {
         && !identity.correlation_id.is_empty()
 }
 
+/// FUSE 会话自举锚点的顶层路径判定：`/storage/emulated`、`/storage/emulated/<user>`、
+/// `/storage/emulated/<user>/Android`。与解析层 `MonitorBootstrapDirPathRegex` 同源，
+/// 仅作用于 mkdir 观察；请求侧与更深层路径不受影响。
+fn is_fuse_session_bootstrap_mkdir(operation_name: &str, display_path: &str) -> bool {
+    if operation_name != "mkdir" {
+        return false;
+    }
+    let Some(rest) = display_path.strip_prefix("/storage/emulated") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(rest) = rest.strip_prefix('/') else {
+        return false;
+    };
+    let (user, anchor) = match rest.split_once('/') {
+        Some((user, anchor)) => (user, Some(anchor)),
+        None => (rest, None),
+    };
+    !user.is_empty()
+        && user.bytes().all(|byte| byte.is_ascii_digit())
+        && anchor.is_none_or(|value| value == "Android")
+}
+
+/// 零副作用失败判定：kretprobe 带回的真实失败返回（ret=-errno）中，EEXIST /
+/// ENOENT / ENOTDIR 三类环境性失败不产生任何文件系统变化；规则拒绝类
+/// （EACCES/EPERM/EROFS）不在其列，记录语义保持不变。判据与管理端解析层
+/// MonitorLogParser.kt 的 MonitorEnvironmentalFailureErrnos 同源（解析层兜
+/// 发射层过滤上线前的旧日志），一致性由 .github/tests/test_monitor_errno_parity.py
+/// 守卫，两侧必须同步修改。
+fn is_zero_side_effect_ebpf_failure(ret: i32, ret_verified: bool) -> bool {
+    ret_verified
+        && ret < 0
+        && matches!(
+            ret.wrapping_neg(),
+            libc::EEXIST | libc::ENOENT | libc::ENOTDIR
+        )
+}
+
 /// eBPF 后端的观察记录入口：归属优先用调用者 uid 直接解析出的包名
 /// （`identify_method=ebpf_uid`）；uid 落在媒体链路中间层（代写执行者）时走
 /// 反查链归属真实请求方，归属不出则丢弃；uid 解析不出（root/系统进程）或
@@ -161,6 +201,23 @@ pub(super) fn emit_ebpf_observation(
     // `rename*`）和 `excluded_paths`（如 `Android/data`）对 eBPF 记录不生效，
     // 用户会看到"明明过滤了却还是冒出来的记录"。
     if should_filter_display_path(display_path, operation_name) {
+        return;
+    }
+    // 源侧清洗（2026-12-07 ishtar 实测 411 行监视记录中 86% 为噪音，用户拍板
+    // 「不能只靠 UI 层过滤」）：
+    // 1. FUSE 会话自举锚点——MediaProvider 每次 FUSE 会话 attach 都按标准 mkdirs
+    //    自举 /storage/emulated、/<user>、/<user>/Android 三层，目标早已存在、
+    //    不产生任何真实变化。监视记录只关心用户内容，锚点 mkdir 观察一律不落盘；
+    //    请求侧（真实创建顶层目录）与更深层路径不受影响。解析层的同源过滤
+    //    （MonitorBootstrapDirPathRegex）保留，兜住旧日志。
+    // 2. 零副作用失败——kretprobe 带回真实返回（ret_verified=1）且 errno 属于
+    //    环境性失败（EEXIST=目标已存在、ENOENT=父目录缺失、ENOTDIR=路径组件
+    //    非目录）时，动作没有产生任何文件系统变化，逐条落盘只会污染记录。
+    //    规则拒绝类 errno（EACCES/EPERM/EROFS）不受影响：只读规则与 scope 拒绝
+    //    的记录语义保持不变；请求行（fuse_redirect 等）不走本链路，天然不受影响。
+    if is_fuse_session_bootstrap_mkdir(operation_name, display_path)
+        || is_zero_side_effect_ebpf_failure(ret, ret_verified)
+    {
         return;
     }
     let identity = if package_name.is_empty() {

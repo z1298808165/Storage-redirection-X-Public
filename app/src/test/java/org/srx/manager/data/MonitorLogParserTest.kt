@@ -1790,7 +1790,8 @@ class MonitorLogParserTest {
 
   /**
    * kretprobe 配对探针的新格式：ret_verified=1 表示 ret/errno 来自内核真实返回， 按真实结果分组（成功 ok、失败按 errno
-   * 给可读文案）；不带该字段的行仍是 入口占位（unverified:observation）。带真实返回的孤立观察行不是 仅入口记录，照常显示（可见性判据见 exists 用例）。
+   * 给可读文案）；不带该字段的行仍是 入口占位（unverified:observation）。带真实返回的孤立观察行按 errno 语义分级： 规则拒绝可见、环境性失败隐藏（见
+   * environmentalFailureMkdirHiddenAsAttemptOnly）。
    */
   @Test
   fun verifiedEbpfResultsGroupByRealResult() {
@@ -1808,9 +1809,49 @@ class MonitorLogParserTest {
     assertFalse(denied.ok)
     assertEquals("error:1", denied.resultGroup)
     assertEquals("失败：无权限", denied.errorText)
-    // 有内核真实返回即显示：失败也属于真实结果（目录没建出来），不受 exists=0 影响。
+    // 规则拒绝（EPERM）即 errno=1 属拒绝类：有内核真实返回即显示，不受 exists=0 影响。
     assertFalse(denied.attemptOnly)
     assertEquals(false, denied.existsOnDisk)
+  }
+
+  /**
+   * 环境性失败与规则拒绝的可见性分界（2026-12-07 用户拍板：从未落地的 mkdir 探测 不应出现在记录里；只读规则等拒绝记录必须保留）。
+   * - EEXIST=17 / ENOENT=2 / ENOTDIR=20：零副作用失败 → attemptOnly（合并视图 隐藏、完整逐条模式保留；daemon
+   *   发射层已按同源判据不落盘，本判据兜旧日志）。
+   * - EACCES=13 / EROFS=30：规则拒绝类 → 照常显示。
+   */
+  @Test
+  fun environmentalFailureMkdirHiddenAsAttemptOnly() {
+    // EEXIST 现实里目录已存在（exists=1）；ENOENT/ENOTDIR 目标不存在（exists=0）。
+    val shapes = listOf(17 to "exists=1", 2 to "exists=0", 20 to "exists=0")
+    for ((errno, exists) in shapes) {
+      val noise =
+          parseMonitorLogEntries(ebpfMkdirObservation("ret=-1|errno=$errno|ret_verified=1|$exists"))
+              .single()
+      assertFalse("errno=$errno 应判定为零副作用失败", noise.ok)
+      assertTrue("errno=$errno 应隐藏", noise.attemptOnly)
+    }
+    // Nnngram 实录形态：父目录缺失的 mkdir 探测，什么都没发生。
+    val nngramProbe =
+        parseMonitorLogEntries(
+                "2026-12-06 17:40:07|xyz.nextalone.nnngram|xyz.nextalone.nnngram|CREATE|" +
+                    "/storage/emulated/0/Nnngram/Nnngram Video|field_encoding=percent|" +
+                    "ret=-1|errno=2|ret_verified=1|identify_method=ebpf_uid|" +
+                    "identify_reliability=high|event_role=observation|op=mkdir|source=ebpf|" +
+                    "mask=0x100|backend=/data/media/0/Nnngram/Nnngram Video|exists=0|" +
+                    "observer_package=srx_daemon"
+            )
+            .single()
+    assertTrue(nngramProbe.attemptOnly)
+    // 拒绝类 errno 不隐藏：只读规则、scope 拒绝的记录语义不变。
+    for (errno in listOf(13, 30)) {
+      val denial =
+          parseMonitorLogEntries(
+                  ebpfMkdirObservation("ret=-1|errno=$errno|ret_verified=1|exists=0")
+              )
+              .single()
+      assertFalse("errno=$errno 拒绝应显示", denial.attemptOnly)
+    }
   }
 
   /**

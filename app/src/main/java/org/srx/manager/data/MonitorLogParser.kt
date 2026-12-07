@@ -153,6 +153,7 @@ private fun parseMonitorLogLine(
       watchPackage = watchPkg,
       identifyMethod = identifyMethod,
       identifyReliability = identifyReliability,
+      errno = extras["errno"]?.toIntOrNull(),
       callerUid = extras["caller_uid"]?.toIntOrNull(),
       callerPid = extras["caller_pid"]?.toIntOrNull(),
       callerStartTime = extras["caller_start_time"]?.toLongOrNull(),
@@ -934,8 +935,9 @@ private val DiagnosticLogArchiveRegex =
 /**
  * FUSE 会话自举三连的顶层路径：`/storage/emulated`、`/<user>`、`/<user>/Android`。 每次应用 FUSE 会话
  * attach，MediaProvider 都按标准 mkdirs 自举这三层，目标早已存在、 不产生任何真实变化；旧 inotifyd 后端只报目录内容真实变化所以天然看不见，eBPF 后端
- * 挂在系统调用层就会逐次上报（2026-12-06 日志实测 5 小时 140/257 行全是这类噪声， 归属既有 android.process.media 也有触发会话的普通应用）。只滤
- * eBPF 观察侧： 请求侧（真实创建顶层目录）与更深层路径一律保留。
+ * 挂在系统调用层就会逐次上报（2026-12-06 日志实测 5 小时 140/257 行全是这类噪声， 归属既有 android.process.media
+ * 也有触发会话的普通应用）。daemon 发射层 已按同源判据不落盘（is_fuse_session_bootstrap_mkdir），本过滤保留兜住旧日志。 只滤 eBPF 观察侧：
+ * 请求侧（真实创建顶层目录）与更深层路径一律保留。
  */
 private val MonitorBootstrapDirPathRegex = Regex("^/storage/emulated(/\\d+)?(/Android)?$")
 
@@ -946,15 +948,30 @@ private fun LogEntry.isFuseSessionBootstrapMkdir(): Boolean =
         MonitorBootstrapDirPathRegex.matches(path)
 
 /**
- * 归并后仍孤立的 eBPF 观察行 = 没有任何配对请求行的观察（宿主直写公共存储的典型形态）。 可见性不再一刀切，按证据分级：
- * - 带内核真实返回（ret_verified=1）→ 显示：syscall 结果确证。
+ * 归并后仍孤立的 eBPF 观察行 = 没有任何配对请求行的观察（宿主直写公共存储的典型形态）。 可见性按证据分级：
  * - 带磁盘实据（exists=1，daemon 上报时对 backend 路径实测 stat 有文件）→ 显示： 落盘实据确证。下载中断的半截文件、王者荣耀这类直写噪声里真实落地的文件， 与
  *   inotifyd 后端「真实文件系统变化才记录」的观感对齐（2026-12-06 用户拍板： 「只要开始无论最终落地是否成功都会产生文件，那就应该有记录」）。
+ * - 带内核真实返回且成功（ret_verified=1、ret>=0）→ 显示：syscall 结果确证。
+ * - 带内核真实返回且失败（ret_verified=1、ret<0）→ 按 errno 语义分两路： 规则拒绝类（EACCES/EPERM/EROFS）显示——拒绝是策略语义的一部分（只读规则、
+ *   scope 拒绝都要可见）；环境性失败（EEXIST/ENOENT/ENOTDIR）隐藏——目标已存在、 父目录缺失、路径组件非目录都意味着什么都没发生（2026-12-07 用户拍板：
+ *   Nnngram 这类从未落地的 mkdir 探测不应出现在记录里）。
  * - 其余（ret 占位未验证且 exists=0 或字段缺失）→ 仅入口记录，合并视图隐藏、 完整逐条模式可查。王者荣耀大量 open 失败/临时探测噪声没有实据支撑，
  *   不应作为记录呈现（用户反馈：「都显示了，但没有实际的文件或路径」）。 旧日志（无 exists 字段、kretprobe 之前）保守按隐藏处理。 配对成功的观察行（归并进请求行）不受影响。
  */
 private fun LogEntry.isAttemptOnlyObservation(): Boolean =
-    eventRole == "observation" && source == "ebpf" && !retVerified && existsOnDisk != true
+    eventRole == "observation" &&
+        source == "ebpf" &&
+        when {
+          retVerified -> !ok && errno in MonitorEnvironmentalFailureErrnos
+          else -> existsOnDisk != true
+        }
+
+/**
+ * 环境性失败 errno：动作失败且零副作用（目标已存在/父目录缺失/路径组件非目录）， 与 daemon 发射层 is_zero_side_effect_ebpf_failure
+ * 同源（解析层兜发射层过滤 上线前的旧日志），一致性由 .github/tests/test_monitor_errno_parity.py 守卫。
+ * 规则拒绝类（EACCES=13、EPERM=1、EROFS=30）不在其列，恒为可见。
+ */
+private val MonitorEnvironmentalFailureErrnos = setOf(2, 17, 20)
 
 private const val ModulePackageName = "storage.redirect.x"
 private const val ModuleDisplayLabel = "存储重定向X"

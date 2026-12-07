@@ -176,9 +176,14 @@ data class LogEntry(
     val isModuleExportRecord: Boolean = false,
     /** ret/errno 来自内核真实返回（kretprobe 配对探针带 ret_verified=1）；缺省为入口占位值。 */
     val retVerified: Boolean = false,
+    /** 观察行携带的 errno 数值（仅 ret_verified 行有判定意义）：环境性失败与规则拒绝的可见性判据用。 */
+    val errno: Int? = null,
     /** 上报时刻落盘路径的 stat 实据（仅 eBPF 观察行携带）：true=实测有文件、 false=实测无文件、null=该行未携带（inotify 行与旧日志）。 */
     val existsOnDisk: Boolean? = null,
-    /** 孤立的 eBPF 观察行且无磁盘实据（未验证 + 实测无文件，或旧日志无 exists 字段）：默认合并视图隐藏，完整逐条模式保留。配对成功与有实据的行恒为 false。 */
+    /**
+     * 孤立的 eBPF 观察行（合并视图隐藏、完整逐条模式保留）：未验证且实测无文件（或旧日志无 exists 字段），或 verified 失败且 errno
+     * 属环境性失败（EEXIST/ENOENT/ENOTDIR）。配对成功、有实据、verified 成功与规则拒绝（EACCES/EPERM/EROFS）的行恒为 false。
+     */
     val attemptOnly: Boolean = false,
 ) {
   val hasApplicationIdentity: Boolean
