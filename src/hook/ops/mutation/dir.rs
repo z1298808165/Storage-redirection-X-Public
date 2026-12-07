@@ -398,9 +398,7 @@ where
     {
         return (result, error_no);
     }
-    if redirect.is_mapping {
-        crate::hook::remember_process_mapped_dir(source, target);
-    } else {
+    if !redirect.is_mapping {
         if result == 0
             && hub.with_package_name(policy::is_system_writer_package)
             && !hub.is_monitor_only()
@@ -410,6 +408,9 @@ where
         crate::hook::remember_provider_passthrough_virtual_dir(source, target);
     }
     runtime::normalize_redirect_directory(target);
+    if redirect.is_mapping {
+        crate::hook::remember_process_mapped_dir(source, target);
+    }
     (0, 0)
 }
 
