@@ -3047,6 +3047,29 @@ const EXTERNAL_ABORT_PROBE_TIMEOUT_MS: u64 = 12_000;
 const EXTERNAL_ABORT_VERIFY_THROTTLE_MS: i64 = 60_000;
 /// abort 之后的冷却窗：换代重建需要时间，期间心跳必然异常，禁止重复动手。
 const EXTERNAL_ABORT_COOLDOWN_MS: i64 = 120_000;
+/// 起始边沿样本的最大心跳年龄。
+///
+/// 心跳刚写入（`beat_age` 很小）时看到的 `completion_stalled` 不可信：静默期后
+/// 第一条请求的 0→1 边沿瞬间，「waiting>0 且无完成时长超阈值」天然成立，而内核
+/// `waiting`（`fc->num_waiting`）含**正在 dispatch 中的请求**——这条样本来自边沿
+/// 而不是积压（2026-12-07 模拟器实证：同型样本全部 alive）。宿主侧已有持续门
+/// （`HOST_STALL_MIN_PERSIST_MS`），本门是 daemon 侧的对偶缩紧。
+const EXTERNAL_ABORT_BEGIN_EDGE_MAX_AGE_MS: i64 = 1_000;
+/// 起始边沿样本的延后复评间隔。
+///
+/// 不立即 verify 也不丢弃，而是睡过该窗再评一次：请求亚秒完成则 waiting 清零、
+/// 自然复位；真停摆的 waiting 会持续 >0，下一拍照常进入验证链路。
+const EXTERNAL_ABORT_DEFER_RECHECK_MS: i32 = 1_500;
+/// 编译期不变量：延后复评之后必须能读到一条「已经不够新」的心跳。
+///
+/// 否则 `beat_age < EXTERNAL_ABORT_BEGIN_EDGE_MAX_AGE_MS` 会在每一轮复评时反复
+/// 成立，defer 变成无出口的循环——宿主真停摆也永远走不到 verify。当前活跃心跳
+/// 间隔 5 秒 > 边沿窗 1 秒 + 复评间隔 1.5 秒，所以最多延后一拍就能继续。谁要把
+/// 活跃间隔调小，这条断言会先拦住。
+const _: () = assert!(
+    crate::fuse_redirect::config::HOST_HEARTBEAT_ACTIVE_INTERVAL_MS as i64
+        > EXTERNAL_ABORT_BEGIN_EDGE_MAX_AGE_MS + EXTERNAL_ABORT_DEFER_RECHECK_MS as i64
+);
 /// 模块停用后的等待上限：此时本线程很快随 daemon 退出，不需要做任何工作。
 const EXTERNAL_ABORT_DISABLED_WAIT_MS: i64 = 30_000;
 /// 陈旧阈值相对写方心跳间隔的倍数。
@@ -3212,6 +3235,11 @@ fn evaluate_beat_and_schedule(
         return beat_wait_ms as i32;
     }
     let now = paths::monotonic_ms();
+    // 起始边沿样本：心跳刚写入时的 completion_stalled 不可信（见
+    // [`EXTERNAL_ABORT_BEGIN_EDGE_MAX_AGE_MS`]），延后一拍复评而不是直接 verify。
+    if completion_stalled && !beat_stale && beat_age < EXTERNAL_ABORT_BEGIN_EDGE_MAX_AGE_MS {
+        return EXTERNAL_ABORT_DEFER_RECHECK_MS;
+    }
     if now.saturating_sub(*last_verify_ms) < EXTERNAL_ABORT_VERIFY_THROTTLE_MS {
         // 嫌疑已在验证节流窗口内：等窗口过去再看，别空转。
         return EXTERNAL_ABORT_VERIFY_THROTTLE_MS

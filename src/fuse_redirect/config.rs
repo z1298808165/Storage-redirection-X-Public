@@ -1377,6 +1377,14 @@ const HOST_SESSION_TICK_MS: i64 = 1_000;
 /// （常规读写为毫秒级），配合 waiting 积压即为停摆候选。取 6 秒在快速确认与
 /// 「极端慢操作」误判之间平衡。
 const HOST_STALL_NO_COMPLETION_MS: i64 = 6_000;
+/// 停摆判定的持续性门：`waiting > 0` 必须跨过该时长仍成立才允许进入 candidate。
+///
+/// 内核 `waiting`（`fc->num_waiting`）含**正在 dispatch 中的请求**——静默期后第一条
+/// 请求的 0→1 边沿瞬间，「waiting=1 且无完成时长已超阈值」天然成立，单次快照必然
+/// 误报（2026-12-07 模拟器实证：静置下每 300 秒一轮 candidate/probe/verdict，全部
+/// alive）。真停摆的 waiting 会持续 >0（请求永远等不到回复），跨过本门后照常检出。
+/// 取 900ms 是为了吸收 1 秒检查节拍的抖动：亚秒瞬态请求在下一 tick 复核时已清零。
+const HOST_STALL_MIN_PERSIST_MS: i64 = 900;
 /// 端到端探测超时：探测子在超时内返回说明会话仍能服务（慢而活着），超时才判定
 /// 停摆。取 10 秒——真实停摆必然超时，而极端慢操作通常在此窗口内完成。
 const HOST_STALL_PROBE_TIMEOUT_MS: u32 = 10_000;
@@ -1416,7 +1424,10 @@ const HOST_STALL_STACK_LINES: usize = 6;
 /// 判据侧：daemon 的陈旧阈值取 `max(EXTERNAL_ABORT_BEAT_STALE_MS=20s, 2 × 本间隔)`，
 /// 且只在这条心跳的陈旧截止点醒来；「无请求完成」判定（25 秒）用的是心跳里携带的
 /// 采样值，采样只会让判定偏晚，不会提前误判。
-const HOST_HEARTBEAT_ACTIVE_INTERVAL_MS: u64 = 5_000;
+///
+/// 它同时是 daemon 侧「起始边沿样本延后复评」的出口条件（见 `fuse_host.rs` 里的
+/// 编译期断言）：活跃间隔必须大于边沿窗 + 复评间隔，否则 defer 会失去出口。
+pub(crate) const HOST_HEARTBEAT_ACTIVE_INTERVAL_MS: u64 = 5_000;
 /// 空闲期的心跳间隔。
 ///
 /// 心跳的唯一职责是「向进程外的观察者证明我还活着」。空闲时没有请求可服务，一次冻结
@@ -1605,6 +1616,29 @@ fn spawn_host_stall_watchdog(connection: Option<i32>) {
     }
 }
 
+/// 停摆持续性门的状态机步进。
+///
+/// 输入本 tick 的 `stalled`（`waiting > 0`）与当前时刻，返回「是否允许进入
+/// candidate」与新状态（首次观察到 stalled 的时刻）。规则：
+/// - stalled 恢复为 false → 状态复位，下次停摆重新计时；
+/// - stalled 首次成立 → 只登记时刻，不放行（瞬时快照不可信，见
+///   [`HOST_STALL_MIN_PERSIST_MS`] 的机制说明）；
+/// - stalled 已持续 ≥ [`HOST_STALL_MIN_PERSIST_MS`] → 放行。
+fn stall_persistence_gate(
+    first_seen_ms: Option<i64>,
+    stalled: bool,
+    now_ms: i64,
+) -> (bool, Option<i64>) {
+    match (stalled, first_seen_ms) {
+        (false, _) => (false, None),
+        (true, None) => (false, Some(now_ms)),
+        (true, Some(first_seen)) => (
+            now_ms.saturating_sub(first_seen) >= HOST_STALL_MIN_PERSIST_MS,
+            Some(first_seen),
+        ),
+    }
+}
+
 /// 看门狗主体。
 ///
 /// 判定链（全部信号都不经过 FUSE，看门狗自身不可能被停摆卡死）：
@@ -1660,6 +1694,9 @@ fn host_stall_watchdog_main(connection: i32, event_fd: i32) {
     // 「全 worker 忙慢操作」的极端场景会在窗内完成而回到正常。没有这一步，开机
     // 风暴的大目录遍历可能被误判为停摆。
     let mut confirm_deadline_ms: Option<i64> = None;
+    // 首次观察到「waiting > 0」的时刻：持续性门的状态（见
+    // [`stall_persistence_gate`] 与 [`HOST_STALL_MIN_PERSIST_MS`]）。
+    let mut stalled_since_ms: Option<i64> = None;
     loop {
         let mut events = [event; 1];
         // 等待超时：只有「确实可能有停摆」的时候才按 1 秒节拍醒来。
@@ -1740,6 +1777,15 @@ fn host_stall_watchdog_main(connection: i32, event_fd: i32) {
             // 恢复（含二次确认窗内自行完成）：回到正常态，下次停摆重新走全链路。
             confirm_deadline_ms = None;
             scene_dumped = false;
+            stalled_since_ms = None;
+            continue;
+        }
+        // 持续性门：静默期后第一条瞬时请求在 0→1 边沿上会让「waiting=1 且无完成
+        // 时长已超阈值」瞬时成立，单次快照区分不了它与真停摆——必须跨过一个检查
+        // 节拍仍成立才允许进入 candidate（详见 [`HOST_STALL_MIN_PERSIST_MS`]）。
+        let (persisted, first_seen) = stall_persistence_gate(stalled_since_ms, stalled, now);
+        stalled_since_ms = first_seen;
+        if !persisted {
             continue;
         }
         if let Some(deadline) = confirm_deadline_ms {
@@ -2087,18 +2133,15 @@ fn append_stall_forensics(line: &str) {
     let _ = writeln!(file, "{timestamp} {line}");
 }
 
-/// 单次场景取证的行数预算。
-///
-/// 一次场景要覆盖宿主 + 全部 MediaProvider 线程（每线程 comm/wchan/syscall/栈），不设
-/// 上限时真机实测一次就是 900 余行、约 110 KiB——而**未确认**的候选场景在开机与媒体
-/// 扫描期很常见（实测每 5~10 分钟一次）。这不只是磁盘写放大：它会把 running.log 的
-/// 2 MiB 轮转窗口一次吃掉十分之一，真正出问题时反而翻不到更早的记录。200 行足够
-/// 覆盖「哪些线程卡在哪个内核函数」这个核心问题。
 /// 候选（未确认）场景的行数预算。
 ///
 /// 候选阶段是**高频**的（单个请求慢十几秒就会触发，实测 5~10 分钟一次），而它的结论
 /// 绝大多数是「忙而慢」。所以只留足够定位「谁在等、等在哪」的量：锚点、宿主各线程、
-/// MediaProvider 前若干线程、D 态名单、连接统计。
+/// MediaProvider 前若干线程、D 态名单、连接统计。不设上限时真机实测一次就是 900 余
+/// 行、约 110 KiB——这不只是磁盘写放大：它会把 running.log 的 2 MiB 轮转窗口一次吃
+/// 掉十分之一，真正出问题时反而翻不到更早的记录。空闲线程（见
+/// [`stall_scene_thread_idle`]）只留单行、非空闲线程优先全量输出，80 行足够覆盖
+/// 「哪些线程卡在哪个内核函数」这个核心问题。
 const HOST_STALL_SCENE_LINE_BUDGET_CANDIDATE: usize = 80;
 /// 确认（真停摆）场景的行数预算。真停摆是灾难级且极罕见，这里可以给足。
 const HOST_STALL_SCENE_LINE_BUDGET_CONFIRMED: usize = 600;
@@ -2122,6 +2165,60 @@ fn scene_log(line: &str) {
         forensics_log(&format!(
             "fuse host stall scene truncated at_lines={budget}"
         ));
+    }
+}
+
+/// 空闲线程在候选场景里只出单行的 wchan 集合。
+///
+/// 这些是宿主与系统进程「健康待命」的等待通道：worker 阻塞读 /dev/fuse、后台线程
+/// join、主循环与心跳睡在 epoll/poll、netlink 监听、binder worker 等新事务（旧内核
+/// 睡 `binder_thread_read`，5.13+ 重构后睡 `binder_wait_for_work`）。不在此集合
+/// （含空值/0 = 正在运行）一律视为忙碌——宁可多给细节，不能漏掉正在 dispatch 的
+/// worker。binder 两态必须收录：MediaProvider 有几十个 binder 线程，漏掉会把候选
+/// 预算整个吃光，真正卡请求的 worker 反而被截断。
+fn stall_scene_thread_idle(wchan: &str) -> bool {
+    matches!(
+        wchan,
+        "fuse_dev_do_read"
+            | "futex_wait_queue"
+            | "do_epoll_wait"
+            | "do_sys_poll"
+            | "__skb_wait_for_more_packets"
+            | "binder_thread_read"
+            | "binder_wait_for_work"
+    )
+}
+
+/// 输出单个线程的现场行；`with_detail` 为 false 时只出 thread 单行（候选场景的
+/// 空闲线程），true 时追加 syscall 与内核栈。
+fn emit_scene_thread(
+    label: &str,
+    tid: &str,
+    comm: &str,
+    wchan: &str,
+    tid_path: &std::path::Path,
+    with_detail: bool,
+) {
+    scene_log(&format!(
+        "fuse host stall thread {label} tid={tid} comm={comm} wchan={wchan}"
+    ));
+    if !with_detail {
+        return;
+    }
+    // 当前系统调用号与参数（一线一行）：与 wchan/stack 互补——stack 受
+    // ptrace 权限与栈深限制，syscall 能直接给出「卡在哪个内核入口」。
+    if let Ok(syscall) = std::fs::read_to_string(tid_path.join("syscall")) {
+        let syscall = syscall.trim();
+        if !syscall.is_empty() {
+            scene_log(&format!(
+                "fuse host stall syscall {label} tid={tid} {syscall}"
+            ));
+        }
+    }
+    if let Ok(stack) = std::fs::read_to_string(tid_path.join("stack")) {
+        for line in stack.lines().take(HOST_STALL_STACK_LINES) {
+            scene_log(&format!("fuse host stall stack {label} tid={tid} {line}"));
+        }
     }
 }
 
@@ -2172,6 +2269,7 @@ fn dump_stall_scene(connection: i32, elapsed_ms: i64, detailed: bool) {
             ));
             continue;
         };
+        let mut task_entries: Vec<(String, String, String, std::path::PathBuf)> = Vec::new();
         for task in tasks.flatten().take(64) {
             let tid_path = task.path();
             let tid = task.file_name().to_string_lossy().to_string();
@@ -2179,23 +2277,25 @@ fn dump_stall_scene(connection: i32, elapsed_ms: i64, detailed: bool) {
                 .map_or_default(|text| text.trim().to_string());
             let wchan = std::fs::read_to_string(tid_path.join("wchan"))
                 .map_or_default(|text| text.trim().to_string());
-            scene_log(&format!(
-                "fuse host stall thread {label} tid={tid} comm={comm} wchan={wchan}"
-            ));
-            // 当前系统调用号与参数（一线一行）：与 wchan/stack 互补——stack 受
-            // ptrace 权限与栈深限制，syscall 能直接给出「卡在哪个内核入口」。
-            if let Ok(syscall) = std::fs::read_to_string(tid_path.join("syscall")) {
-                let syscall = syscall.trim();
-                if !syscall.is_empty() {
-                    scene_log(&format!(
-                        "fuse host stall syscall {label} tid={tid} {syscall}"
-                    ));
-                }
+            task_entries.push((tid, comm, wchan, tid_path));
+        }
+        if detailed {
+            for (tid, comm, wchan, tid_path) in &task_entries {
+                emit_scene_thread(label, tid, comm, wchan, tid_path, true);
             }
-            if let Ok(stack) = std::fs::read_to_string(tid_path.join("stack")) {
-                for line in stack.lines().take(HOST_STALL_STACK_LINES) {
-                    scene_log(&format!("fuse host stall stack {label} tid={tid} {line}"));
-                }
+        } else {
+            // 候选预算有限（80 行）而空闲线程占绝对大头：16 个 worker 逐一输出
+            // thread+syscall+6 行栈就撑爆预算，正在 dispatch 的 worker（真根因）
+            // 按 tid 顺序排在其后必被截断丢弃（2026-12-07 模拟器实证）。因此候选
+            // 场景按 wchan 分区：非空闲线程优先全量，空闲线程只留单行。
+            let (busy, idle): (Vec<_>, Vec<_>) = task_entries
+                .into_iter()
+                .partition(|(_, _, wchan, _)| !stall_scene_thread_idle(wchan));
+            for (tid, comm, wchan, tid_path) in &busy {
+                emit_scene_thread(label, tid, comm, wchan, tid_path, true);
+            }
+            for (tid, comm, wchan, tid_path) in &idle {
+                emit_scene_thread(label, tid, comm, wchan, tid_path, false);
             }
         }
         // 进程级 status 关键字段：线程总数与调度状态是判断「全体 D 态」还是
@@ -2903,3 +3003,7 @@ fn has_effective_path_rules<R: MountRequestFields + ?Sized>(request: &R) -> bool
         || !request.read_only_paths().is_empty())
         || (!request.is_mapping_mode_only() && isolation_only_rules)
 }
+
+#[cfg(test)]
+#[path = "../../tests/native-unit/stall_gate.rs"]
+mod stall_gate_tests;
