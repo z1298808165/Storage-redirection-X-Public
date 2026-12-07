@@ -27,6 +27,21 @@ chmod 666 "$RECENT_SOURCE_HINT_FILE" "$RECENT_PATH_CALLER_HINT_FILE" 2>/dev/null
 : > "$PACKAGE_EVENT_RECEIVER_READY_FILE"
 chmod 666 "$PACKAGE_EVENT_RECEIVER_READY_FILE" 2>/dev/null
 mkdir -p "$CONFIG_DIR"
+if [ -e "$CONFIG_DIR/.srx-restore" ] || [ -e "$CONFIG_DIR/.srx-restore.retired" ]; then
+  sh "$MODDIR/restore/srx-restore.sh" "$CONFIG_DIR" || { log -p e -t SRX '启动时未能恢复配置事务'; exit 1; }
+fi
+# 开机早期管理器尚未运行，此时才能确认上一轮准备目录已失活。
+for stage in /data/local/tmp/srx_restore_stage_* /data/local/tmp/srx_restore_rollback_*; do
+  [ -d "$stage" ] && [ ! -L "$stage" ] && [ "$(stat -c %u "$stage")" = 0 ] || continue
+  name=$(basename "$stage")
+  printf '%s\n' "$name" | grep -Eq '^srx_restore_(stage|rollback)_([0-9]+_[0-9]+|[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12})$' || continue
+  case "$name" in
+    srx_restore_rollback_*)
+      # 旧版中断时这里可能有唯一的旧配置，仅回收已清空的目录。
+      rmdir "$stage" 2>/dev/null || continue ;;
+    *) rm -rf "$stage" ;;
+  esac
+done
 mkdir -p "$CONFIG_DIR/apps"
 chmod 755 "$CONFIG_DIR" "$CONFIG_DIR/apps" 2>/dev/null
 find "$CONFIG_DIR" -type f -name '*.json' -exec chmod 644 {} \; 2>/dev/null

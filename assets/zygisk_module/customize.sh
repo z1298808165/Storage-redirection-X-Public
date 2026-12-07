@@ -14,6 +14,7 @@ print_progress() {
 }
 
 safe_cleanup_modpath() {
+  [ "$MODPATH" != "$ACTIVE_MODULE_DIR" ] || return 0
   case "$MODPATH" in
     /data/adb/modules/*)
       rm -rf "$MODPATH"
@@ -26,6 +27,7 @@ safe_cleanup_modpath() {
 
 backup_existing_config() {
   if [ "$ACTIVE_MODULE_DIR" = "$MODPATH" ]; then
+    [ ! -d "$MODPATH/config" ] || { ui_print "无法保护原地升级的活动配置，安装已停止"; exit 1; }
     return 0
   fi
 
@@ -33,16 +35,52 @@ backup_existing_config() {
     return 0
   fi
 
-  ui_print "-- backup existing config"
-  rm -rf "$BACKUP_CONFIG_DIR"
-  mkdir -p "$BACKUP_CONFIG_DIR"
+  exec 8>"$ACTIVE_MODULE_DIR/config/.srx-restore.lock" || fail_staged_upgrade
+  flock -n 0 <&8 || { ui_print "无法获得活动配置锁，安装已停止"; fail_staged_upgrade; }
+  [ ! -e "$ACTIVE_MODULE_DIR/config/.srx-restore" ] || { ui_print "旧配置需要先完成恢复，安装已停止"; fail_staged_upgrade; }
 
-  if ! cp -rf "$ACTIVE_MODULE_DIR/config/." "$BACKUP_CONFIG_DIR/" 2>/dev/null; then
-    ui_print "-- warn: config backup failed, continue"
-    rm -rf "$BACKUP_CONFIG_DIR"
-    return 0
+  ui_print "-- backup existing config"
+  [ ! -e "$BACKUP_CONFIG_DIR" ] && [ ! -L "$BACKUP_CONFIG_DIR" ] && mkdir "$BACKUP_CONFIG_DIR" || { ui_print "已有或无法创建升级备份，保留现场并停止安装"; fail_staged_upgrade; }
+
+  cp -a "$ACTIVE_MODULE_DIR/config/." "$BACKUP_CONFIG_DIR/" || {
+    ui_print "backup copy failed status=$?"
+    fail_staged_upgrade
+  }
+  if ! verify_saved_config "$ACTIVE_MODULE_DIR/config" "$BACKUP_CONFIG_DIR"; then
+    ui_print "无法完整备份配置，保留活动模块并停止安装"
+    fail_staged_upgrade
   fi
 }
+
+fail_staged_upgrade() {
+  if [ "$MODPATH" = /data/adb/modules_update/storage.redirect.x ] &&
+     [ "$(readlink -f "$MODPATH")" = "$MODPATH" ] && [ ! "$MODPATH" -ef "$ACTIVE_MODULE_DIR" ]; then
+    failed_dir=$(mktemp -d /data/adb/srx-failed-upgrade.XXXXXXXX) || exit 1
+    chmod 700 "$failed_dir" && mv "$MODPATH" "$failed_dir/staged" || exit 1
+    ui_print "已隔离失败的升级暂存目录：$failed_dir/staged"
+  fi
+  exit 1
+}
+
+verify_saved_config() (
+  src=$1 dst=$2
+  rel=${3:-.}
+  verify_error() { ui_print "config verification failed path=$rel reason=$1"; exit 1; }
+  [ ! -L "$src" ] && [ ! -L "$dst" ] || verify_error symlink
+  if [ -f "$src" ]; then
+    [ -f "$dst" ] || verify_error destination-not-file
+    old=$(sha256sum < "$src") || verify_error source-read
+    new=$(sha256sum < "$dst") || verify_error destination-read
+    [ "$old" = "$new" ] || verify_error content-mismatch
+  else
+    [ -d "$src" ] || verify_error source-not-directory
+    [ -d "$dst" ] || verify_error destination-not-directory
+    for child in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+      [ -e "$child" ] || [ -L "$child" ] || continue
+      verify_saved_config "$child" "$dst/${child##*/}" "$rel/${child##*/}" || return 1
+    done
+  fi
+)
 
 restore_existing_config() {
   if [ ! -d "$BACKUP_CONFIG_DIR" ]; then
@@ -52,8 +90,13 @@ restore_existing_config() {
   ui_print "-- restore config"
   mkdir -p "$MODPATH/config"
 
-  if ! cp -rf "$BACKUP_CONFIG_DIR/." "$MODPATH/config/" 2>/dev/null; then
-    ui_print "-- warn: config restore failed"
+  cp -a "$BACKUP_CONFIG_DIR/." "$MODPATH/config/" || {
+    ui_print "restore copy failed status=$?"
+    fail_staged_upgrade
+  }
+  if ! verify_saved_config "$BACKUP_CONFIG_DIR" "$MODPATH/config"; then
+    ui_print "配置还原失败，保留备份并停止安装"
+    fail_staged_upgrade
   fi
 
   rm -rf "$BACKUP_CONFIG_DIR"
@@ -82,14 +125,6 @@ migrate_stats_to_persistent_dir() {
   fi
 }
 
-# 清理旧模块 ID 残留，防止 ZygiskNext 同时加载多份 so
-for legacy_id in $LEGACY_MODULE_IDS; do
-  legacy_dir="/data/adb/modules/$legacy_id"
-  if [ -d "$legacy_dir" ]; then
-    ui_print "-- remove legacy module id=$legacy_id"
-    rm -rf "$legacy_dir"
-  fi
-done
 
 print_progress 10 "prepare module"
 backup_existing_config
@@ -97,7 +132,7 @@ migrate_stats_to_persistent_dir
 
 # 解压文件
 print_progress 20 "extract module files"
-unzip -o "$ZIPFILE" -d "$MODPATH" >&2
+unzip -o "$ZIPFILE" -d "$MODPATH" >&2 || exit 1
 # 覆盖安装时，旧版管理页面可能仍在模块目录里。
 if ! rm -rf "${MODPATH:?}/webroot"; then
   ui_print "error: cannot remove legacy webroot"
@@ -314,6 +349,15 @@ chmod 666 "$MODPATH/logs/.recent_path_caller_hint"
 chmod 666 "$MODPATH/logs/.package_event_receiver_ready"
 chmod 666 "$MODPATH/logs/media_provider_state.log"
 chmod 666 "$MODPATH/logs/app_status.log"
+
+# 清理旧模块 ID 残留，防止 ZygiskNext 同时加载多份 so
+for legacy_id in $LEGACY_MODULE_IDS; do
+  legacy_dir="/data/adb/modules/$legacy_id"
+  if [ -d "$legacy_dir" ]; then
+    ui_print "-- remove legacy module id=$legacy_id"
+    rm -rf "$legacy_dir"
+  fi
+done
 
 print_progress 100 "install done"
 ui_print "-- config=$MODPATH/config"

@@ -173,7 +173,7 @@ internal class SrxRepository(
             .mapValues { (_, config) -> SrxConfigNormalizer.normalizeAppConfig(config) }
             .toSortedMap()
     if (safeConfigs.isEmpty()) return false
-    val token = "${System.currentTimeMillis()}_${(0..99999).random()}"
+    val token = UUID.randomUUID()
     val stage = "/data/local/tmp/srx_bulk_apps_$token"
     try {
       if (!fileStore.prepareCleanDir(stage)) return false
@@ -388,28 +388,11 @@ internal class SrxRepository(
   }
 
   suspend fun buildBackupFileText(): String = coroutineScope {
-    val appsDeferred = async { readConfiguredAppConfigs(force = true) }
-    val globalDeferred = async { readGlobalConfig() }
-    val templatesDeferred = async { readTemplates() }
-    val monitorFiltersDeferred = async { readFileMonitorFilters() }
     val versionDeferred = async { moduleVersion() }
     val uiPreferencesDeferred = async { PreferencesRepository(context).readBackupUiPreferences() }
-    val apps =
-        withContext(Dispatchers.Default) {
-          appsDeferred.await().filterKeys(::isSafePackageName).toSortedMap().mapValues { (_, config)
-            ->
-            SrxConfigNormalizer.normalizeAppConfig(config)
-          }
-        }
-    val data =
-        BackupData(
-            global = globalDeferred.await(),
-            apps = apps,
-            templates = templatesDeferred.await(),
-            monitorFilters = monitorFiltersDeferred.await(),
-            ui = uiPreferencesDeferred.await(),
-        )
+    val files = fileStore.backupConfigFiles()
     withContext(Dispatchers.Default) {
+      val data = BackupPayloadCodec.fromSnapshot(json, files, uiPreferencesDeferred.await())
       BackupPayloadCodec.encode(json, data, versionDeferred.await())
     }
   }

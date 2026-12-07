@@ -208,6 +208,9 @@ def commit_changed_files(commit: CommitInfo) -> list[str]:
 
 
 def change_components(path: str) -> set[str]:
+    from resolve_release_scope import shared_restore_resource
+    if shared_restore_resource(path):
+        return {"app", "module"}
     if path.startswith("app/"):
         return {"app"}
     if path.startswith((".github/", "docs/", "scripts/")) or path in {

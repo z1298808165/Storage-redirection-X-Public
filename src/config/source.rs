@@ -13,6 +13,18 @@ const CONFIG_LOAD_SLOW_MS: i64 = 20;
 const APP_CONFIG_SLOW_MS: i64 = 5;
 const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 
+fn restore_epoch(dir: &str) -> Option<Vec<u8>> {
+    let root = std::path::Path::new(dir);
+    match root.join(".srx-restore").try_exists() {
+        Ok(false) => match fs::read(root.join(".srx-restore.epoch")) {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl SettingsHub {
     /// 当前生效的配置目录。系统代写/桥接进程返回的是 Zygisk 保留 FD 的
     /// `/proc/self/fd/<fd>/config` 路径（对 inotify/stat 同样可用）。
@@ -39,6 +51,9 @@ impl SettingsHub {
             state.config_dir.clone()
         };
 
+        let Some(epoch) = restore_epoch(&config_dir) else {
+            return false;
+        };
         let load_started_ms = paths::monotonic_ms();
         let mut loaded_state = SettingsState::new();
         loaded_state.config_dir = config_dir;
@@ -57,7 +72,6 @@ impl SettingsHub {
         let global_started_ms = paths::monotonic_ms();
         load_global_config(&mut loaded_state);
         load_monitor_filter_config(&mut loaded_state);
-        crate::logging::set_debug_logging_enabled(loaded_state.is_verbose_logging_enabled);
         let global_ms = paths::monotonic_ms().saturating_sub(global_started_ms);
         let apps_started_ms = paths::monotonic_ms();
         let scanned_app_count =
@@ -88,6 +102,10 @@ impl SettingsHub {
         if state.is_loaded {
             return true;
         }
+        if restore_epoch(&loaded_state.config_dir).as_ref() != Some(&epoch) {
+            return false;
+        }
+        crate::logging::set_debug_logging_enabled(loaded_state.is_verbose_logging_enabled);
         *state = loaded_state;
         self.bump_config_version();
         true
@@ -164,6 +182,9 @@ impl SettingsHub {
         }
 
         let fp_started_ms = paths::monotonic_ms();
+        let Some(epoch) = restore_epoch(config_dir) else {
+            return false;
+        };
         let fingerprint_snapshot =
             super::fingerprint::compute_config_fingerprint_snapshot(config_dir);
         let fp_ms = paths::monotonic_ms().saturating_sub(fp_started_ms);
@@ -200,7 +221,6 @@ impl SettingsHub {
         if !load_monitor_filter_config(&mut loaded_state) {
             log::warn!("monitor filter config load failed, keeping previous filters");
         }
-        crate::logging::set_debug_logging_enabled(loaded_state.is_verbose_logging_enabled);
         let global_ms = paths::monotonic_ms().saturating_sub(global_started_ms);
         let apps_started_ms = paths::monotonic_ms();
         let scanned_app_count =
@@ -232,6 +252,10 @@ impl SettingsHub {
         if state.config_dir != loaded_state.config_dir {
             return true;
         }
+        if restore_epoch(config_dir).as_ref() != Some(&epoch) {
+            return false;
+        }
+        crate::logging::set_debug_logging_enabled(loaded_state.is_verbose_logging_enabled);
         *state = loaded_state;
         self.bump_config_version();
         true

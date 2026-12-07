@@ -55,10 +55,16 @@ OTHER_FILES = {
 IGNORED_FILES = {"update.json"}
 
 
+def shared_restore_resource(path: str) -> bool:
+    return path.startswith("assets/zygisk_module/restore/")
+
+
 def change_component(path: str) -> str:
     """单个路径归属：``app`` / ``module`` / ``other`` / ``ignore``。"""
     if path in IGNORED_FILES:
         return "ignore"
+    if shared_restore_resource(path):
+        return "both"
     if path.startswith(("patches/aosp/", "app/src/test/", "app/src/androidTest/")):
         return "other"
     if path in APP_FILES or path.startswith(APP_PREFIXES):
@@ -80,7 +86,7 @@ def change_component(path: str) -> str:
 
 def resolve_scope(paths: list[str]) -> str:
     components = {change_component(path) for path in paths}
-    if "unknown" in components:
+    if components & {"unknown", "both"}:
         return "both"
     touched = components & {"app", "module"}
     if touched == {"app"}:

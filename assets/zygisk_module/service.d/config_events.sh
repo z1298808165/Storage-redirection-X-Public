@@ -1346,13 +1346,14 @@ start_config_event_collector() {
       while IFS="$event_separator" read -r _ event_dir event_name; do
         # 仅处理 .json 文件事件
         case "$event_name" in
-          *".json") ;;
+          *".json"|.srx-restore.retired) ;;
           *) continue ;;
         esac
 
         # 全局配置与应用配置可在同一批写入；去抖时保留应用配置变更。
         app_config_changed=0
         while :; do
+          if [ "$event_dir" = "$CONFIG_DIR" ] && [ "$event_name" = .srx-restore.retired ]; then app_config_changed=1; fi
           if [ "$event_dir" = "$APPS_CONFIG_DIR" ]; then
             case "$event_name" in
               *.json) app_config_changed=1 ;;
@@ -1360,6 +1361,8 @@ start_config_event_collector() {
           fi
           IFS="$event_separator" read -t 1 -r _ event_dir event_name || break
         done
+
+        [ ! -d "$CONFIG_DIR/.srx-restore" ] || continue
 
         if command -v sync_monitor_collector >/dev/null 2>&1; then
           sync_monitor_collector

@@ -52,4 +52,13 @@ internal class AppConfigWrites(
     synchronized(stateLock) { generations[pkg] = (generations[pkg] ?: 0) + 1 }
     return writes.withLock { action() }
   }
+
+  suspend fun <T> replacePackages(packages: Set<String>?, action: suspend () -> T): T {
+    synchronized(stateLock) {
+      generations.replaceAll { key, prior ->
+        if (packages == null || key.substringBefore(':') in packages) prior + 1 else prior
+      }
+    }
+    return writes.withLock { action() }
+  }
 }

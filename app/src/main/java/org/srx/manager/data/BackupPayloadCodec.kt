@@ -1,10 +1,12 @@
 package org.srx.manager.data
 
+import java.io.IOException
 import java.time.Instant
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import org.srx.manager.root.isSafePackageName
 
 /**
  * 备份载荷编解码边界。
@@ -15,6 +17,42 @@ internal object BackupPayloadCodec {
   const val Magic = "storage.redirect.x.backup"
   const val SchemaVersion = 2
   const val ModuleId = "storage.redirect.x"
+
+  fun fromSnapshot(json: Json, files: Map<String, String>, ui: BackupUiPreferences?): BackupData {
+    val reader = Json(json) { ignoreUnknownKeys = false }
+    fun <T> read(path: String, decode: (String) -> T): T =
+        try {
+          decode(files.getValue(path))
+        } catch (error: Exception) {
+          throw IOException("无法完整备份 $path：${error.message}", error)
+        }
+    val apps =
+        files.keys
+            .filter { it.startsWith("apps/") }
+            .sorted()
+            .associate { path ->
+              val pkg = path.removePrefix("apps/").removeSuffix(".json")
+              require(isSafePackageName(pkg)) { "应用配置路径无效：$path" }
+              pkg to read(path) { reader.decodeFromString<AppConfig>(it) }
+            }
+    return SrxConfigNormalizer.normalizeBackupData(
+        BackupData(
+            global = read("global.json") { reader.decodeFromString<GlobalConfig>(it) },
+            apps = apps,
+            templates =
+                if ("templates.json" in files)
+                    read("templates.json") {
+                      reader.decodeFromString<ConfigTemplateStore>(it).templates
+                    }
+                else emptyList(),
+            monitorFilters =
+                read("file_monitor_filters.json") {
+                  reader.decodeFromString<FileMonitorFilters>(it)
+                },
+            ui = ui,
+        )
+    )
+  }
 
   fun encode(json: Json, data: BackupData, moduleVersion: String): String {
     val canonical = SrxConfigNormalizer.stableJson(json, data)

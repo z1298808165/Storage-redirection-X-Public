@@ -86,7 +86,14 @@ class RootFileStore(
     return result.stdout
   }
 
-  suspend fun write(path: String, content: String, touchAfter: Boolean = false): Boolean {
+  private fun lockConfig() =
+      "exec 9>${shellQuote("$ConfigDir/.srx-restore.lock")} && flock -x 0 <&9 && [ ! -d ${shellQuote("$ConfigDir/.srx-restore")} ] || exit 75; "
+
+  suspend fun write(
+      path: String,
+      content: String,
+      touchAfter: Boolean = false,
+  ): Boolean {
     if (!isManagedWritePath(path)) return false
     val targetDir = path.substringBeforeLast('/', ConfigDir)
     val encoded = base64Utf8(content)
@@ -94,6 +101,7 @@ class RootFileStore(
     val result =
         shell.exec(
             "target=${shellQuote(path)}; target_dir=${shellQuote(targetDir)}; apps=${shellQuote(AppsDir)}; " +
+                (if (path.startsWith("$ConfigDir/")) lockConfig() else "") +
                 "tmp=\$(mktemp /data/local/tmp/srx_manager.XXXXXX) || exit 1; " +
                 "cleanup() { rm -f \"\$tmp\"; }; trap cleanup EXIT; " +
                 "mkdir -p \"\$target_dir\" \"\$apps\" && " +
@@ -111,7 +119,8 @@ class RootFileStore(
     if (!isManagedAppConfigPath(path)) return false
     val result =
         shell.exec(
-            "mkdir -p ${shellQuote(AppsDir)} && " +
+            lockConfig() +
+                "mkdir -p ${shellQuote(AppsDir)} && " +
                 "rm -f ${shellQuote(path)} && " +
                 touchConfigCommand()
         )
@@ -127,18 +136,6 @@ class RootFileStore(
     if (paths.isEmpty()) return
     if (paths.any { !isManagedTempPath(it) }) return
     shell.exec("rm -rf ${paths.joinToString(" ") { shellQuote(it) }}")
-  }
-
-  /**
-   * 清掉上次被中断的还原残留。
-   *
-   * 还原会把 config 快照写到 `/data/local/tmp/srx_restore_{stage,rollback}_<token>`，正常路径在 finally 里删掉；
-   * 但进程被杀时这段不会执行，残留会一直堆着，而且里面是明文配置。前缀是写死的常量、不含任何入参，不存在注入面。
-   */
-  suspend fun removeStaleRestoreStages() {
-    shell.exec(
-        "rm -rf /data/local/tmp/srx_restore_stage_* /data/local/tmp/srx_restore_rollback_*",
-    )
   }
 
   suspend fun prepareCleanDir(path: String): Boolean {
@@ -172,37 +169,42 @@ class RootFileStore(
     return result.isSuccess
   }
 
-  suspend fun publishStagedAppConfigs(stage: String): Boolean {
+  suspend fun publishStagedAppConfigs(stage: String): Boolean =
+      publishTransaction(stage, "merge-apps")
+
+  suspend fun restoreConfigStage(stage: String): Boolean = publishTransaction(stage, "restore")
+
+  internal suspend fun backupConfigFiles(): Map<String, String> {
+    val result = configTransaction("", "snapshot")
+    if (!result.isSuccess) throw java.io.IOException("读取备份配置失败 (${result.code}) ${result.stderr}")
+    return buildMap {
+      for (line in result.stdout.lineSequence().filter(String::isNotEmpty)) {
+        val fields = line.split('\t', limit = 2)
+        require(fields.size == 2 && fields[1].isNotEmpty()) { "配置快照记录不完整" }
+        val value =
+            java.util.Base64.getDecoder()
+                .decode(fields[1])
+                .decodeToString(throwOnInvalidSequence = true)
+        require(put(fields[0], value) == null) { "配置快照路径重复：${fields[0]}" }
+      }
+    }
+  }
+
+  private suspend fun publishTransaction(stage: String, mode: String): Boolean {
     if (!isManagedTempPath(stage)) return false
-    val result =
-        shell.exec(
-            "stage=${shellQuote(stage)}; apps=${shellQuote(AppsDir)}; global=${shellQuote(GlobalConfigPath)}; " +
-                "mkdir -p \"\$apps\" || exit 1; " +
-                "for f in \"\$stage\"/*.json; do [ -f \"\$f\" ] || continue; cp \"\$f\" \"\$apps/\${f##*/}\" || exit 1; done; " +
-                "chmod 755 \"\$apps\" || exit 1; chmod 644 \"\$apps\"/*.json 2>/dev/null || true; " +
-                "touch \"\$apps\" \"\$global\" || exit 1; rm -rf \"\$stage\""
-        )
+    val result = configTransaction(stage, mode)
+    if (result.code == 74) error("配置回滚未完成，原始数据保存在模块配置目录的 .srx-restore 中")
+    if (result.code == 75) error("配置恢复正在进行，请稍后重试")
+    if (result.code == 76) error("配置已还原，但事务收尾未完成；请保留现场，不要重复导入")
     return result.isSuccess
   }
 
-  suspend fun restoreConfigStage(stage: String, rollback: String): Boolean {
-    if (!isManagedTempPath(stage) || !isManagedTempPath(rollback)) return false
-    val result =
-        shell.exec(
-            "config=${shellQuote(ConfigDir)}; stage=${shellQuote(stage)}; rollback=${shellQuote(rollback)}; " +
-                "restore_prev() { rm -rf \"\$config/apps\"; if [ -d \"\$rollback/apps\" ]; then mv \"\$rollback/apps\" \"\$config/apps\"; else mkdir -p \"\$config/apps\"; fi; rm -f \"\$config/global.json\" \"\$config/templates.json\" \"\$config/file_monitor_filters.json\"; if [ -f \"\$rollback/global.json\" ]; then mv \"\$rollback/global.json\" \"\$config/global.json\"; fi; if [ -f \"\$rollback/templates.json\" ]; then mv \"\$rollback/templates.json\" \"\$config/templates.json\"; fi; if [ -f \"\$rollback/file_monitor_filters.json\" ]; then mv \"\$rollback/file_monitor_filters.json\" \"\$config/file_monitor_filters.json\"; fi; }; " +
-                "fail_restore() { rc=\$?; restore_prev; rm -rf \"\$stage\" \"\$rollback\"; exit \$rc; }; " +
-                "mkdir -p \"\$config\" \"\$rollback\" || exit 1; " +
-                "if [ -d \"\$config/apps\" ]; then mv \"\$config/apps\" \"\$rollback/apps\" || fail_restore; fi; " +
-                "if [ -f \"\$config/global.json\" ]; then mv \"\$config/global.json\" \"\$rollback/global.json\" || fail_restore; fi; " +
-                "if [ -f \"\$config/templates.json\" ]; then mv \"\$config/templates.json\" \"\$rollback/templates.json\" || fail_restore; fi; " +
-                "if [ -f \"\$config/file_monitor_filters.json\" ]; then mv \"\$config/file_monitor_filters.json\" \"\$rollback/file_monitor_filters.json\" || fail_restore; fi; " +
-                "mv \"\$stage/apps\" \"\$config/apps\" || fail_restore; mv \"\$stage/global.json\" \"\$config/global.json\" || fail_restore; mv \"\$stage/templates.json\" \"\$config/templates.json\" || fail_restore; mv \"\$stage/file_monitor_filters.json\" \"\$config/file_monitor_filters.json\" || fail_restore; " +
-                "chmod 755 \"\$config\" \"\$config/apps\" || fail_restore; chmod 644 \"\$config/global.json\" \"\$config/templates.json\" \"\$config/file_monitor_filters.json\" || fail_restore; chmod 644 \"\$config/apps\"/*.json 2>/dev/null || true; " +
-                "touch \"\$config/apps\" \"\$config/global.json\" \"\$config/templates.json\" \"\$config/file_monitor_filters.json\" || fail_restore; rm -rf \"\$rollback\" \"\$stage\""
-        )
-    return result.isSuccess
-  }
+  private suspend fun configTransaction(stage: String, mode: String) =
+      shell.exec(
+          "sh -s -- ${shellQuote(ConfigDir)} ${shellQuote(stage)} $mode",
+          stdin =
+              checkNotNull(javaClass.getResourceAsStream("/srx-restore.sh")).use { it.readBytes() },
+      )
 
   suspend fun clearFileMonitorLog(): Boolean {
     val result =

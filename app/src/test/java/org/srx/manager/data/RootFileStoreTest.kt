@@ -10,6 +10,23 @@ import org.srx.manager.root.shellQuote
 
 class RootFileStoreTest {
   @Test
+  fun backupSnapshotRejectsPartialOrMalformedRecords() = runBlocking {
+    val good = "global.json\te30=\n"
+    val valid = CapturingShell(ShellResult(0, good, ""))
+    assertEquals(mapOf("global.json" to "{}"), RootFileStore(valid).backupConfigFiles())
+    assertEquals(1, valid.invocations.size)
+    for (reply in
+        listOf(
+            ShellResult(1, good, "templates.json"),
+            ShellResult(0, good + good, ""),
+            ShellResult(0, "templates.json\t!!!!", ""),
+            ShellResult(0, "global.json\t/w==", ""),
+        )) {
+      assertTrue(runCatching { RootFileStore(CapturingShell(reply)).backupConfigFiles() }.isFailure)
+    }
+  }
+
+  @Test
   fun writeConfigUsesStagedTempFileAndAtomicMove() = runBlocking {
     val shell = CapturingShell()
     val store = RootFileStore(shell)
@@ -127,9 +144,13 @@ class RootFileStoreTest {
     val path = "$AppsDir/com.example.app.json"
 
     assertTrue(store.deleteConfig(path))
-    assertEquals(
-        "mkdir -p ${shellQuote(AppsDir)} && rm -f ${shellQuote(path)} && ${store.touchConfigCommand()}",
-        shell.invocations.single().command,
+    val command = shell.invocations.single().command
+    assertTrue(command, command.contains("flock -x 0 <&9"))
+    assertTrue(
+        command,
+        command.endsWith(
+            "mkdir -p ${shellQuote(AppsDir)} && rm -f ${shellQuote(path)} && ${store.touchConfigCommand()}"
+        ),
     )
 
     assertFalse(store.deleteConfig("$ConfigDir/global.json"))
@@ -239,15 +260,10 @@ class RootFileStoreTest {
     val stage = "/data/local/tmp/srx_bulk_apps_123"
 
     assertTrue(store.publishStagedAppConfigs(stage))
-    val command = shell.invocations.single().command
-    assertTrue(
-        command,
-        command.startsWith(
-            "stage=${shellQuote(stage)}; apps=${shellQuote(AppsDir)}; global=${shellQuote(GlobalConfigPath)}; "
-        ),
+    assertEquals(
+        "sh -s -- ${shellQuote(ConfigDir)} ${shellQuote(stage)} merge-apps",
+        shell.invocations.single().command,
     )
-    assertTrue(command, command.contains("for f in \"\$stage\"/*.json; do"))
-    assertTrue(command, command.contains("rm -rf \"\$stage\""))
 
     assertFalse(store.publishStagedAppConfigs(ConfigDir))
     assertFalse(store.publishStagedAppConfigs("/data/local/tmp/srx_bulk_apps_123/../bad"))
@@ -259,22 +275,13 @@ class RootFileStoreTest {
     val shell = CapturingShell(ShellResult(0, "", ""))
     val store = RootFileStore(shell)
     val stage = "/data/local/tmp/srx_restore_stage_123"
-    val rollback = "/data/local/tmp/srx_restore_rollback_123"
-
-    assertTrue(store.restoreConfigStage(stage, rollback))
-    val command = shell.invocations.single().command
-    assertTrue(
-        command,
-        command.startsWith(
-            "config=${shellQuote(ConfigDir)}; stage=${shellQuote(stage)}; rollback=${shellQuote(rollback)}; "
-        ),
+    assertTrue(store.restoreConfigStage(stage))
+    assertEquals(
+        "sh -s -- ${shellQuote(ConfigDir)} ${shellQuote(stage)} restore",
+        shell.invocations.single().command,
     )
-    assertTrue(command, command.contains("restore_prev()"))
-    assertTrue(command, command.contains("mv \"\$stage/apps\" \"\$config/apps\""))
-    assertTrue(command, command.contains("rm -rf \"\$rollback\" \"\$stage\""))
-
-    assertFalse(store.restoreConfigStage(ConfigDir, rollback))
-    assertFalse(store.restoreConfigStage(stage, "/data/local/tmp/srx_restore_rollback_123/../bad"))
+    assertFalse(store.restoreConfigStage(ConfigDir))
+    assertFalse(store.restoreConfigStage("$stage/../bad"))
     assertEquals(1, shell.invocations.size)
   }
 

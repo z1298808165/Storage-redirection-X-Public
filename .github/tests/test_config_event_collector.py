@@ -12,6 +12,7 @@ SOURCE = Path(__file__).resolve().parents[2] / "assets/zygisk_module/service.d/c
 class ConfigEventCollectorTest(unittest.TestCase):
     def test_reconciles_app_config_after_global_event(self) -> None:
         for events, expected_refreshes in (
+            ([".srx-restore.retired"], ["force"]),
             (["global.json"], []),
             (["global.json", "com.example.global.json", "com.example.global.json.tmp"], ["force"]),
         ):
@@ -30,7 +31,7 @@ class ConfigEventCollectorTest(unittest.TestCase):
                         inotifyd() {
                             for name in "${events[@]}"; do
                                 case "$name" in
-                                    global.json) watch=$3 ;;
+                                    global.json|.srx-restore.retired) watch=$3 ;;
                                     *) watch=$2 ;;
                                 esac
                                 case "${watch##*:}" in

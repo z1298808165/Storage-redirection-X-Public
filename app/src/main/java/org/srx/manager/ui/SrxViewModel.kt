@@ -1122,7 +1122,13 @@ class SrxViewModel(
     viewModelScope.launch {
       updateBusy(BusyStateChange.Started())
       try {
-        runCatching { repository.restoreBackupFileBytes(readBytesFromUri(uri)) }
+        runCatching {
+              val bytes = readBytesFromUri(uri)
+              configWrites.replacePackages(null) {
+                closeAppConfig()
+                repository.restoreBackupFileBytes(bytes)
+              }
+            }
             .onSuccess { ok ->
               if (ok) {
                 showMessage("配置已还原")

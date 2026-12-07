@@ -480,7 +480,10 @@ fn add_watch_with_id(fd: c_int, path: &str) -> Option<i32> {
 // 否则一次 apps/<package>.json 保存会被错误升级为全量重载。
 fn is_config_event(event: &Event<'_>) -> bool {
     if (event.mask & libc::IN_ISDIR) != 0 {
-        return false;
+        return event.wd == CONFIG_WATCH_FD.load(Ordering::Acquire)
+            && (event.mask & IN_MOVED_TO) != 0
+            && event.name.split(|value| *value == 0).next()
+                == Some(b".srx-restore.retired".as_slice());
     }
     if !event.name.is_empty()
         && let Ok(name) = std::str::from_utf8(event.name)

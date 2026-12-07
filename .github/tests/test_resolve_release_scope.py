@@ -11,6 +11,11 @@ SPEC.loader.exec_module(RESOLVE)
 
 
 class ChangeComponentTest(unittest.TestCase):
+    def test_restore_resources_have_two_consumers(self):
+        for paths in (["assets/zygisk_module/restore/srx-restore.sh"], ["assets/zygisk_module/restore/new.sh", "docs/old.md"]):
+            self.assertEqual("both", RESOLVE.resolve_scope(paths))
+            self.assertEqual({"validate_app":"true","validate_flow":"true"}, RESOLVE.validation_outputs(paths, "both"))
+
     def test_app_paths(self) -> None:
         for path in (
             "app/src/main/java/org/srx/manager/MainActivity.kt",

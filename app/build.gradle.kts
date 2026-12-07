@@ -344,6 +344,7 @@ val hasReleaseSigning = hasReleaseSigningValues && releaseStoreFile?.isFile == t
 
 android {
   namespace = "org.srx.manager"
+  sourceSets.getByName("main").resources.srcDir(rootProject.file("assets/zygisk_module/restore"))
   sourceSets.getByName("androidTest").java.srcDir(rootProject.file("java_src"))
 
   compileSdk {

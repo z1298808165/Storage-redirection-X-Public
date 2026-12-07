@@ -1,13 +1,14 @@
 package org.srx.manager.data
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import org.srx.manager.root.isSafePackageName
 
 /**
  * 配置快照恢复边界。
  *
- * 恢复必须在临时目录里先把整份配置拼好，再原子替换模块配置目录； 因此这里单独承载「编排临时目录 → 写入 → 提交 → 清理」的生命周期， 避免这段易错的流程与备份编码、配置读取混在一起。
+ * 先准备四项新内容，再由设备侧事务逐项发布；活动目录内的快照只由事务脚本回收。
  */
 internal class ConfigSnapshotRestorer(
     private val context: Context,
@@ -18,14 +19,10 @@ internal class ConfigSnapshotRestorer(
 ) {
   suspend fun restore(data: BackupData): Boolean {
     val normalizedData = SrxConfigNormalizer.normalizeBackupData(data)
-    val token = "${System.currentTimeMillis()}_${(0..99999).random()}"
+    val token = java.util.UUID.randomUUID()
     val stage = "/data/local/tmp/srx_restore_stage_$token"
-    val rollback = "/data/local/tmp/srx_restore_rollback_$token"
     val stageApps = "$stage/apps"
     try {
-      // 先清掉上次中断留下的同类目录：token 每次都不同，残留不会被 removeTree 覆盖到。
-      fileStore.removeStaleRestoreStages()
-      fileStore.removeTree(stage, rollback)
       if (!fileStore.prepareCleanDir(stageApps)) return false
       val stagedFiles = buildMap {
         put("global.json", json.encodeToString(normalizedData.global) + "\n")
@@ -43,16 +40,21 @@ internal class ConfigSnapshotRestorer(
         }
       }
       if (!fileStore.writeStagedFiles(stage, stagedFiles)) return false
-      val result = fileStore.restoreConfigStage(stage, rollback)
+      val result = fileStore.restoreConfigStage(stage)
       if (result) {
-        invalidateConfiguredAppsCache()
-        normalizedData.ui?.let { PreferencesRepository(context).restoreBackupUiPreferences(it) }
-        fileStore.touchConfig()
-        moduleController.ensureLogCollectors()
+        try {
+          invalidateConfiguredAppsCache()
+          normalizedData.ui?.let { PreferencesRepository(context).restoreBackupUiPreferences(it) }
+          check(moduleController.ensureLogCollectors()) { "日志采集器未就绪" }
+        } catch (error: CancellationException) {
+          throw error
+        } catch (error: Exception) {
+          throw java.io.IOException("配置已还原，但后续刷新未完成：${error.message}", error)
+        }
       }
       return result
     } finally {
-      fileStore.removeTree(stage, rollback)
+      fileStore.removeTree(stage)
     }
   }
 }

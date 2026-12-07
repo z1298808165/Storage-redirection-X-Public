@@ -40,6 +40,23 @@ class BackupPayloadCodecTest {
   }
 
   @Test
+  fun snapshotRefusesLossyBackup() {
+    val files = mapOf("global.json" to "{}", "file_monitor_filters.json" to "{}")
+    assertTrue(BackupPayloadCodec.fromSnapshot(json, files, null).templates.isEmpty())
+    val path = "apps/com.example.app.json"
+    for (content in
+        listOf(
+            """{"future_option":true}""",
+            """{"users":{"0":{"enabled":false,"_srx_uninstall_disabled_serial":12}}}""",
+        )) {
+      val error =
+          runCatching { BackupPayloadCodec.fromSnapshot(json, files + (path to content), null) }
+              .exceptionOrNull()
+      assertTrue(error is java.io.IOException && error.message.orEmpty().contains(path))
+    }
+  }
+
+  @Test
   fun decodeRejectsForeignBackup() {
     val text =
         BackupPayloadCodec.encode(json, BackupData(), "1.2.3")
