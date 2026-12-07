@@ -7,6 +7,8 @@ from pathlib import Path
 
 from test_caller_attribution_boundaries import extract_fn
 
+from source_readers import read_daemon_mount_module, read_paths_module
+
 ROOT = Path(__file__).resolve().parents[2]
 
 def section(source: str, start: str, end: str) -> str:
@@ -28,24 +30,6 @@ def read_fuse_redirect_core() -> str:
         (base / name).read_text(encoding="utf-8") for name in ("mod.rs", "callbacks.rs")
     )
 
-def read_daemon_mount_module() -> str:
-    """读取 `src/daemon_mount*.rs` 的全部内容。
-
-    诊断与快照已拆到 daemon_mount_diag.rs，守卫需要看到合并后的内容，
-    否则抽取函数或断言文本时会因文件边界而失败。
-    """
-    files = sorted((ROOT / "src").glob("daemon_mount*.rs"))
-    return "".join(path.read_text(encoding="utf-8") for path in files)
-
-def read_paths_module() -> str:
-    """读取 `src/platform/paths*.rs` 的全部内容。
-
-    paths 已按职责拆出 paths_alias / paths_roots / paths_rules / paths_safety 同级
-    模块，守卫测试需要看到合并后的内容，否则抽取函数时会因文件边界而失败。
-    """
-    platform_dir = ROOT / "src" / "platform"
-    files = sorted(platform_dir.glob("paths*.rs"))
-    return "\n".join(path.read_text(encoding="utf-8") for path in files)
 
 class LoggingArchitectureTest(unittest.TestCase):
     def test_redirected_mapping_fuse_requests_are_logged_before_inotify_observation(self) -> None:
@@ -1049,7 +1033,6 @@ fn main() {
         self.assertIn('identify_reliability: "high"', events)
         self.assertIn('"public_path_package" => Some("public_path_package")', read("src/monitor/hint_file.rs"))
         self.assertIn('"public_path_package" -> "隐藏路径中的应用包名"', app_ui)
-
 
 
     def test_monitor_clear_waits_for_daemon_ack_and_archive_scans_backups(self) -> None:

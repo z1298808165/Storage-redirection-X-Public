@@ -9,9 +9,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fixture_shell import fixture_bash
+
 SPEC = importlib.util.spec_from_file_location("storage_view_runner", Path(__file__).with_name("run-storage-view-recovery.py"))
 RUNNER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUNNER)
+AUDIT_SPEC = importlib.util.spec_from_file_location("storage_view_audit", Path(__file__).with_name("run-disposable-audit.py"))
+AUDIT = importlib.util.module_from_spec(AUDIT_SPEC)
+AUDIT_SPEC.loader.exec_module(AUDIT)
 TARGET = "/storage/emulated"
 
 
@@ -20,6 +25,60 @@ def mount(identity: int, parent: int, dev: str) -> str:
 
 
 class MountObservationTest(unittest.TestCase):
+    def test_editor_restores_original_mount_ids_flags_and_master_groups(self):
+        user = 10
+        before = {"host":"dev=0:38", "init_mountinfo":mount(9, 1, "0:95").replace(TARGET, "/mnt/user/10/emulated"),
+                  "mountinfo":"", "ledger":""}
+        after = {"mountinfo":"", "ledger":"__absent__"}
+        for index, target in enumerate(RUNNER.storage_parents(user)):
+            active, saved = 20 + index, 40 + index
+            system = mount(saved, 1, "0:95").replace(TARGET, target).replace(" rw -", " rw,nosuid master:8 -")
+            before["mountinfo"] += mount(active, 1, "0:38").replace(TARGET, target)
+            saved_path = f"{RUNNER.MODULE}/tmp/original_views/{user}-{target.strip('/').replace('/', '_')}"
+            before["mountinfo"] += system.replace(target, saved_path).replace("master:8", "master:8 propagate_from:7")
+            before["ledger"] += f"mount={active}\t0:38\t/dev/fuse\t{target}\n"
+            after["mountinfo"] += system
+        AUDIT.verify_restored_editor_mounts(before, after, user)
+        # 两个别名共用设备号与树内根，各自的挂载 ID 仍须回到原路径。
+        first, second = RUNNER.storage_parents(user)[1:3]
+        swapped = after["mountinfo"].replace(first, "@swap@").replace(second, first).replace("@swap@", second)
+        with self.assertRaises(AssertionError):
+            AUDIT.verify_restored_editor_mounts(before, after | {"mountinfo":swapped}, user)
+        for old, new in (("40 1", "80 1"), ("master:8", "master:9"), ("rw,nosuid", "rw"), ("0:95", "0:38")):
+            with self.subTest(change=new), self.assertRaises(AssertionError):
+                AUDIT.verify_restored_editor_mounts(before, after | {"mountinfo":after["mountinfo"].replace(old, new, 1)}, user)
+
+    def test_editor_prepares_download_in_each_final_user_view_before_write(self):
+        for user in (0, 10):
+            calls = []
+
+            class Device:
+                def app_case(self, actual_user, name, case, **extras):
+                    calls.append((actual_user, name, case, extras))
+                    return f"PASS [file_mkdir] directory created\n__SRT_RESULT_END__=1\n__SRT_RESULT_TOKEN__={'a' * 32}\n"
+
+            AUDIT.prepare_storage_directory(Device(), user, f"/storage/emulated/{user}/Download", "editor")
+            self.assertEqual([(user, f"editor-mkdir-{user}", "file_mkdir", {"file_dir": f"/storage/emulated/{user}/Download"})], calls)
+
+        class FailedDevice:
+            def app_case(self, *args, **kwargs):
+                return f"FAIL [file_mkdir] No such file or directory\n__SRT_RESULT_END__=1\n__SRT_RESULT_TOKEN__={'b' * 32}\n"
+
+        with self.assertRaisesRegex(AssertionError, "FAIL \\[file_mkdir\\]"):
+            AUDIT.prepare_storage_directory(FailedDevice(), 0, "/storage/emulated/0/Download", "editor")
+
+    def test_any_redirect_requires_the_current_process_and_owned_mount(self):
+        bind = "/storage/emulated/10"
+        state = {"pid":"41", "start":"333", "uid":"1010123", "namespace":"mnt:[22]", "host":"dev=0:38",
+                 "ledger":f"package={RUNNER.APP}\ntarget_pid=41\ntarget_start_time=333\nnamespace=4:22\nmount=43\t8:4\t/dev/test\t{bind}",
+                 "mountinfo":f"43 1 8:4 /media/10/Android/data/{RUNNER.APP}/sdcard {bind} rw - ext4 /dev/test rw"}
+        self.assertTrue(RUNNER.active_redirect_view(state, 10))
+        for key in ("pid", "start", "namespace", "ledger", "mountinfo"):
+            self.assertFalse(RUNNER.active_redirect_view(state | {key:"stale"}, 10), key)
+        shared = state | {"mountinfo":mount(8, 1, "0:38"), "ledger":state["ledger"]+"\nmount=8\t0:38\t/dev/fuse\t/storage/emulated"}
+        self.assertTrue(RUNNER.active_redirect_view(shared, 10))
+        self.assertFalse(RUNNER.active_redirect_view(shared | {"host":"dev=0:99"}, 10))
+
     def test_incomplete_mount_line_cannot_confirm_a_visible_layer(self):
         snapshot = {"visible": {TARGET: "7"}, "mountinfo": f"7 1 0:38 / {TARGET} rw\n"}
         self.assertIsNone(RUNNER.visible_layer(snapshot, TARGET))
@@ -47,7 +106,7 @@ class StorageViewReportingTest(unittest.TestCase):
                 calls.append(command)
                 if "printf '\\000'" in command:
                     fixture = "cat() { printf '%s' \"$view\"; }; view=healthy; "
-                    return subprocess.run(["sh", "-ec", fixture + command], capture_output=True, text=True, check=True).stdout
+                    return subprocess.run([fixture_bash(), "-ec", fixture + command], capture_output=True, text=True, check=True).stdout
                 if command.endswith("/mountinfo"):
                     return "recovered"
                 if command.endswith("/stat"):
@@ -129,7 +188,7 @@ class StorageViewReportingTest(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     device.check_alias_io(10, "alias", parent)
             stat.return_value = "PASS [file_stat] stat succeeded" + trailer
-            write.return_value = dict(raw="PASS [file_write] success" + trailer, payload="data", private="data", real="__absent__", metadata="1000:1078:660")
+            write.return_value = dict(raw="PASS [file_write] success" + trailer, payload="data", private="data", real=None, metadata="1000:1078:660")
             self.assertTrue(device.check_alias_io(10, "alias", parent))
             write.assert_called_once_with(10, "alias", "issue18-alias", parent=parent)
             write.return_value["real"] = "data"
@@ -206,7 +265,7 @@ class StorageViewReportingTest(unittest.TestCase):
 
     def test_app_output_and_backend_disagreement_are_failures(self) -> None:
         raw = "PASS [file_write] success\n__SRT_RESULT_END__=1\n__SRT_RESULT_TOKEN__=" + "a" * 32 + "\n"
-        record = dict(raw=raw, payload="data", private="data", real="__absent__", metadata="10100:1078:660")
+        record = dict(raw=raw, payload="data", private="data", real=None, metadata="10100:1078:660")
         RUNNER.validate_io(record)
         corrupt = [
             {"raw": raw.replace("PASS", "FAIL")},
@@ -294,7 +353,7 @@ class StorageViewReportingTest(unittest.TestCase):
 
     def test_unredirected_control_requires_physical_only_write(self) -> None:
         raw = "PASS [file_write] success\n__SRT_RESULT_END__=1\n__SRT_RESULT_TOKEN__=" + "a" * 32 + "\n"
-        record = dict(raw=raw, payload="data", private="__absent__", real="data")
+        record = dict(raw=raw, payload="data", private=None, real="data")
         RUNNER.validate_unredirected_io(record)
         for change in ({"private": "data"}, {"real": "__absent__"}, {"raw": raw.replace("PASS", "FAIL")}):
             with self.subTest(change=change), self.assertRaises(AssertionError):
@@ -310,14 +369,14 @@ class StorageViewReportingTest(unittest.TestCase):
             raise RuntimeError("expected stop failure")
 
         device.adb = stop
-        device.write = lambda path, content: calls.append(path)
+        device.restore_config = lambda path, content: calls.append(path)
         device.su = lambda command: calls.append(command)
         with self.assertRaisesRegex(RuntimeError, "expected stop failure"):
             device.cleanup(11, {"config": "original", "global": "original"})
         self.assertEqual(calls[:3], ["stop", "config", "global"])
         self.assertIn("rm -f /data/media/0/issue18-owned", calls)
         self.assertIn("rm -rf " + device.remote, calls)
-        self.assertIn(RUNNER.LOCK, calls[-1])
+        self.assertFalse(any(RUNNER.LOCK in command for command in calls))
 
     def test_failed_app_launch_keeps_owned_files_in_cleanup(self) -> None:
         device = RUNNER.Device("emulator-test", Path("unused"))
@@ -350,7 +409,7 @@ class StorageViewReportingTest(unittest.TestCase):
 
         def app_write(user, name, payload):
             calls.append((user, name))
-            return dict(raw="PASS [file_write] success\n__SRT_RESULT_END__=1\n__SRT_RESULT_TOKEN__=" + "a" * 32 + "\n", payload=payload, private=payload, real="__absent__", metadata="1110100:1078:660")
+            return dict(raw="PASS [file_write] success\n__SRT_RESULT_END__=1\n__SRT_RESULT_TOKEN__=" + "a" * 32 + "\n", payload=payload, private=payload, real=None, metadata="1110100:1078:660")
 
         device.app_write = app_write
         with patch.object(RUNNER.time, "sleep"):

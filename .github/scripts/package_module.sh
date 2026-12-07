@@ -66,6 +66,7 @@ if [[ "$OUTPUT_PATH" == *.zip ]]; then
     find . -type f \( -name '*.sh' -o -name '*.prop' -o -name '*.rule' -o -name 'zn_modules.txt' -o -path './META-INF/*' -o -path './bin/srxctl' \) \
       -print | zip -0 "$OUTPUT_ABS_PATH" -@
   )
+  python3 "$(dirname "$0")/check_page_layout.py" "$OUTPUT_ABS_PATH" --module-abi "$MODULE_ABI"
 else
   build_module_dir "$OUTPUT_PATH"
 fi

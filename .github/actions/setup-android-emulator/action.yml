@@ -1,8 +1,11 @@
-name: Android 模拟器与 AvdLite 4K 缓存
-description: 查询稳定版模拟器和 AvdLite 4K 资产，校验缓存后导入独立 AVD
+name: Android 模拟器与 AvdLite 缓存
+description: 按 API 和页大小校验并导入独立 AVD
 inputs:
   api-level:
     description: Android API level
+    required: true
+  page-size:
+    description: AvdLite image page size (4k or 16k)
     required: true
 runs:
   using: composite
@@ -54,18 +57,19 @@ runs:
         path: ${{ env.ANDROID_HOME }}/emulator
         key: ${{ runner.os }}-android-emulator-${{ steps.revisions.outputs.emulator }}
 
-    - name: 检查 AvdLite 4K 当前资产
+    - name: 检查 AvdLite 当前资产
       id: image
       shell: bash
       env:
         ANDROID_API_LEVEL: ${{ inputs.api-level }}
+        AVD_PAGE_SIZE: ${{ inputs.page-size }}
         GH_TOKEN: ${{ github.token }}
-      run: python3 .github/scripts/resolve_test_release.py "avdlite-$ANDROID_API_LEVEL" >> "$GITHUB_OUTPUT"
+      run: python3 .github/scripts/resolve_test_release.py "avdlite-$ANDROID_API_LEVEL-$AVD_PAGE_SIZE" >> "$GITHUB_OUTPUT"
 
-    - name: 缓存 AvdLite 4K
+    - name: 缓存 AvdLite
       uses: ./.github/actions/cache-release-asset
       with:
-        name: avdlite-4k
+        name: avdlite-${{ inputs.page-size }}
         url: ${{ steps.image.outputs.url }}
         version: ${{ steps.image.outputs.version }}
         asset: ${{ steps.image.outputs.asset }}
@@ -73,6 +77,8 @@ runs:
         env-name: AVDLITE_CACHE_ZIP
         required-entries: manifest.json,verification.json,SHA256SUMS,import-avd.py,avd-config.json,x86_64/system.img,x86_64/ramdisk.img,x86_64/kernel-ranchu
 
-    - name: 导入 AvdLite 4K
+    - name: 导入 AvdLite
       shell: bash
+      env:
+        AVD_PAGE_SIZE: ${{ inputs.page-size }}
       run: python3 .github/scripts/import_avdlite.py

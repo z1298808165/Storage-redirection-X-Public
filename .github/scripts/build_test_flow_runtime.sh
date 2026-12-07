@@ -25,4 +25,6 @@ bash .github/scripts/package_module.sh \
 ./gradlew --no-daemon --console=plain --stacktrace \
   :storageRedirectTestApp:testDebugUnitTest \
   :storageRedirectTestMediaFileApi:testDebugUnitTest \
-  :storageRedirectTestApp:assembleDebug
+  :storageRedirectTestApp:assembleDebug \
+  :app:assembleDebug :app:assembleDebugAndroidTest \
+  :storageRedirectTestApp:assembleDebugAndroidTest :storageRedirectTestMediaFileApi:assembleDebugAndroidTest

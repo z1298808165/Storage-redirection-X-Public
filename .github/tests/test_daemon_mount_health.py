@@ -7,7 +7,10 @@ import unittest
 from pathlib import Path
 
 
+from source_readers import read_paths_module
+
 ROOT = Path(__file__).resolve().parents[2]
+
 HARNESS = ROOT / ".github" / "tests" / "harness" / "daemon_mount_health.rs"
 
 SRC = ROOT / "src"
@@ -15,17 +18,6 @@ SRC = ROOT / "src"
 
 def read(path: str) -> str:
     return (SRC / path).read_text(encoding="utf-8")
-
-
-def read_paths_module() -> str:
-    """读取 `src/platform/paths*.rs` 的全部内容。
-
-    paths 已按职责拆出 paths_alias / paths_roots / paths_rules / paths_safety 同级
-    模块，守卫测试需要看到合并后的内容，否则抽取函数时会因文件边界而失败。
-    """
-    platform_dir = ROOT / "src" / "platform"
-    files = sorted(platform_dir.glob("paths*.rs"))
-    return "\n".join(path.read_text(encoding="utf-8") for path in files)
 
 
 def extract_fn(source: str, fn_name: str) -> str:

@@ -42,7 +42,8 @@ class CiBuildCacheTests(unittest.TestCase):
                 setup = next(s for s in jobs[job]["steps"] if s.get("uses") == "./.github/actions/setup-native-cache")
                 self.assertEqual(target, setup["with"]["target"])
             flow = jobs["test-flow"]
-            self.assertEqual([15, 16, 17], [e["version"] for e in flow["strategy"]["matrix"]["android"]])
+            self.assertEqual([("35", "4k"), ("36", "4k"), ("37.0", "4k"), ("37.2", "16k")],
+                             [(e["api_level"], e["page"]) for e in flow["strategy"]["matrix"]["android"]])
             self.assertEqual("su0", flow["env"]["ADB_ROOT_MODE"])
             self.assertNotIn("MODULE_INSTALL_SCRIPT", flow["env"])
             steps = flow["steps"]
@@ -100,7 +101,7 @@ class CiBuildCacheTests(unittest.TestCase):
         imported = next(i for i, s in enumerate(steps) if "import_avdlite.py" in s.get("run", ""))
         self.assertLess(resolve_image, cache_image)
         self.assertLess(cache_image, imported)
-        self.assertIn('resolve_test_release.py "avdlite-$ANDROID_API_LEVEL"', steps[resolve_image]["run"])
+        self.assertIn('resolve_test_release.py "avdlite-$ANDROID_API_LEVEL-$AVD_PAGE_SIZE"', steps[resolve_image]["run"])
         self.assertEqual("${{ steps.image.outputs.sha256 }}", steps[cache_image]["with"]["sha256"])
         self.assertNotIn("system-images;", "\n".join(s.get("run", "") for s in steps))
 
@@ -164,9 +165,10 @@ class CiBuildCacheTests(unittest.TestCase):
         for kind, repository, name, tag in (
             ("zygisk-next", "LSPosed/ZygiskNext", "Zygisk-Next-1.2.3-123-abcd-release.zip", "v1.2.3"),
             ("kernelsu", "tiann/KernelSU", "KernelSU_v1.2.3_123-release.apk", "v1.2.3"),
-            ("avdlite-35", "PuerNya/AvdLite", "AvdLiteWithoutKsu-Android15-api35-4k.zip", "images"),
-            ("avdlite-36", "PuerNya/AvdLite", "AvdLiteWithoutKsu-Android16-api36-4k.zip", "images"),
-            ("avdlite-37.0", "PuerNya/AvdLite", "AvdLiteWithoutKsu-Android17-api37.0-4k.zip", "images"),
+            ("avdlite-37.2-16k", "PuerNya/AvdLite", "AvdLiteWithoutKsu-Android17-api37.2-16k.zip", "images"),
+            ("avdlite-35-4k", "PuerNya/AvdLite", "AvdLiteWithoutKsu-Android15-api35-4k.zip", "images"),
+            ("avdlite-36-4k", "PuerNya/AvdLite", "AvdLiteWithoutKsu-Android16-api36-4k.zip", "images"),
+            ("avdlite-37.0-4k", "PuerNya/AvdLite", "AvdLiteWithoutKsu-Android17-api37.0-4k.zip", "images"),
         ):
             url = f"https://github.com/{repository}/releases/download/{tag}/{name}"
             asset = {"name": name, "digest": "sha256:" + "a" * 64, "browser_download_url": url}
@@ -178,7 +180,7 @@ class CiBuildCacheTests(unittest.TestCase):
                 {**release, "assets": None}, {**release, "assets": []},
                 {**release, "assets": [asset, asset]},
                 {**release, "assets": [{**asset, "digest": None}]},
-                {**release, "assets": [{**asset, "name": name.replace("4k", "16k")}] } if kind.startswith("avdlite-") else None,
+                {**release, "assets": [{**asset, "name": name.replace("16k", "4k") if "16k" in name else name.replace("4k", "16k")}] } if kind.startswith("avdlite-") else None,
                 {**release, "assets": [{**asset, "browser_download_url": "https://example.com/file.zip"}]},
             ):
                 with self.subTest(kind=kind, invalid=invalid), self.assertRaises(ValueError):
@@ -200,10 +202,10 @@ class CiBuildCacheTests(unittest.TestCase):
                     if case == "path":
                         archive.writestr("../escape", b"invalid")
                     if case == "valid":
-                        importer.validate_bundle(archive, "35")
+                        importer.validate_bundle(archive, "35", "4k")
                     else:
                         with self.assertRaises(ValueError):
-                            importer.validate_bundle(archive, "35")
+                            importer.validate_bundle(archive, "35", "4k")
 
     @unittest.skipUnless(BASH, "Bash is required")
     def test_avdlite_launcher_checks_page_size_propagates_failure_and_cleans_up(self):
@@ -214,6 +216,7 @@ adb() {
     'start-server') printf '%s %s\n' "$ANDROID_SERIAL" "$ADB_LOCAL_TRANSPORT_MAX_PORT" > "$RUNNER_TEMP/server";;
     'shell getprop sys.boot_completed') echo 1;;
     'shell getconf PAGE_SIZE') echo "$MOCK_PAGE_SIZE";;
+    'emu avd name') echo "$AVD_NAME"; echo OK;;
     '-s emulator-5554 shell sync') echo sync >> "$RUNNER_TEMP/cleanup"; return "$MOCK_SYNC_EXIT";;
     'emu kill') echo cleaned >> "$RUNNER_TEMP/cleanup";;
   esac
@@ -222,9 +225,10 @@ timeout() { shift; "$@"; }
 sleep() { :; }
 bash() { echo scenarios; return "$MOCK_SCENARIO_EXIT"; }
 """
-        for page_size, scenario_exit, boot_timeout, sync_exit, expected in (
-            ("4096", "0", "30", "0", 0), ("4096", "0", "30", "1", 1),
-            ("4096", "7", "30", "0", 7), ("16384", "0", "30", "0", 1), ("4096", "0", "0", "0", 1),
+        for requested, page_size, scenario_exit, boot_timeout, sync_exit, expected in (
+            ("4k", "4096", "0", "30", "0", 0), ("4k", "4096", "0", "30", "1", 1),
+            ("16k", "16384", "0", "30", "0", 0), ("16k", "4096", "0", "30", "0", 1),
+            ("4k", "4096", "7", "30", "0", 7), ("4k", "16384", "0", "30", "0", 1), ("4k", "4096", "0", "0", "0", 1),
         ):
             with self.subTest(page_size=page_size, scenario_exit=scenario_exit, boot_timeout=boot_timeout), tempfile.TemporaryDirectory() as directory:
                 emulator = Path(directory) / "emulator/emulator"
@@ -235,14 +239,14 @@ bash() { echo scenarios; return "$MOCK_SCENARIO_EXIT"; }
                     [BASH, "-eu", "-c", stubs + source.replace("#!/usr/bin/env bash\n", "")],
                     env=dict(os.environ, ANDROID_HOME=directory, RUNNER_TEMP=directory, AVD_NAME="test",
                              BOOT_TIMEOUT=boot_timeout, EMULATOR_PORT="5554", EMULATOR_OPTIONS="-no-window",
-                             DISABLE_HW_ACCEL="false", DISABLE_ANIMATIONS="true", MOCK_PAGE_SIZE=page_size,
+                             DISABLE_HW_ACCEL="false", DISABLE_ANIMATIONS="true", MOCK_PAGE_SIZE=page_size, AVD_PAGE_SIZE=requested,
                              MOCK_SCENARIO_EXIT=scenario_exit, MOCK_SYNC_EXIT=sync_exit,
                              ADB_LOCAL_TRANSPORT_MAX_PORT="5554"), capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(expected, result.returncode, result.stderr)
-                self.assertEqual(page_size == "4096" and boot_timeout != "0", "scenarios" in result.stdout)
+                self.assertEqual(page_size == {"4k": "4096", "16k": "16384"}[requested] and boot_timeout != "0", "scenarios" in result.stdout)
                 self.assertEqual("emulator-5554 5555", (Path(directory) / "server").read_text().strip())
-                synced = page_size == "4096" and boot_timeout != "0" and scenario_exit == "0"
+                synced = page_size == {"4k": "4096", "16k": "16384"}[requested] and boot_timeout != "0" and scenario_exit == "0"
                 self.assertEqual((["sync"] if synced else []) + ["cleaned"], (Path(directory) / "cleanup").read_text().splitlines())
 
     @unittest.skipUnless(BASH and shutil.which("python3"), "Bash and python3 are required")

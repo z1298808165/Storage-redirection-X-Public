@@ -300,60 +300,51 @@ function Invoke-AdbShellLine {
         $Command = "printf %s $encoded | base64 -d | sh"
     }
 
-    $partialOutput = ""
-    for ($attempt = 0; $attempt -lt 2; $attempt++) {
-        if (-not $script:AdbSessionProcess -or $script:AdbSessionProcess.HasExited) {
-            $script:AdbSessionProcess = Start-AdbSessionProcess
-        }
-        $token = [guid]::NewGuid().ToString("N")
-        $endMarker = "__SRX_END_$token"
-        try {
-            $script:AdbSessionProcess.StandardInput.WriteLine("$Command ; echo `"$endMarker`:`$?`"")
-            $script:AdbSessionProcess.StandardInput.Flush()
-        } catch {
-            Stop-AdbSessionProcess
-            continue
-        }
-        $lines = [System.Collections.Generic.List[string]]::new()
-        $watch = [System.Diagnostics.Stopwatch]::StartNew()
-        $timedOut = $false
-        while ($true) {
-            $remaining = $TimeoutMs - [int]$watch.ElapsedMilliseconds
-            if ($remaining -le 0) { $timedOut = $true; break }
-            $readTask = $script:AdbSessionProcess.StandardOutput.ReadLineAsync()
-            if (-not $readTask.Wait($remaining)) { $timedOut = $true; break }
-            $line = $readTask.Result
-            if ($null -eq $line) {
-                # 会话被对端关掉（adb server 重建、设备重连）：重建后重试一次。
-                Stop-AdbSessionProcess
-                $timedOut = $true
-                break
-            }
-            # 标记可能不在行首：命令输出不以换行结尾时（例如 printf %s 写出的 global.json），
-            # `cat file ; echo MARKER` 会把标记黏在最后一行末尾。只认行首会等满 30 秒超时并把
-            # 整段输出丢掉，表现为「配置明明是 true，断言却读到空串」。这里按行内位置识别，
-            # 并把标记前的有效内容收进输出，不改协议、不额外插入空行。
-            $markerIndex = $line.IndexOf($endMarker, [StringComparison]::Ordinal)
-            if ($markerIndex -ge 0) {
-                if ($markerIndex -gt 0) { $lines.Add($line.Substring(0, $markerIndex)) }
-                $tail = $line.Substring($markerIndex + $endMarker.Length)
-                $code = 0
-                [void][int]::TryParse($tail.TrimStart(':', ' ').Trim(), [ref]$code)
-                return [pscustomobject]@{
-                    Timeout  = $false
-                    ExitCode = $code
-                    Output   = (($lines -join "`n") -replace "`r", "")
-                }
-            }
-            $lines.Add($line)
-        }
-        # 超时或断流：会话里可能还挂着半条命令，标记会错位，销毁换新连接。
-        Stop-AdbSessionProcess
-        $partialOutput = ($lines -join "`n") -replace "`r", ""
+    if (-not $script:AdbSessionProcess -or $script:AdbSessionProcess.HasExited) {
+        $script:AdbSessionProcess = Start-AdbSessionProcess
     }
-    Write-Warning "adb 会话命令超时（已重建连接）：$Command"
-    # 超时一律返回**空**输出：半截输出一旦被调用方当成结果解析（例如按行数做断言），
-    # 会变成离现场很远的误判。部分输出只作诊断打印，不进入返回值。
+    $token = [guid]::NewGuid().ToString("N")
+    $endMarker = "__SRX_END_$token"
+    try {
+        $script:AdbSessionProcess.StandardInput.WriteLine("$Command ; echo `"$endMarker`:`$?`"")
+        $script:AdbSessionProcess.StandardInput.Flush()
+    } catch {
+        Stop-AdbSessionProcess
+        throw
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $remaining = $TimeoutMs - [int]$watch.ElapsedMilliseconds
+        if ($remaining -le 0) { break }
+        $readTask = $script:AdbSessionProcess.StandardOutput.ReadLineAsync()
+        if (-not $readTask.Wait($remaining)) { break }
+        $line = $readTask.Result
+        if ($null -eq $line) {
+            break
+        }
+        # 标记可能不在行首：命令输出不以换行结尾时（例如 printf %s 写出的 global.json），
+        # `cat file ; echo MARKER` 会把标记黏在最后一行末尾。只认行首会等满 30 秒超时并把
+        # 整段输出丢掉，表现为「配置明明是 true，断言却读到空串」。这里按行内位置识别，
+        # 并把标记前的有效内容收进输出，不改协议、不额外插入空行。
+        $markerIndex = $line.IndexOf($endMarker, [StringComparison]::Ordinal)
+        if ($markerIndex -ge 0) {
+            if ($markerIndex -gt 0) { $lines.Add($line.Substring(0, $markerIndex)) }
+            $tail = $line.Substring($markerIndex + $endMarker.Length)
+            $code = 0
+            if (-not [int]::TryParse($tail.TrimStart(':', ' ').Trim(), [ref]$code)) { break }
+            return [pscustomobject]@{
+                Timeout  = $false
+                ExitCode = $code
+                Output   = (($lines -join "`n") -replace "`r", "")
+            }
+        }
+        $lines.Add($line)
+    }
+    # 命令可能已在设备上执行；丢失终态时只关闭会话，重发可能重复写入。
+    Stop-AdbSessionProcess
+    $partialOutput = ($lines -join [Environment]::NewLine).Trim()
+    Write-Warning "ADB 会话未返回退出码：$Command"
     if (-not [string]::IsNullOrWhiteSpace($partialOutput)) {
         $preview = if ($partialOutput.Length -gt 500) { $partialOutput.Substring(0, 500) + "..." } else { $partialOutput }
         Write-Warning "超时前的部分输出（仅诊断，不参与解析）：$preview"
@@ -460,11 +451,8 @@ function Grant-TestAppStoragePermissions {
     $helper = Get-Content -LiteralPath (Join-Path $PSScriptRoot "grant-storage-test-permissions.sh") -Raw
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($helper.Replace("`r", "")))
     $escapedAppId = $AppId.Replace("'", "'\''")
-    # 必须走 su：`pm grant`/`cmd appops set` 需要 GRANT_RUNTIME_PERMISSIONS，而 adb shell
-    # 只有 shell 身份。部分 ROM（HyperOS 16 实测）连 MANAGE_EXTERNAL_STORAGE 都不给 shell
-    # 代授，直接以 shell 运行会抛 SecurityException 让整轮场景在准备阶段中止。
-    $command = "printf %s $encoded | base64 -d | sh -s -- $escapedAppId"
-    Invoke-Adb @("shell", "$script:SuCommand '$command'") | Write-Host
+    $mode = if ($env:SRT_DISPOSABLE_DEVICE -eq '1') { 'disposable' } else { 'check' }
+    Invoke-Su "printf '%s' '$encoded' | base64 -d | sh -s -- '$escapedAppId' 0 '$mode'" | Write-Host
     if ($LASTEXITCODE -ne 0) { throw "测试应用存储权限准备失败：$AppId" }
 }
 
@@ -499,6 +487,8 @@ function Wait-DownloadProviderReady {
 $script:DeviceRunLockPath = "/data/local/tmp/srx-test-flow.lock"
 $script:DeviceRunLockToken = [Guid]::NewGuid().ToString("N")
 $script:DeviceRunLockHeld = $false
+$script:PermissionBackup = $null
+$script:OwnedResultMarkers = [Collections.Generic.HashSet[string]]::new()
 
 function Enter-DeviceRunLock {
     if (-not (Test-Su "mkdir '$script:DeviceRunLockPath' 2>/dev/null")) {
@@ -907,63 +897,15 @@ exit 1
 
 function Wait-AppMountConfirmed {
     param([string]$Label)
-
-    # 与 run-storage-redirect-scenarios.sh 的 wait_app_mount_confirmed 保持等价：认三类日志——
-    # 应用侧 specialize_post 的 `app mount confirmed pid=`，以及 daemon 主动重挂时的
-    # `daemon mount ... op=Reload ok=true`，以及 companion 完成的
-    # `perf companion mount pkg=... pid=... ... ok=true`。这里曾经还有「读挂载状态标记文件成功」，
-    # 但标记文件机制已废弃（按 PID 命名、在应用数据目录里无限累积），不要把它加回来。
-    # 只认应用侧那一条会让「仅由 daemon 重挂」的场景（例如热更新后的 reconcile）在这里空等超时。
-    #
-    # 日志只用于确认当前 PID 已完成挂载流程；命中后仍通过 mountinfo 复核期望挂载点。
     if ($script:MountConfirmTimeoutMilliseconds -le 0) { return $false }
-
-    $timeoutSeconds = [Math]::Max(1, [Math]::Ceiling($script:MountConfirmTimeoutMilliseconds / 1000.0))
-    $command = @"
-deadline=`$((`$(date +%s) + $timeoutSeconds))
-pid=""
-while [ `$(date +%s) -le `$deadline ]; do
-  pid=`$(package='$AppId'
-$script:TestAppPidCommand
-)
-  [ -n "`$pid" ] && break
-  sleep 0.1
-done
-if [ -z "`$pid" ]; then
-  echo "pid_not_found"
-  exit 2
-fi
-confirmed="app mount confirmed pid=`$pid([[:space:]]|$)"
-daemon="daemon mount pkg=$AppId pid=`$pid op=Reload ok=true"
-companion="perf companion mount pkg=$AppId pid=`$pid .* ok=true"
-while [ `$(date +%s) -le `$deadline ]; do
-  if logcat -d -t 300 -s StorageRedirect:V SRX:V 2>/dev/null | grep -Eq "(`$confirmed|`$daemon|`$companion)"; then echo "confirmed_pid=`$pid"; exit 0; fi
-  if grep -Eq "(`$confirmed|`$daemon|`$companion)" '$LogPath' 2>/dev/null; then echo "confirmed_pid=`$pid"; exit 0; fi
-  sleep 0.1
-done
-echo "pid=`$pid"
-exit 1
-"@
-    $output = @(Invoke-Su $command)
-    if ($LASTEXITCODE -eq 0) {
-        # 日志只是触发器：确认到 PID 之后还要独立复核挂载点，避免把「日志出现过但挂载已被摘除」
-        # 当成通过。与 .sh 的 wait_app_mount_confirmed 一致。
-        $confirmedLine = $output | Where-Object { $_ -like "confirmed_pid=*" } | Select-Object -Last 1
-        $confirmedPid = if ($confirmedLine) { $confirmedLine.Substring("confirmed_pid=".Length).Trim() } else { "" }
-        if ($confirmedPid -and (Assert-AppMountinfoHasExpectedPaths $Label $confirmedPid)) {
-            $script:LastMountConfirmedPid = $confirmedPid
-            return $true
-        }
-        Write-Host "  mount confirm missing expected mountinfo: $Label pid=$(if ($confirmedPid) { $confirmedPid } else { 'missing' })"
-        return $false
-    }
-    if ($output -contains "pid_not_found") {
-        Write-Host "  mount confirm skipped: app pid not found for $Label"
-    } else {
-        $pidLine = $output | Where-Object { $_ -like "pid=*" } | Select-Object -First 1
-        Write-Host "  mount confirm timeout: $Label $pidLine"
-    }
-    $false
+    $mode = if ($script:SuCommand -eq 'su 0 sh -c') { 'su0' } else { 'su' }
+    $seconds = [Math]::Ceiling($script:MountConfirmTimeoutMilliseconds / 1000.0)
+    $output = & python "$PSScriptRoot/confirm-app-mount.py" --serial $Serial --mode $mode --package $AppId --log $LogPath --seconds $seconds
+    if ($LASTEXITCODE -ne 0 -or $output -cnotmatch '\Aconfirmed_pid=(\d+)\z') { return $false }
+    $confirmedPid = $Matches[1]
+    if (-not (Assert-AppMountinfoHasExpectedPaths $Label $confirmedPid)) { return $false }
+    $script:LastMountConfirmedPid = $confirmedPid
+    return $true
 }
 
 function Get-ScenarioFromLabel {
@@ -1197,6 +1139,7 @@ function Invoke-ServiceCase {
         }
         Clear-Results
         $freshnessMarker = "/data/local/tmp/srx-result-$([Guid]::NewGuid().ToString('N')).marker"
+        $null = $script:OwnedResultMarkers.Add($freshnessMarker)
         Invoke-Su "touch '$freshnessMarker'" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             $script:Failures.Add("$Scenario/$Label freshness marker failed")
@@ -1241,6 +1184,7 @@ function Invoke-ServiceCase {
         $timeoutSeconds = Get-ServiceCaseTimeoutSeconds $TestCase
         $result = Wait-ServiceResult $timeoutSeconds $freshnessMarker $TestCase
         Invoke-Su "rm -f '$freshnessMarker'" | Out-Null
+        if ($LASTEXITCODE -eq 0) { $null = $script:OwnedResultMarkers.Remove($freshnessMarker) }
         if ($result.Found) {
             $rawResult = Join-Path $script:ArtifactDir "$Scenario-$Label-result.txt"
             Set-Content -LiteralPath $rawResult -Value $result.Text -Encoding utf8
@@ -1499,14 +1443,7 @@ function Test-MediaProviderQueryReady {
     if ($LASTEXITCODE -ne 0) {
         return $false
     }
-    if ($text -match "Error while accessing provider:media" -or
-        $text -match "Volume [^ ]+ not found" -or
-        $text -match "IllegalArgumentException" -or
-        $text -match "Unknown URL" -or
-        $text -match "Unsupported Uri") {
-        return $false
-    }
-    return $true
+    return $text.Trim() -ceq 'No result found.'
 }
 
 function Wait-MediaProviderReady {
@@ -1652,7 +1589,7 @@ function Restart-MediaProviderWithHookReady {
 }
 
 function Test-AppUid {
-    $uidLine = (& $script:AdbPath -s $Serial shell "cmd package list packages --user 0 -U '$AppId' 2>/dev/null | sed -n 's/.* uid://p' | head -1" |
+    $uidLine = (& $script:AdbPath -s $Serial shell "cmd package list packages --user 0 -U '$AppId' 2>/dev/null | awk -v p='package:$AppId' '`$1==p && `$2 ~ /^uid:[0-9]+`$/ {print substr(`$2,5)}'" |
         ForEach-Object { $_ -replace "`r", "" } | Select-Object -First 1)
     if ($null -eq $uidLine) { "" } else { $uidLine.Trim() }
 }
@@ -2589,10 +2526,12 @@ function Invoke-TestArtifactCleanup {
     if ($script:CleanupDone -or -not $script:ConfigBackupsReady) { return }
     $script:CleanupDone = $true
     Write-Host "== 清理测试产物 =="
+    if ($env:SRT_DETACHED_RUN_DIR -and (Test-RunCancellation 'cleanup') -and $script:ExitCode -eq 0) { $script:ExitCode = 130 }
     $steps = [ordered]@{
         force_stop = { Invoke-Adb @("shell", "am", "force-stop", $AppId) }
         results = { Clear-Results }
-        result_markers = { Invoke-Su "rm -f /data/local/tmp/srx-result-*.marker" }
+        result_markers = { foreach ($marker in $script:OwnedResultMarkers) { Invoke-Su "rm -f '$marker'"; if ($LASTEXITCODE -ne 0) { throw "结果标记清理失败：$marker" } } }
+        sidecar = { if (-not (Invoke-SidecarFixture 'cleanup')) { throw "边车夹具清理失败" } }
         targets = { Remove-TestTargetArtifacts }
         media_rows = { Remove-CreatedMediaStoreRows }
         media_files = { Remove-TestResultDirectories }
@@ -4655,63 +4594,17 @@ function Invoke-SandboxRootMetadataScenario {
     $ok
 }
 
+function Invoke-SidecarFixture([string]$Operation) {
+    $helper = Get-Content -LiteralPath (Join-Path $PSScriptRoot "sqlite-sidecar-fixture.sh") -Raw
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($helper.Replace([string][char]13, "")))
+    Invoke-Su "printf %s '$encoded' | base64 -d | sh -s -- '$Operation' '$AppId' '$script:DeviceRunLockPath'" | Write-Host
+    return ($LASTEXITCODE -eq 0)
+}
+
 function Invoke-SqliteSidecarGhostScenario {
     param([int]$Scenario)
-    # 判据：`Android/media/<包名>/` 下的 SQLite 边车名字被**绕过 MediaProvider 视图**删除后，
-    # 同名 `O_CREAT` 仍必须成功。这是 2026-12-02 XRadiant 真机现场的直接复刻：MP 的节点
-    # 簿记还占着该名字、后端文件却已不存在，于是 create 一律 ENOENT，只有重启 MP 才恢复。
-    # 模块的边车补位必须在 MP 处理该名字时把它重新变得可解析。
-    #
-    # 反向判据：删除后先断言后端确实不存在（证明幽灵态已建立），再断言 create 成功——
-    # 只断言后者无法排除「删除根本没生效」这种空转。
-    $label = "scenario-$Scenario"
-    $rel = "Android/media/$AppId/SrtSidecarGhost"
-    $viewRoot = "$RealRoot/$rel"
-    # 注意：PowerShell 变量名不区分大小写，这里不能叫 $backendRoot——那会覆盖脚本级的
-    # $BackendRoot（/data/media/0），把路径拼两次并污染后续所有场景。
-    $ghostBackendDir = "$BackendRoot/$rel"
-    $dbName = "srt_sidecar_ghost.db"
-    $sidecarName = "$dbName-journal"
-
-    # 视图侧与后端侧都清：上一轮残留下来的同名文件会让「幽灵态」根本建不起来。
-    # 视图侧删除在 FUSE 会话失效时会静默失败（实测遇到过 Transport endpoint is not
-    # connected），所以清完必须复查后端：清理本身失败要单独报出来，不能让它伪装成
-    # 「幽灵态未建立」这种缺陷结论。
-    Invoke-Su "rm -rf '$viewRoot' '$ghostBackendDir'" | Out-Null
-    if (Test-Su "test -e '$ghostBackendDir'") {
-        $script:Failures.Add("$label/fixture-cleanup-failed path=$ghostBackendDir")
-        Write-Host "  - $label fixture-cleanup-failed 上一轮残留未清掉，本轮判据不可信"
-        return $false
-    }
-
-    # 1. 经 MP 视图建库与边车：让 MP 的节点簿记记住这两个名字。
-    $ok = (Test-Su "mkdir -p '$viewRoot' && : > '$viewRoot/$dbName' && : > '$viewRoot/$sidecarName'")
-    $ok = (Require-File $label "sidecar-created-view" "$viewRoot/$sidecarName") -and $ok
-
-    # 2. 绕过视图删掉后端边车：MP 簿记不动，后端名字消失。
-    $ok = (Test-Su "rm -f '$ghostBackendDir/$sidecarName'") -and $ok
-    if (Test-Su "test -e '$ghostBackendDir/$sidecarName'") {
-        $script:Failures.Add("$label/ghost-state-not-established path=$ghostBackendDir/$sidecarName")
-        return $false
-    }
-    Write-Host "  - $label ghost-state-established path=$ghostBackendDir/$sidecarName"
-
-    # 3. 再建同名边车：必须成功，且后端出现同名文件。
-    if (-not (Test-Su ": > '$viewRoot/$sidecarName'")) {
-        $script:Failures.Add("$label/sidecar-recreate-failed path=$viewRoot/$sidecarName")
-        Write-Host "  - $label sidecar-recreate-failed 幽灵节点未被治愈：检查 is_sqlite_sidecar_path 是否覆盖 journal"
-        return $false
-    }
-    $ok = (Require-File $label "sidecar-recreated-backend" "$ghostBackendDir/$sidecarName") -and $ok
-    Write-Host "  - $label sidecar-recreated ok"
-
-    # 4. 收尾：清夹具，避免跨场景残留（视图删 + 后端兜底）。清不掉同样要报出来，
-    #    否则下一轮会因残留把「幽灵态」判成未建立，把环境污染误报成产品缺陷。
-    Invoke-Su "rm -rf '$viewRoot' '$ghostBackendDir'" | Out-Null
-    if (Test-Su "test -e '$ghostBackendDir'") {
-        $script:Failures.Add("$label/fixture-cleanup-failed path=$ghostBackendDir")
-        $ok = $false
-    }
+    $ok = Invoke-SidecarFixture 'run'
+    if (-not $ok) { $script:Failures.Add("scenario-$Scenario/sidecar") }
     $ok
 }
 
@@ -4791,6 +4684,7 @@ function Invoke-Scenario {
         if (-not (Invoke-FileLinkControl)) { throw "场景 42 的未重定向链接对照失败" }
     }
     Apply-ScenarioConfig $Scenario
+    if ($env:SRT_DETACHED_RUN_DIR -and (Test-RunCancellation 'execute')) { throw [OperationCanceledException]::new() }
     Clear-Targets
     # 后端清理和夹具创建结束后重新校正属主，确保应用首次访问前完成。
     Fix-SharedFixturePermissions
@@ -4915,13 +4809,46 @@ function Invoke-BasicAll {
     $script:Summary.Add([pscustomobject]@{ Scenario = "basic"; Title = "deterministic all + query smoke"; Passed = $ok; NewFailures = ($script:Failures.Count - $before) }) | Out-Null
 }
 
+function Test-RunCancellation([string]$Phase) {
+    $dir = $env:SRT_DETACHED_RUN_DIR
+    $request = Join-Path $dir 'cancel.request'
+    if ($env:SRT_DISPOSABLE_DEVICE -eq '1' -and $env:SRT_AUDIT_PAUSE_AT -eq $Phase) {
+        [IO.File]::WriteAllText((Join-Path $dir "checkpoint-$Phase"), $env:ANDROID_SERIAL)
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while (-not [IO.File]::Exists($request) -and $deadline.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+    }
+    return [IO.File]::Exists($request)
+}
+
+function Get-RunPlan {
+    $fullScope = $Scenarios.Count -eq 0 -and (!$env:SRT_SCENARIOS -or $env:SRT_SCENARIOS.Trim() -eq 'all')
+    if (-not $SkipBasicAll -and $fullScope) {
+        $failuresBeforeBasic = $script:Failures.Count
+        try {
+            Invoke-BasicAll | Out-Host
+        } catch {
+            Add-ScenarioFailure "basic" $failuresBeforeBasic $_.Exception.Message
+        }
+    }
+    if (-not ($script:FailFast -and $script:Failures.Count -gt 0)) { Get-ScenarioList }
+}
+
 $script:ExitCode = 0
+$env:ANDROID_SERIAL = $Serial
+& python "$PSScriptRoot/device-preflight.py" target
+if ($LASTEXITCODE -ne 0) { throw "不是已确认的专用测试设备" }
 $script:SuCommand = Get-DeviceSuCommand
 Enter-DeviceRunLock
 try {
     if (-not (Wait-Storage "fixture-preflight")) { throw '公共存储尚不可读。' }
     Initialize-PublicFixturePaths
     Invoke-ReadOnlyMediaRows check
+    if ($env:SRT_DISPOSABLE_DEVICE -eq '1') {
+        $saved = Join-Path $script:ArtifactDir "permissions-$script:DeviceRunLockToken.json"
+        & python "$PSScriptRoot/scenario-permission-state.py" save $saved $script:DeviceRunLockToken --package $AppId
+        if ($LASTEXITCODE -ne 0) { throw '无法保存本轮权限快照' }
+        $script:PermissionBackup = $saved
+    }
     Grant-TestAppStoragePermissions
     $script:ConfigBackups = @{}
     foreach ($path in @($GlobalConfig, $Config, $ReadOnlyOwnerConfig, $ProviderConfig)) {
@@ -4929,6 +4856,7 @@ try {
     }
     Backup-DeviceExecutionState
     $script:ConfigBackupsReady = $true
+    if ($env:SRT_DETACHED_RUN_DIR -and (Test-RunCancellation 'prepare')) { throw [OperationCanceledException]::new() }
     Prepare-DeviceExecutionState
     Invoke-Adb @("logcat", "-c") | Out-Null
     Invoke-Su ": > '$LogPath' 2>/dev/null || true" | Out-Null
@@ -4937,21 +4865,14 @@ try {
     Wait-MediaProviderReady "initial" | Out-Null
     if (-not (Confirm-MediaProviderHookReady "initial")) { throw "初始 MediaProvider hook 恢复失败" }
 
-    if (-not $SkipBasicAll) {
-        $failuresBeforeBasic = $script:Failures.Count
-        try {
-            Invoke-BasicAll
-        } catch {
-            Add-ScenarioFailure "basic" $failuresBeforeBasic $_.Exception.Message
-        }
-    }
-
-    $scenarios = if ($script:FailFast -and $script:Failures.Count -gt 0) { @() } else { Get-ScenarioList }
+    $scenarios = @(Get-RunPlan)
 
     foreach ($scenario in $scenarios) {
         $failuresBeforeScenario = $script:Failures.Count
         try {
             Invoke-Scenario $scenario
+        } catch [OperationCanceledException] {
+            throw
         } catch {
             Add-ScenarioFailure $scenario $failuresBeforeScenario $_.Exception.Message
         }
@@ -4980,12 +4901,20 @@ try {
             ForEach-Object { Write-Host $_.Line }
         $script:ExitCode = 1
     }
+} catch [OperationCanceledException] {
+    $script:ExitCode = 130
 } finally {
-    # 顺序有讲究：产物清理与放锁都还要发 adb 命令（走同一个会话），所以会话放在最后停。
-    # 不停会留下 adb shell 子进程，直到父 PowerShell 退出才回收。
-    try { Invoke-TestArtifactCleanup } finally {
-        try { Exit-DeviceRunLock } finally { Stop-AdbSessionProcess }
-    }
+    try {
+        try { Invoke-TestArtifactCleanup } finally {
+            if ($script:PermissionBackup) {
+                & python "$PSScriptRoot/scenario-permission-state.py" restore $script:PermissionBackup $script:DeviceRunLockToken --package $AppId
+                if ($LASTEXITCODE -ne 0) { throw 'FAIL [cleanup] step=permissions' }
+            }
+        }
+        if (-not @($script:Failures | Where-Object { $_ -like 'cleanup/*' }).Count) {
+            Exit-DeviceRunLock
+        }
+    } finally { Stop-AdbSessionProcess }
 }
 
 if ($script:ExitCode -eq 0) { Write-Host "ALL_SCENARIOS_PASSED" }

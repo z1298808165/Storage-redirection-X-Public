@@ -3,6 +3,8 @@ set -eu
 
 app="${1:?缺少测试应用包名}"
 user="${2:-0}"
+mode="${3:-check}"
+case "$mode" in check) ;; disposable) [ "$(getprop ro.kernel.qemu)" = 1 ] || exit 1 ;; *) exit 2 ;; esac
 case "$user" in
   *[!0-9]*|'') echo "无效测试用户：$user" >&2; exit 1 ;;
 esac
@@ -39,7 +41,9 @@ granted=""
 for permission in $permissions; do
   # 仅授予 APK 已声明的权限，系统特权权限不通过 pm grant 强行补入。
   if has_declared_permission "$permission"; then
-    pm grant --user "$user" "$app" "android.permission.$permission"
+    if [ "$mode" = disposable ]; then
+      pm grant --user "$user" "$app" "android.permission.$permission"
+    fi
     granted="$granted $permission"
     if [ "$permission" = ACCESS_MEDIA_LOCATION ]; then
       operations="$operations ACCESS_MEDIA_LOCATION"
@@ -73,8 +77,10 @@ for operation in $operations; do
         ;;
     esac
   fi
-  cmd appops set --user "$user" --uid "$app" "$operation" allow
-  cmd appops set --user "$user" "$app" "$operation" allow
+  if [ "$mode" = disposable ]; then
+    cmd appops set --user "$user" --uid "$app" "$operation" allow
+    cmd appops set --user "$user" "$app" "$operation" allow
+  fi
   effective="$(cmd appops get --user "$user" "$app" "$operation")"
   if ! printf '%s
 ' "$effective" | grep -Eq ': allow([;[:space:]]|$)' ||

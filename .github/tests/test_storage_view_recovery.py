@@ -35,6 +35,7 @@ class StorageViewRecoveryTest(unittest.TestCase):
                 (supervisor, "plan_recovery"),
                 (supervisor, "severity"),
                 (supervisor, "aggregate_actions"),
+                (daemon, "shared_host_children_owned"),
                 (daemon, "clear_mount_target_stack_verified"),
                 (daemon, "supervise_mount_request"),
                 (host, "storage_alias_relative_path"),

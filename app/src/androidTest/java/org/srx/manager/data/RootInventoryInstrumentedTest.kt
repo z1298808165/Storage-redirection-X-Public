@@ -27,6 +27,9 @@ class RootInventoryInstrumentedTest {
   @Test
   fun enumeratesAndResolvesOnlyTheRequestedUser() = runBlocking {
     val args = InstrumentationRegistry.getArguments()
+    org.srx.manager.root.RootShell().use { root ->
+      check(root.checkRoot()) { "管理应用 UID ${android.os.Process.myUid()} 未取得 root，未进入 Binder 清单查询" }
+    }
     val user = args.getString("secondaryUser", "10").toInt()
     val secondaryOnly = args.getString("secondaryOnly", "me.fakerqu.test.storageredirect")
     val ownerOnly = args.getString("ownerOnly", "me.fakerqu.mediafileapi.test")

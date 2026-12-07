@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -302,7 +303,25 @@ def _limited_result(numbers: list[int], source: str) -> dict:
     }
 
 
-def resolve_scope(
+def resolve_scope(message: str, override: str, *, max_scenario: int | None = None) -> dict:
+    result = _scenario_selection(message, override, max_scenario=max_scenario)
+    probes = {
+        "延迟全量探针": ("late", True), "全量组合比较探针": ("all_compare", True),
+        "Fuse 探针跨重启 marker": ("all_compare", False), "Fuse 探针单场景触发": ("all_compare", False),
+        "全量组合探针": ("all", True), "核心组探针": ("core", True), "扩展组探针": ("extended", True),
+    }
+    selected = [value for marker, value in probes.items() if marker in message]
+    if len(set(selected)) > 1:
+        raise ScenarioScopeError("不能混用不同的探针模式")
+    mode, reduced = selected[0] if selected else ("", False)
+    if mode or "仅验证CI" in message:
+        result["publish_ci"] = False
+        if mode:
+            result["validation_mode"] = "probe"
+    return result | {"probe": mode, "probe_reduced": reduced}
+
+
+def _scenario_selection(
     message: str,
     override: str,
     *,
@@ -345,6 +364,8 @@ def resolve_scope(
 def _emit(data: dict, fmt: str) -> None:
     if fmt == "github":
         print(f"scenarios={data['scenarios']}")
+        print(f"probe={data['probe']}")
+        print(f"probe_reduced={str(data['probe_reduced']).lower()}")
         print(f"publish_ci={'true' if data['publish_ci'] else 'false'}")
         # 超时预算成对输出：步骤级由「Run Android test-flow scenarios」引用，
         # job 级由 test-flow 的 timeout-minutes 引用。两者都随场景数自适应，
@@ -371,6 +392,13 @@ def main() -> None:
     args = parser.parse_args()
     try:
         data = resolve_scope(args.message, args.override, max_scenario=args.max_scenario)
+        if data["scenarios"] == "all" and not data["probe"]:
+            data["test_flow_timeout_minutes"] = min(STEP_TIMEOUT_CEILING_MINUTES, data["test_flow_timeout_minutes"] + 30)
+            data["test_flow_job_timeout_minutes"] = _test_flow_job_timeout_minutes(data["test_flow_timeout_minutes"])
+        if os.getenv("SRT_DEVICE_AUDIT") == "true":
+            data["publish_ci"] = False
+            data["test_flow_timeout_minutes"] = min(STEP_TIMEOUT_CEILING_MINUTES, data["test_flow_timeout_minutes"] + 120)
+            data["test_flow_job_timeout_minutes"] = _test_flow_job_timeout_minutes(data["test_flow_timeout_minutes"])
     except ScenarioScopeError as exc:
         print(f"场景范围解析失败：{exc}", file=sys.stderr)
         raise SystemExit(1)

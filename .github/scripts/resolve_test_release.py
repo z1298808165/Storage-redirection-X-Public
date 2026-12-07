@@ -10,9 +10,9 @@ ASSETS = {
     "zygisk-next": ("LSPosed/ZygiskNext", r"Zygisk-Next-[0-9.]+-[0-9]+-[0-9a-f]+-release\.zip"),
     "kernelsu": ("tiann/KernelSU", r"KernelSU_v[0-9.]+_[0-9]+-release\.apk"),
 }
-for api, android in (("35", 15), ("36", 16), ("37.0", 17)):
-    ASSETS[f"avdlite-{api}"] = (
-        "PuerNya/AvdLite", rf"AvdLiteWithoutKsu-Android{android}-api{re.escape(api)}-4k\.zip",
+for api, android, page in (("35", 15, "4k"), ("36", 16, "4k"), ("37.0", 17, "4k"), ("37.2", 17, "16k")):
+    ASSETS[f"avdlite-{api}-{page}"] = (
+        "PuerNya/AvdLite", rf"AvdLiteWithoutKsu-Android{android}-api{re.escape(api)}-{page}\.zip",
     )
 
 

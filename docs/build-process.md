@@ -62,7 +62,9 @@ CI 通过 `.github/scripts/resolve_release_scope.py` 比较基线与当前提交
 | 管理器产品代码、Gradle 配置 | App | 管理器单测、测试 APK 和发布 APK |
 | `src/`、`native/`、`vendor/`、`assets/zygisk_module/`、`assets/ebpf/`、Cargo 配置、`.github/scripts/package_module.sh` | 模块 | 模块打包与设备场景 |
 | `java_src/` | 模块 | 设备场景与引用 Hook 代码的管理器测试 APK |
-| `app/src/test/`、`app/src/androidTest/` | 无 | 管理器单测与测试 APK |
+| `app/src/test/`、`docs/config-fixtures/` | 无 | 对应主机测试与管理器单测 |
+| `app/src/androidTest/` | 无 | 管理器单测、测试 APK 与设备烟测 |
+| AvdLite 启动、镜像准备、设备验证入口及其工作流 | 无 | 设备测试流 |
 | `tests/`、`.github/tests/`、原生测试及场景构建脚本 | 无 | 设备测试流 |
 | 文档、`patches/aosp/`、普通维护脚本 | 无 | 质量检查 |
 | 无法归类的路径 | App 与模块 | 两侧验证 |

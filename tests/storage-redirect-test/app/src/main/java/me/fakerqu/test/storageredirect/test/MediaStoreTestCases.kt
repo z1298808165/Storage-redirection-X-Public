@@ -509,7 +509,34 @@ class MediaStoreTestCases(
                   args.keepPending,
               )
             } catch (e: Exception) {
-              if (!isAccessDenied(e)) throw e
+              val expectedPath =
+                  args.relativePath?.let { relative ->
+                    File(android.os.Environment.getExternalStorageDirectory(), relative.trim('/'))
+                        .resolve(fileName)
+                        .path
+                  }
+              if (!isMediaCreateDenied(e, expectedPath)) throw e
+              if (mediaType == MediaStoreApi.MediaType.DOWNLOAD && args.relativePath != null) {
+                val query =
+                    Bundle().apply {
+                      putString(
+                          android.content.ContentResolver.QUERY_ARG_SQL_SELECTION,
+                          "_display_name=? AND relative_path=?",
+                      )
+                      putStringArray(
+                          android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,
+                          arrayOf(fileName, args.relativePath.trim('/') + "/"),
+                      )
+                      putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+                    }
+                context.contentResolver
+                    .query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, arrayOf("_id"), query, null)
+                    .use {
+                      check(it != null && !it.moveToFirst()) {
+                        "Rejected download left a MediaStore row: $fileName"
+                      }
+                    }
+              }
               return@measure testCase.pass(
                   message = "create denied as expected",
                   metadata = mapOf("fileName" to fileName, "error" to e.message.orEmpty()),

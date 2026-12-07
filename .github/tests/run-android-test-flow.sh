@@ -11,6 +11,15 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRT_ARTIFACT_DIR="${SRT_ARTIFACT_DIR:-${repo_root}/temp/test-flow/$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$SRT_ARTIFACT_DIR"
 export SRT_ARTIFACT_DIR
+if [[ -e "$SRT_ARTIFACT_DIR/scenarios.json" ]]; then echo '拒绝复用已有成功回执的目录' >&2; exit 1; fi
+if [[ -e "$SRT_ARTIFACT_DIR/terminal.json" ]]; then echo '拒绝复用已有终态记录的目录' >&2; exit 1; fi
+write_terminal_record() {
+  local rc=$?
+  trap - EXIT
+  python3 "$repo_root/.github/scripts/scenario_receipt.py" --terminal "$SRT_ARTIFACT_DIR" "$rc" || exit 1
+  exit "$rc"
+}
+trap write_terminal_record EXIT
 
 PREFLIGHT_DIAGNOSTICS="${SRT_ARTIFACT_DIR}/test-flow-preflight.txt"
 
@@ -371,13 +380,21 @@ while [ "$SECONDS" -lt "$package_service_deadline" ]; do
   sleep 2
 done
 
-adb_bounded shell appops set me.fakerqu.test.storageredirect MANAGE_EXTERNAL_STORAGE allow || true
-if ! run_setup_phase "native 单元与 ZN 回调测试" bash .github/tests/run-native-tests.sh build/test-flow/native "$MODULE_ABI"; then
+run_setup_phase "验证活动模块摘要" python3 .github/tests/device-preflight.py module --abi "$MODULE_ABI" --artifact "build/test-flow/assets/storage.redirect.x-v${VERSION}-${MODULE_ABI}.zip"
+run_setup_phase "验证测试应用摘要" python3 .github/tests/device-preflight.py apk --artifact "$TEST_APP_APK"
+native_exit=0
+boot_id=$(adb_bounded shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')
+export SRT_STAGE_ID="${ANDROID_SERIAL:?}/${boot_id:?}/$(cat /proc/sys/kernel/random/uuid)"
+run_setup_phase "native 单元与 ZN 回调测试" bash .github/tests/run-native-tests.sh build/test-flow/native "$MODULE_ABI" 2>&1 | tee "$SRT_ARTIFACT_DIR/native.log" || native_exit=$?
+if [ "$native_exit" -ne 0 ]; then
   capture_preflight_diagnostics || true
-  exit 1
+fi
+if [[ "$(cat "$SRT_ARTIFACT_DIR/native-cleanup.txt" 2>/dev/null)" != "$SRT_STAGE_ID" ]]; then
+  printf 'native=%s\nremaining=blocked:cleanup\n' "$native_exit" > "$SRT_ARTIFACT_DIR/device-stages.txt"
+  exit 125
 fi
 export SRT_SKIP_FINAL_CLEANUP="${SRT_SKIP_FINAL_CLEANUP:-0}"
-export SRT_FAIL_FAST="${SRT_FAIL_FAST:-1}"
+export SRT_FAIL_FAST="${SRT_FAIL_FAST:-0}"
 export SRT_SCENARIO_TIMEOUT_SECONDS="${SRT_SCENARIO_TIMEOUT_SECONDS:-300}"
 # 场景取景（本地/手动回退解析）：CI 已由 prepare 的 outputs 把范围解析成
 # SRT_SCENARIOS 直接传入，本块仅在本地运行或未走 prepare 时生效——此时
@@ -386,6 +403,8 @@ export SRT_SCENARIO_TIMEOUT_SECONDS="${SRT_SCENARIO_TIMEOUT_SECONDS:-300}"
 # 验证单点修复时通过这两个入口收窄范围，避免临时改写 workflow。
 # srx-scenario-scope:begin
 scenario_scope="${SRT_SCENARIOS_OVERRIDE:-${SRT_SCENARIOS:-}}"
+if [ "${SRT_DEVICE_SMOKE:-false}" = true ]; then scenario_scope=1; fi
+if [ "${AVD_PAGE_SIZE:-4k}" = 16k ]; then scenario_scope=1,2; fi
 if [ -z "$scenario_scope" ]; then
   scenario_message="${SRT_COMMIT_MESSAGE:-}"
   if [[ "$scenario_message" =~ 单场景[：:]?[[:space:]]*([0-9]+([,，][0-9]+)*) ]]; then
@@ -443,7 +462,7 @@ scenario_exit=0
 # --kill-after：场景脚本在被 TERM 后仍可能因为继承的 adb 子进程不退而挂住，
 # 那样 timeout 自己会无限等待、看门狗形同失效（只能等 step 级兜底，且拿不到下面的
 # 清场与残留快照）。60 秒后升级 SIGKILL，保证看门狗自身一定有界。
-timeout --kill-after=60s "${scenario_watchdog}s" bash .github/tests/run-storage-redirect-scenarios.sh || scenario_exit=$?
+timeout --kill-after=60s "${scenario_watchdog}s" bash .github/tests/run-storage-redirect-scenarios.sh 2>&1 | tee "$SRT_ARTIFACT_DIR/scenarios.log" || scenario_exit=$?
 # 124＝被 TERM 终止，137＝由 --kill-after 升级 SIGKILL（实测确认）。两者都算看门狗触发。
 if [ "$scenario_exit" -eq 124 ] || [ "$scenario_exit" -eq 137 ]; then
   echo "场景脚本执行超时（${scenario_watchdog}s 看门狗触发，timeout 退出码 ${scenario_exit}，场景范围=${SRT_SCENARIOS:-全量}），按失败处理以便快速重跑" >&2
@@ -456,6 +475,8 @@ fi
 # 配合场景脚本里取数服务的 exec 修复，step 能在秒级结束。
 if [ "$scenario_exit" -eq 124 ] || [ "$scenario_exit" -eq 137 ]; then
   timeout 60 adb emu kill >/dev/null 2>&1 || true
+  printf 'native=%s\nnumbered=%s\nremaining=blocked:watchdog\n' "$native_exit" "$scenario_exit" > "$SRT_ARTIFACT_DIR/device-stages.txt"
+  exit "$scenario_exit"
 fi
 if [ "$scenario_exit" -ne 0 ]; then
   echo "场景脚本退出码：${scenario_exit}" >&2
@@ -467,5 +488,51 @@ if [ "$scenario_exit" -ne 0 ]; then
   ps -eo pid,ppid,stat,etime,cmd 2>/dev/null |
     grep -aE "emulator|qemu|http\.server|adb " |
     grep -av "grep -aE" | head -20 >&2 || true
-  exit "$scenario_exit"
 fi
+extended_exit=not_scheduled
+standard_exit=not_scheduled
+pages_exit=not_scheduled
+safe_for_next_stage() {
+  [[ "$(adb_bounded shell getprop ro.kernel.qemu | tr -d '\r')" == 1 ]] &&
+    [[ "$(adb_bounded shell cat /proc/sys/kernel/random/boot_id | tr -d '\r')" == "$boot_id" ]] &&
+    [[ "$(cat "$SRT_ARTIFACT_DIR/numbered-cleanup.txt" 2>/dev/null)" == "${SRT_STAGE_ID:?}" ]] &&
+    ! grep -q '^FAIL \[cleanup\]' "$SRT_ARTIFACT_DIR/scenarios.log" &&
+    adb_bounded shell 'test ! -e /data/local/tmp/srx-test-flow.lock'
+}
+if [ "${SRT_DEVICE_AUDIT:-false}" = true ]; then
+  if safe_for_next_stage; then
+    extended_exit=0
+    python3 .github/tests/run-disposable-audit.py --disposable --serial "$ANDROID_SERIAL" \
+      --fixture build/test-flow/native/storage-view-fixture --output "$SRT_ARTIFACT_DIR/extended" || extended_exit=$?
+    if [[ "$(cat "$SRT_ARTIFACT_DIR/extended/cleanup.txt" 2>/dev/null)" != "$SRT_STAGE_ID" ]]; then
+      printf 'native=%s\nnumbered=%s\nextended=%s\nremaining=blocked:cleanup\n' "$native_exit" "$scenario_exit" "$extended_exit" > "$SRT_ARTIFACT_DIR/device-stages.txt"
+      exit 125
+    fi
+  else extended_exit=125; fi
+fi
+if [ "${AVD_PAGE_SIZE:-4k}" = 16k ]; then
+  pages_exit=0
+  if safe_for_next_stage; then
+    python3 .github/tests/check-manager-pages.py app/build/outputs/apk/debug/app-debug.apk org.srx.manager.debug "$SRT_ARTIFACT_DIR/manager-pages.json" || pages_exit=1
+    if [ -n "${SRT_RELEASE_APK:-}" ]; then
+      python3 .github/tests/check-manager-pages.py "$SRT_RELEASE_APK" org.srx.manager "$SRT_ARTIFACT_DIR/release-pages.json" || pages_exit=1
+    fi
+    standard_exit=0
+    python3 .github/tests/run-android-contracts.py --output "$SRT_ARTIFACT_DIR" --method 'org.srx.hook.SafDocumentRowsTest#providerPublishesMatchingRows' --method 'org.srx.manager.data.ArchivePublicationTest#cancelledExportPreservesOriginal' || standard_exit=$?
+  else pages_exit=125; fi
+elif { [ "${SRT_SCENARIOS:-all}" = all ] || [ "${SRT_DEVICE_SMOKE:-false}" = true ]; } && [ -z "${PERSIST_SRX_FUSE_PROBE:-}" ]; then
+  if safe_for_next_stage; then
+    standard_exit=0
+    python3 .github/tests/run-android-contracts.py --output "$SRT_ARTIFACT_DIR" --profile standard || standard_exit=$?
+  else standard_exit=125; fi
+fi
+printf 'native=%s\nnumbered=%s\nextended=%s\nstandard=%s\n' "$native_exit" "$scenario_exit" "$extended_exit" "$standard_exit" > "$SRT_ARTIFACT_DIR/device-stages.txt"
+printf 'page_size_gate=%s\n' "$pages_exit" >> "$SRT_ARTIFACT_DIR/device-stages.txt"
+for code in "$native_exit" "$scenario_exit" "$extended_exit" "$standard_exit" "$pages_exit"; do
+  case "$code" in 0|not_scheduled) ;; *) exit "$code";; esac
+done
+python3 .github/scripts/scenario_receipt.py --log "$SRT_ARTIFACT_DIR/scenarios.log" \
+  --artifact "build/test-flow/assets/storage.redirect.x-v${VERSION}-${MODULE_ABI}.zip" \
+  --output "$SRT_ARTIFACT_DIR/scenarios.json" --scope "${SRT_SCENARIOS:-all}" \
+  --platform "${ANDROID_API_LEVEL:?}-${AVD_PAGE_SIZE:-4k}" --page-bytes "$(adb_bounded shell getconf PAGE_SIZE | tr -d '\r')" --commit "${GITHUB_SHA:-$(git rev-parse HEAD)}" \
+  --run "${GITHUB_RUN_ID:-local}" --attempt "${GITHUB_RUN_ATTEMPT:-1}"

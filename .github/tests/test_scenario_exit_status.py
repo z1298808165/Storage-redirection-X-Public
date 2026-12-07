@@ -298,7 +298,7 @@ function Invoke-Su {}
     def test_powershell_basic_failure_preserves_result_and_respects_fail_fast(self):
         source = (ROOT / ".github/tests/run-storage-redirect-scenarios.ps1").read_text(encoding="utf-8")
         report = source[source.index("function Add-ScenarioFailure {") : source.index("function Invoke-ScenarioChecks {")]
-        entry = source[source.index("    if (-not $SkipBasicAll) {") : source.index("    foreach ($scenario in $scenarios) {")]
+        entry = source[source.index("function Get-RunPlan {") : source.index("\n$script:ExitCode = 0", source.index("function Get-RunPlan {"))]
         for fails in (False, True):
             for fail_fast in (False, True):
                 with self.subTest(fails=fails, fail_fast=fail_fast), tempfile.TemporaryDirectory() as directory:
@@ -306,7 +306,7 @@ function Invoke-Su {}
                     script += "$script:FailFast=" + ("$true" if fail_fast else "$false") + "\n"
                     script += "function Stop-AppAndWaitFuseCleanup { throw 'injected cleanup failure' }\nfunction Get-ScenarioList { @(1..42) }\n"
                     script += "function Invoke-BasicAll { " + ("throw 'injected basic failure'" if fails else "Write-Host 'PASS [basic]' ") + " }\n"
-                    script += report + entry + '\nWrite-Host "SCENARIO_COUNT=$(@($scenarios).Count)"\nWrite-Host "SUMMARY_COUNT=$($script:Summary.Count)"\n'
+                    script += report + entry + '\n$Scenarios=@(); $env:SRT_SCENARIOS="all"; $scenarios=@(Get-RunPlan)\nWrite-Host "SCENARIO_COUNT=$(@($scenarios).Count)"\nWrite-Host "SUMMARY_COUNT=$($script:Summary.Count)"\n'
                     path = Path(directory) / "basic.ps1"
                     path.write_text(script, encoding="utf-8")
                     result = subprocess.run([PWSH, "-NoProfile", "-File", str(path)], text=True, encoding="utf-8", capture_output=True, timeout=20)
@@ -546,7 +546,7 @@ if(!$ok){exit 1}
                     self.assertEqual(case == "ok", "disabled_profile_view_ok" in p.stdout)
 
     def test_first_failure_preserves_artifacts_and_stops(self):
-        loop = FLOW[FLOW.index("failure_artifacts_captured=0\n") : FLOW.index('if [ "${SRT_SKIP_FINAL_CLEANUP', FLOW.index("failure_artifacts_captured=0\n"))]
+        loop = FLOW[FLOW.index("failure_artifacts_captured=0\n") : FLOW.rindex('if [ "$fail" -ne 0 ]')]
         stub = """
 scenarios=(1 2)
 SRT_SCENARIO_TIMEOUT_SECONDS=300

@@ -13,23 +13,12 @@ import unittest
 from pathlib import Path
 
 
+from source_readers import read_daemon_mount_module
+
 ROOT = Path(__file__).resolve().parents[2]
 
 def read(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
-
-
-def read_daemon_mount_module() -> str:
-    """读取 `src/daemon_mount*.rs` 的合并内容（主文件在前，诊断与回收模块在后）。
-
-    诊断取证与子进程回收已拆到独立模块，守卫需要看到合并后的内容，
-    否则按函数名截取片段时会因文件边界而失败。
-    """
-    files = sorted((ROOT / "src").glob("daemon_mount*.rs"))
-    ordered = [p for p in files if p.name == "daemon_mount.rs"] + [
-        p for p in files if p.name != "daemon_mount.rs"
-    ]
-    return "".join(path.read_text(encoding="utf-8") for path in ordered)
 
 
 def function_body(source: str, signature: str) -> str:

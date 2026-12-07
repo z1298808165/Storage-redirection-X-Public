@@ -14,7 +14,7 @@ class ChangeComponentTest(unittest.TestCase):
     def test_restore_resources_have_two_consumers(self):
         for paths in (["assets/zygisk_module/restore/srx-restore.sh"], ["assets/zygisk_module/restore/new.sh", "docs/old.md"]):
             self.assertEqual("both", RESOLVE.resolve_scope(paths))
-            self.assertEqual({"validate_app":"true","validate_flow":"true"}, RESOLVE.validation_outputs(paths, "both"))
+            self.assertEqual({"validate_app":"true","validate_flow":"true","device_smoke":"false"}, RESOLVE.validation_outputs(paths, "both"))
 
     def test_app_paths(self) -> None:
         for path in (
@@ -95,7 +95,7 @@ class TrailerTest(unittest.TestCase):
         for path, expected in (
             ("tests/native-unit/cursor_dir_snapshot.rs", ("none", "false", "true")),
             ("tests/storage-redirect-test/app/src/androidTest/Preview.kt", ("none", "false", "true")),
-            ("app/src/androidTest/ExportTest.kt", ("none", "true", "false")),
+            ("app/src/androidTest/ExportTest.kt", ("none", "true", "true")),
             ("patches/aosp/provider.patch", ("none", "false", "false")),
             (".github/scripts/package_module.sh", ("module", "false", "true")),
             ("java_src/org/srx/hook/Hooker.java", ("module", "true", "true")),

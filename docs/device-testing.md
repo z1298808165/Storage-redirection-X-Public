@@ -1,6 +1,8 @@
 # 设备侧测试说明
 **重要：设备侧排障时请在管理 App 的设置页打开“详细日志”。**
 
+CI 和发布流程保留 API 35、36、37.0 的 4 KiB 分片，另设 API 37.2 的 16 KiB 定向分片。资产名称、镜像清单、启动后的 `getconf PAGE_SIZE` 和最终回执必须一致。16 KiB 分片执行场景 1、2，分别验证真实与私有文件落点；同时核对活动模块和管理 APK 摘要、冷启动、`pageSizeCompat=0`、无兼容性告警及 SAF 授权。发布时还核验同一次构建的发布 APK，而非只看 debug 测试结果。不得用旧回执、系统弹窗确认或另一种页大小的结果代替。
+
 CI Build 和正式 Release 都会产出单个模块 zip：`storage.redirect.x-v<version>.zip`。默认保留文件监视记录和概览页轻量运行时生效计数；打开“详细日志”后，会立即启用 Rust、Java 和诊断采集日志，关闭后立即停止相关记录。
 
 设备侧回归测试流已经集成在本仓库内，测试 APP 源码位于 `tests/storage-redirect-test/`，场景脚本位于 `.github/tests/`。测试 APP 来自 `https://github.com/z1298808165/StorageRedirectTest`，合入本仓库后随核心代码一起审查、构建和运行，不再在 CI 或推送流程里动态拉取外部测试项目。
@@ -51,7 +53,7 @@ MediaProvider 的 hook 就绪记录按 PID 分开保存，并同时核对 boot i
 
 存储故障现场 `storage-bad-state-*.txt` 在其他存储探针之前采集 MediaProvider 原生线程栈，单个进程最多等待 6 秒；采集失败仍继续保留其他诊断。CI 与 Release 的 Android 15/16 测试工件包含这份现场。
 
-公开仓库 PR、CI Build 和 Release workflow 会强制执行测试流门禁。CI/Release 会先构建一次 x86_64 测试模块 zip 和测试 APK，再把 Android 15/16/17 模拟器组成并行矩阵运行，每个 Android 版本各自执行完整 scenario 1-45。Android 17（API 37.0）已经并入同一测试矩阵，不再是独立 job；`Test-flow required gate` 统一校验三个平台，任一失败都会拦住 CI 资产发布与正式 Release。CI/Release 只有在全部测试流场景通过后才会继续发布 CI 资产、更新 `update.json` 或创建正式 Release。测试流失败时保留 GitHub Actions 失败记录、日志和已上传的排障 artifact，由后续提交修复。
+公开仓库 PR、CI Build 和 Release 共用测试流。全量模式先构建一次 x86_64 模块和测试 APK，再按页大小在各 Android 版本执行对应场景。发布前由 test-flow-required 核对所有计划分片的回执。
 
 完整设备侧通过标准是：
 
@@ -60,7 +62,7 @@ MediaProvider 的 hook 就绪记录按 PID 分开保存，并同时核对 boot i
 - 当前模块跑完 scenario 1-45。场景脚本不按 FUSE 支持能力跳过场景，后端按各场景配置选择，实际后端由运行时日志和 mountinfo 记录。
 - 脚本最后输出 `ALL_SCENARIOS_PASSED`。
 - PowerShell 入口在应用停止后确认进程退出及旧独占 FUSE 子进程回收；死进程的状态账本由 daemon 按五分钟节流异步清理，不以账本文件立即消失作为退出判据。
-- 本地完整回归退出前执行白名单清理，恢复原全局配置和测试 APP 配置，并重启 MediaProvider；CI/Release 使用临时模拟器，设置 `SRT_SKIP_FINAL_CLEANUP=1` 跳过最终清理。重启按进程名解析 pid 后逐个终止，不按命令行匹配（后者会命中执行该命令的 shell 自身，收尾步骤固定以 `exit=143` 失败，2026-11-29 实测）；清理任一步非零都会输出 `FAIL [cleanup]` 并让整轮返回非零。
+- 本地完整回归退出前执行白名单清理，恢复原全局配置、测试 APP 配置和一次性设备权限快照，并按平台条件处理 MediaProvider；CI/Release 使用临时模拟器并设置 SRT_SKIP_FINAL_CLEANUP=0，清理任一步非零都会输出 FAIL [cleanup] 并让整轮返回非零。
 
 场景 40 分别验证 shell 执行者、应用经 MediaProvider 中转的来源，以及 shell 不套用应用沙盒规则。场景 42 以未重定向的链接操作作对照，再比较各路由的链接结果；平台原生拒绝不等同于模块失败。未开启 fail-fast 时，组合场景会保留失败并继续执行其他独立子项；冻结 daemon 的探测在退出时执行恢复。
 
@@ -69,6 +71,8 @@ PowerShell 的测试应用活动启动命令设置 90 秒超时。准备阶段�
 本项目不使用参考实现中的 `/dev/srx_config` 共享挂载作为模块加载信号。配置目录固定为 `/data/adb/modules/storage.redirect.x/config`，运行期通过 inotify 和指纹轮询热更新；安装阶段只验证模块目录未禁用、关键文件存在、当前 boot 的 `.boot_ok` 或 `logs/boot_<boot_id>.marker` 已写入，以及 `srx_daemon` 正在运行。具体重定向、挂载和配置热更新是否生效由后续场景，尤其是 scenario 29，进行端到端验证。
 
 ## 本地完整验证
+
+先设置 `ANDROID_SERIAL`，并确认测试设备专供本轮使用。独占 AvdLite 副本设置 `SRT_DISPOSABLE_DEVICE=1`；已经手动准备权限的专用测试设备可设置 `SRT_DEDICATED_DEVICE=1`，不自动提升权限。未确认设备用途的入口会在改动设备前退出。不要把这些标记用于正在日常使用的设备。后台启动成功只表示已派发，结果以本次退出回执和完整终态为准。
 
 默认面向 arm64 真机或 arm64 模拟器：
 
@@ -116,7 +120,7 @@ adb -s $Serial shell "su -c 'cat /data/adb/modules/storage.redirect.x/module.pro
 adb -s $Serial install -r tests\storage-redirect-test\app\build\outputs\apk\debug\storageRedirectTestApp-debug.apk
 ```
 
-两个场景入口在获取设备锁后，首先通过 `grant-storage-test-permissions.sh` 准备测试 APP 权限：按 Android 版本授予 APK 已声明的存储读写、照片、视频、音频、选定照片和通知权限，Android 17 还处理本地网络权限；同时允许媒体读写、所有文件访问和媒体管理 AppOps，覆盖应用与 UID 两层。
+两个场景入口在获取设备锁后，先按 Android 版本核对测试 APP 的运行时权限和包／UID 两层 AppOps。默认只检查，不给共享设备提权。独占、可丢弃的模拟器才可设置 `SRT_DISPOSABLE_DEVICE=1` 允许授予测试权限；CI 自建的 AvdLite 使用此模式，物理设备不接受该模式。
 
 脚本回读权限及 AppOps 状态；授权失败时在修改测试配置和运行场景前终止，并释放设备锁。系统特权权限不通过 `pm grant` 补入。PowerShell 下载服务会验证 Python 解释器可运行且版本至少为 3.7，避免误用未安装解释器的 Windows 应用执行别名。
 
@@ -154,7 +158,7 @@ Windows PowerShell 也可以运行同等语义的脚本：
 .\.github\tests\run-storage-redirect-scenarios.ps1 -Serial $Serial
 ```
 
-脚本会写入不同 SRX 配置、启动测试 APP、隔离每个服务用例、清理结果目录，并在失败时抓取模块日志和相关 logcat。默认脚本结束时会按白名单清理测试 APP 结果目录、`srt_file_tests`、场景固定目录、随机 `srt_*` 媒体文件、固定测试媒体文件以及 MediaProvider 可能留下的 `.pending-<数字>-srt_*` / `.trashed-<数字>-srt_*` 临时名和同名冲突 ` (数字)` 后缀；不会递归删除整个公共媒体目录。CI/Release 的临时模拟器会跳过最终清理，本地手动运行默认仍保留最终清理，便于同一设备反复执行。
+脚本会写入不同 SRX 配置、启动测试 APP、隔离每个服务用例、清理结果目录，并在失败时抓取模块日志和相关 logcat。默认脚本结束时会按白名单清理测试 APP 结果目录、`srt_file_tests`、场景固定目录、随机 `srt_*` 媒体文件、固定测试媒体文件以及 MediaProvider 可能留下的 `.pending-<数字>-srt_*` / `.trashed-<数字>-srt_*` 临时名和同名冲突 ` (数字)` 后缀；不会递归删除整个公共媒体目录。CI、Release 和本地默认都执行最终清理。只有本轮清理已确认，才可继续在同一设备执行后续阶段。
 
 如果只想跳过 `basic/all`，只跑场景脚本：
 
@@ -183,7 +187,7 @@ Remove-Item Env:SRT_SCENARIOS
 | `-FreshAppPerCase` / `SRT_FRESH_APP_PER_CASE=1` | 每个服务用例前都冷启动测试 APP，这是默认行为，用于避免跨用例进程状态污染。需要调试复用进程时可设 `SRT_FRESH_APP_PER_CASE=0`；scenario 29 会临时保持同一进程以验证配置热更新。 |
 | `SRT_FAIL_FAST=1` | 某个场景失败后立即停止当前 Android 测试 job。CI/Release 默认开启，便于尽快暴露首个失败点。 |
 | `SRT_SCENARIO_TIMEOUT_SECONDS=300` | 设置单个场景超时秒数。CI/Release 默认 300 秒，本地默认 600 秒。 |
-| `SRT_SKIP_FINAL_CLEANUP=1` | 跳过脚本退出前的最终白名单清理。仅用于 CI/Release 临时模拟器；本地复用设备时通常不要开启。 |
+| `SRT_SKIP_FINAL_CLEANUP=1` | 跳过 Bash 运行器的最终白名单清理，不生成可复用回执。仅在测试后直接丢弃设备时使用；CI 和 Release 设为 `0`。 |
 | `SRT_FILE_MONITOR_ENABLED=1` | 调试非监控场景时也开启全局文件监控；正式回归通常保持默认。 |
 | `SRT_STEP_TIMING=1` | 按阶段（`transition` / `fixtures` / `restart` / `case` / `finalize`）打印每个场景的耗时毫秒数，只用于定位时间花在哪里，不改变任何判据与等待逻辑。仅 PowerShell 入口支持。 |
 | `SRT_RESULT_POLL_MS`、`SRT_APP_LAUNCH_SETTLE_MS`、`SRT_SERVICE_CASE_SETTLE_MS`、`SRT_MOUNT_CONFIRM_TIMEOUT_MS` | 调整结果轮询、启动缓冲、用例间缓冲和等待 mount 日志的时间。 |
@@ -242,11 +246,17 @@ SRT_SCENARIOS=24 bash .github/tests/run-storage-redirect-scenarios.sh
 - 一次验证只选一种入口，禁止「带标记推送 + 手动派发」同时进行；出现两轮 run 时先确认事件来源，不要用取消第二轮掩盖范围错误。
 - 窄场景验证不产生可发布资产（`publish_ci=false`），不能作为发布门禁通过的依据；合并或发布前必须有一次全量 1-45 通过记录。
 
-CI/Release 在 Android 15/16/17 x86_64 模拟器上各自执行完整场景 1-45，无版本级排除项；任一版本失败即取消其余版本，单个版本内按场景顺序快速失败。测试流全部通过后才发布资产。
+4 KiB 分片在 Android 15/16/17 执行编号场景 1-45，16 KiB 分片执行场景 1、2 并验证管理器页大小；普通全量还执行基础套件以及 `android-contracts.json` 中不需要额外设备准备的仪器用例。窄跑和探针不冒充全量。纯管理端设备验证运行 Android 15 和 16 KiB 烟测；每个实际设备分片上传绑定提交、运行、构件摘要和场景编号的终态回执，门禁核对预期分片。仪器用例同时校验 AndroidJUnitRunner 返回的具体方法及其终态。
+
+手动派发可勾选 `device_audit` 在独占 Android 15 追加有准备条件的测试，不发布。这条链创建单独用户，运行按用户的清单和配置编辑、原生／受限媒体权限、映射预览、实际系统选择器、跨进程 WAL、包生命周期及恢复检查。共享 FUSE 的隔离用户和 namespace bind 分开运行。机器不满足前提、没有预期挂载、用例意外跳过或清理失败时，不能签发成功回执。不要在真实用户设备上运行故障或升级审计。
+
+单独验证覆盖升级时，使用测试结束后可丢弃的独立 KernelSU AvdLite 副本，先安装候选构件和测试 APK；运行 `.github/tests/run-module-upgrade-test.py --disposable --discard-guest-after-uninstall --serial <serial> --previous <旧版ZIP> --previous-sha256 <旧版摘要> --candidate <候选ZIP> --candidate-sha256 <候选摘要> --output <新目录>`。脚本不下载旧版。它先在隔离暂存目录检查备份和还原失败后的文件，再由候选 ZIP 分别生成两份只在对应复制步骤报错的测试 ZIP。两次 KernelSU 安装都必须返回预期错误；还要确认没有待激活模块、重启仍加载旧版并保留配置。最后使用未修改的候选 ZIP 验证升级、禁用和重新启用，并实际卸载模块、检查应用写入回到系统存储。卸载会删除模块配置和统计数据；不要在需要保留的设备上运行。
+
+定向复核不需要运行全部编号场景。在已校验模块、APK 和序列号的专用模拟器上，可向 `.github/tests/run-android-contracts.py --profile standard --output <新目录>` 重复传入 `--method 类名#方法名`，或向 `.github/tests/run-disposable-audit.py` 重复传入 `--step` 选择扩展阶段。定向结果不代替发布回执。清单与编辑器测试要求管理应用自身取得 root；宿主 ADB 能取得 root 不代表应用已经获准。Windows 分离子进程继承父进程选择的 ADB 服务端和设备，不应通过重启共享服务端恢复测试。
 
 CI/Release 统一由 KernelSU-AVD 打 ramdisk 补丁，使用 ksud 依次安装 Zygisk Next 与 SRX，root shell 走 `su 0 sh -c`（`ADB_ROOT_MODE=su0`）。Zygisk Next 与 KernelSU 在恢复缓存前查询 GitHub 最新稳定版，按版本和上游 SHA-256 选择缓存；缓存和下载文件均校验摘要与归档内容，校验通过后才交给安装器。
 
-Android Emulator 在恢复缓存前查询 Google 稳定渠道 revision，安装后核对 `source.properties`。系统镜像使用 [PuerNya/AvdLite 的 images release](https://github.com/PuerNya/AvdLite/releases/tag/images) 中 API 35、36、37.0 的 `AvdLiteWithoutKsu` 4K ZIP；每轮先查询资产 SHA-256，再选择缓存，资产被替换时自动使用新缓存键。导入前核对 API、架构、4K 页大小和上游启动报告，资产内导入器验证文件摘要并创建独立 AVD；开机后再次要求 `PAGE_SIZE=4096`。CI/Release 共用本仓库启动器，避免 SDK 安装步骤覆盖 AvdLite。只缓存原始 ZIP，不缓存打过 KernelSU 补丁的镜像或 AVD 数据。版本查询或校验失败时停止准备，不回退到旧版。项目依赖、Rust/Gradle 与 NDK/libcxx 仍使用仓库锁定版本。
+Android Emulator 在恢复缓存前查询 Google 稳定渠道 revision，安装后核对 `source.properties`。系统镜像使用 [PuerNya/AvdLite 的 images release](https://github.com/PuerNya/AvdLite/releases/tag/images) 中与分片匹配的 `AvdLiteWithoutKsu` ZIP（35、36、37.0 为 4 KiB，37.2 为 16 KiB）；每轮先查询资产 SHA-256，再选择缓存，资产被替换时自动使用新缓存键。导入前核对 API、架构、预期页大小和上游启动报告，资产内导入器验证文件摘要并创建独立 AVD；开机后再次核对 `PAGE_SIZE` 是该分片要求的 `4096` 或 `16384`。CI/Release 共用本仓库启动器，避免 SDK 安装步骤覆盖 AvdLite。只缓存原始 ZIP，不缓存打过 KernelSU 补丁的镜像或 AVD 数据。版本查询或校验失败时停止准备，不回退到旧版。项目依赖、Rust/Gradle 与 NDK/libcxx 仍使用仓库锁定版本。
 
 Android 17（API 37.0）有三处执行环境差异：
 
@@ -342,10 +352,9 @@ python .github/tests/run-storage-view-recovery.py --serial emulator-5554 --fixtu
 
 每个用户的解锁和存储就绪预算为 900 秒，存储授权与 AppOps 校验预算为 180 秒。启动测试服务后先记录同一进程的挂载，再验证基线写入；恢复观察预算默认 360 秒。输出目录保留原始 mountinfo、账本、应用结果和文件落点。单次写入成功只能证明该次 I/O 成功，不能替代挂载恢复证据。
 
-## 无法自动化的用例：SAF 保存来源
+## SAF 保存来源的人工复核
 
-系统文件选择器的保存动作必须人工确认，没有可编程入口，所以「保存的文件是否被正确
-归因到发起应用」不进自动场景，按下面步骤人工验证：
+专属模拟器的 `picker` 扩展阶段分别检查取消、仅选择、写入及失效 URI。它使用系统选择器的无障碍控件，不把「已发出点击」当成「已收到选择结果」。需要核对实际设备的选择器和来源记录时，可按下面步骤人工验证：
 
 1. 打开管理器 → 设置 → 备份 → 选择目录 → 点 `SAVE`；
 2. 用 adb 读最近三条来源记录：

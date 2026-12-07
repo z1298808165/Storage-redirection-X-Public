@@ -9,11 +9,11 @@ import tempfile
 import zipfile
 
 
-def validate_bundle(archive: zipfile.ZipFile, api: str) -> None:
+def validate_bundle(archive: zipfile.ZipFile, api: str, page: str) -> None:
     manifest = json.loads(archive.read("manifest.json"))
     image = manifest["image"]
-    if manifest["ksu"] is not None or image["api"] != api or image["page_size"] != "4k" or image["abi"] != "x86_64":
-        raise ValueError("expected a matching AvdLite x86_64 4K image without KernelSU")
+    if page not in ("4k", "16k") or manifest["ksu"] is not None or image["api"] != api or image["page_size"] != page or image["abi"] != "x86_64":
+        raise ValueError(f"expected AvdLite x86_64 API {api} {page} without KernelSU")
     if json.loads(archive.read("verification.json")).get("status") != "passed":
         raise ValueError("AvdLite image has no passed boot verification")
     for name in archive.namelist():
@@ -26,7 +26,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="avdlite-", dir=os.environ["RUNNER_TEMP"]) as directory:
         bundle = Path(directory)
         with zipfile.ZipFile(os.environ["AVDLITE_CACHE_ZIP"]) as archive:
-            validate_bundle(archive, os.environ["ANDROID_API_LEVEL"])
+            validate_bundle(archive, os.environ["ANDROID_API_LEVEL"], os.environ["AVD_PAGE_SIZE"])
             archive.extractall(bundle)
         avd_home = Path.home() / ".android/avd"
         avd_home.mkdir(parents=True, exist_ok=True)

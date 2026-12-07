@@ -117,16 +117,14 @@ def is_zero_ref(ref: str) -> bool:
 
 def changed_paths(base: str, head: str) -> list[str]:
     if base and not is_zero_ref(base):
-        args = ["diff", "--name-only", f"{base}..{head}"]
+        args = ["diff", "--no-renames", "--name-only", "-z", f"{base}..{head}"]
     else:
         # 没有基线（首次运行）时只能看单个提交，宁可判成 both。
-        args = ["show", "--format=", "--name-only", head]
+        args = ["show", "--format=", "--no-renames", "--name-only", "-z", head]
     result = subprocess.run(
-        ["git", *args], check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        ["git", *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
-    if result.returncode != 0:
-        return ["__scope_resolution_failed__"]
-    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
 
 
 def commit_message(ref: str) -> str:
@@ -152,9 +150,20 @@ def validation_outputs(paths: list[str], release_scope: str) -> dict[str, str]:
     changed = resolve_scope(paths)
     app = changed in ("app", "both") or release_scope in ("app", "both")
     module = changed in ("module", "both") or release_scope in ("module", "both")
-    app_tests = any(path.startswith(("app/src/test/", "app/src/androidTest/", "java_src/")) for path in paths)
-    flow_tests = any(path.startswith(("tests/", ".github/tests/", ".github/scripts/build_test_flow", ".github/scripts/build_native_tests")) for path in paths)
-    return {"validate_app": str(app or app_tests).lower(), "validate_flow": str(module or flow_tests).lower()}
+    app_tests = any(path.startswith(("app/src/test/", "app/src/androidTest/", "java_src/", "docs/config-fixtures/")) for path in paths)
+    flow_files = {
+        ".github/scripts/run_avdlite.sh", ".github/scripts/import_avdlite.py",
+        ".github/scripts/android_sdk_revision.py", ".github/scripts/parse_scenario_scope.py",
+        ".github/scripts/resolve_release_scope.py", ".github/scripts/resolve_test_release.py",
+        ".github/scripts/scenario_receipt.py", ".github/scripts/check_device_receipts.py",
+        ".github/scripts/check_page_layout.py",
+        ".github/workflows/ci.yml", ".github/workflows/release.yml",
+        "scripts/verify-test-flow.sh", "scripts/verify-test-flow.ps1",
+    }
+    flow_tests = any(path in flow_files or path.startswith(("tests/", ".github/tests/", ".github/actions/", ".github/scripts/build_test_flow", ".github/scripts/build_native_tests")) for path in paths)
+    manager_device = app or any(path.startswith("app/src/androidTest/") for path in paths)
+    return {"validate_app": str(app or app_tests).lower(), "validate_flow": str(module or flow_tests or manager_device).lower(),
+            "device_smoke": str(manager_device and not (module or flow_tests)).lower()}
 
 
 def main() -> None:

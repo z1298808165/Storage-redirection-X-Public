@@ -42,7 +42,7 @@ dmesg() { echo avc_denial >&2; return 1; }
 app=me.fakerqu.test.storageredirect
 cmd() {
   if [ "$*" = "package list packages --user 0 -U $app" ]; then
-    printf 'package:%s uid:10192\\n' "$app"
+    printf 'package:%s.test uid:10222\\npackage:%s uid:10192\\n' "$app" "$app"
   else
     printf 'package:%s uid:10192,1010192\\n' "$app"
   fi
@@ -60,27 +60,30 @@ cmd() {
         source = (ROOT / ".github/tests/run-zn-runtime-fixture.sh").read_text(encoding="utf-8")
         start = source.index("wait_for_media_provider() {")
         function = source[start:source.index("\n}", start) + 2]
-        for attempts, query_fails, expected in (
-            (1, False, 0),
-            (3, False, 0),
-            (3, True, 0),
-            (10000, False, 124),
+        for attempts, query_fails, reply, status, expected in (
+            (1, False, "No result found.", 0, 0),
+            (3, False, "No result found.", 0, 0),
+            (3, True, "No result found.", 0, 0),
+            (10000, False, "No result found.", 0, 124),
+            (1, False, "No result found.", 1, 124),
+            (1, False, "No result found", 0, 124),
         ):
             with self.subTest(attempts=attempts, query_fails=query_fails), tempfile.TemporaryDirectory() as directory:
                 scratch = Path(directory)
                 scripts = {
                     "timeout": (
                         "#!/bin/sh\nshift\n"
-                        f'exec "{shutil.which("timeout")}" 0.3 "$@"\n'
+                        f'exec "{shutil.which("timeout")}" 1 "$@"\n'
                     ),
                     "sleep": '#!/bin/sh\nexec /bin/sleep 0.01\n',
                     "content": """#!/bin/sh
-test "$1" = query && test "$2" = --uri && test "$3" = content://media/external_primary/file || exit 2
+test "$#" -eq 7 && test "$1 $2 $3 $4 $5 $6 $7" = "query --uri content://media/external_primary/file --projection _id --where _id=-1" || exit 2
 count=$(cat "$SRX_READY_COUNT")
 count=$((count + 1))
 printf '%s' "$count" > "$SRX_READY_COUNT.tmp" && mv "$SRX_READY_COUNT.tmp" "$SRX_READY_COUNT"
 if test "$count" -ge "$SRX_READY_ATTEMPTS"; then
-  printf '%s\n' 'No result found'
+  printf '%s\n' "$SRX_READY_REPLY"
+  exit "$SRX_READY_STATUS"
 else
   printf '%s\n' 'IllegalArgumentException: provider is starting'
   test "$SRX_READY_QUERY_FAILS" = 0
@@ -97,6 +100,7 @@ fi
                     os.environ,
                     PATH=f"{scratch}{os.pathsep}{os.environ['PATH']}",
                     SRX_READY_COUNT=str(counter),
+                    SRX_READY_REPLY=reply, SRX_READY_STATUS=str(status),
                     SRX_READY_ATTEMPTS=str(attempts),
                     SRX_READY_QUERY_FAILS=str(int(query_fails)),
                 )
@@ -113,7 +117,8 @@ fi
                     self.assertEqual(count, attempts)
                 else:
                     self.assertGreater(count, 0)
-                    self.assertLess(count, attempts)
+                    if attempts > 1:
+                        self.assertLess(count, attempts)
 
 
 if __name__ == "__main__":

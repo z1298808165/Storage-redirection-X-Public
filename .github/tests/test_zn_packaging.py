@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
+from test_page_layout import elf
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,9 +16,9 @@ class ZnPackagingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             scratch = Path(scratch)
             binary = scratch / "binary"
-            binary.write_bytes(b"fixture")
             for abi in ("arm64-v8a", "x86_64"):
                 with self.subTest(abi=abi):
+                    binary.write_bytes(elf(183 if abi == "arm64-v8a" else 62))
                     archive = scratch / f"{abi}.zip"
                     subprocess.run(
                         ["bash", ".github/scripts/package_module.sh", "2.3.0-ci.8", "23008",

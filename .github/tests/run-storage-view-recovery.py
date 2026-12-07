@@ -3,9 +3,11 @@
 import argparse
 import base64
 import json
+import os
 import re
 import shlex
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -43,6 +45,25 @@ def top(text: str, target: str) -> dict | None:
 def stable(before: dict, after: dict) -> bool:
     host_before, host_after = fields(before["host"]), fields(after["host"])
     return all(before[key] == after[key] for key in ("pid", "start", "namespace", "uid", "config", "global")) and all(host_before.get(key) == host_after.get(key) for key in ("pid", "start_ticks", "dev"))
+
+
+def active_redirect_view(state, user):
+    ledger = fields(state["ledger"])
+    if (ledger.get("package") != APP or ledger.get("target_pid") != state["pid"]
+            or ledger.get("target_start_time") != state["start"]
+            or ledger.get("namespace", "").split(":")[-1] != state["namespace"].removeprefix("mnt:[").removesuffix("]")
+            or int(state["uid"]) // 100000 != user):
+        return False
+    host_dev = fields(state["host"]).get("dev")
+    for target in ("/storage/emulated", f"/storage/emulated/{user}"):
+        layer = top(state["mountinfo"], target)
+        if not layer or f"mount={layer['id']}\t{layer['dev']}\t{layer['source']}\t{target}" not in state["ledger"].splitlines():
+            continue
+        if target == "/storage/emulated" and layer["dev"] == host_dev and layer["source"] == "/dev/fuse":
+            return True
+        if target.endswith(f"/{user}") and layer["root"].endswith(f"/{user}/Android/data/{APP}/sdcard"):
+            return True
+    return False
 
 
 def validate_isolation(before: dict, after: dict) -> None:
@@ -116,7 +137,7 @@ def validate_namespace(before: dict, fault: dict, after: dict, user: int, mode: 
 
 def validate_io(record: dict, metadata: str | None = None) -> None:
     validate_app_result(record["raw"], "file_write")
-    if record["private"] != record["payload"] or record["real"] != "__absent__" or not record["metadata"]:
+    if record["private"] != record["payload"] or record["real"] is not None or not record["metadata"]:
         raise AssertionError("应用结果与实际文件落点不一致")
     if metadata is not None and record["metadata"] != metadata:
         raise AssertionError("恢复后文件元数据与健康对照不同")
@@ -124,7 +145,7 @@ def validate_io(record: dict, metadata: str | None = None) -> None:
 
 def validate_unredirected_io(record: dict) -> None:
     validate_app_result(record["raw"], "file_write")
-    if record["real"] != record["payload"] or record["private"] != "__absent__":
+    if record["real"] != record["payload"] or record["private"] is not None:
         raise AssertionError("关闭重定向后的写入未仅落到真实存储")
 
 
@@ -216,6 +237,7 @@ class Device:
         self.serial, self.output = serial, output
         self.remote = "/data/local/tmp/srx-issue18-" + uuid.uuid4().hex
         self.owned_files = []
+        self.permission_saves = []
         self._root_shell = None
 
     def adb(self, *args: str, timeout: int = 45) -> str:
@@ -237,11 +259,36 @@ class Device:
         return self.su(f"if test -f {shlex.quote(path)}; then cat {shlex.quote(path)}; else printf __absent__; fi")
 
     def write(self, path: str, content: str) -> None:
-        if content == "__absent__":
-            self.su("rm -f " + shlex.quote(path))
-            return
         encoded = base64.b64encode(content.encode()).decode()
-        self.su(f"printf %s {encoded} | base64 -d > {shlex.quote(path)}.issue18.tmp && chmod 644 {shlex.quote(path)}.issue18.tmp && mv {shlex.quote(path)}.issue18.tmp {shlex.quote(path)}")
+        self.put_config(path, encoded, "644", "0:0")
+
+    def config_snapshot(self, path: str) -> dict:
+        name = shlex.quote(path)
+        reply = self.su(f'f={name}; test -x "${{f%/*}}" && test ! -L "$f" || exit 1; '
+                        'if test ! -e "$f"; then echo absent; else test -f "$f" && '
+                        'stat -c "%a %u:%g" "$f" && base64 "$f"; fi')
+        if reply == "absent\n":
+            return {"exists": False}
+        header, separator, payload = reply.partition("\n")
+        if not separator or not re.fullmatch(r"[0-7]{1,4} \d+:\d+", header):
+            raise ValueError("配置快照元数据无效")
+        mode, owner = header.split()
+        data = base64.b64decode("".join(payload.splitlines()), validate=True)
+        return {"exists": True, "mode": mode, "owner": owner, "base64": base64.b64encode(data).decode()}
+
+    def put_config(self, path: str, encoded: str, mode: str, owner: str) -> None:
+        self.su(f'f={shlex.quote(path)}; t=$(mktemp "$f.XXXXXXXX") || exit 1; '
+                'trap \'rm -f "$t"\' EXIT; '
+                f'printf %s {shlex.quote(encoded)} | base64 -d > "$t" && '
+                f'chown {shlex.quote(owner)} "$t" && chmod {shlex.quote(mode)} "$t" && mv "$t" "$f"')
+
+    def restore_config(self, path: str, saved: dict) -> None:
+        if saved["exists"]:
+            self.put_config(path, saved["base64"], saved["mode"], saved["owner"])
+        else:
+            self.su(f"rm -f {shlex.quote(path)}")
+        if self.config_snapshot(path) != saved:
+            raise RuntimeError(f"配置回读不一致：{path}")
 
     def snapshot(self, pid: str, name: str, *, user: int | None = None, inject: tuple[str, ...] = ()) -> dict:
         ledger_path = f"{MODULE}/tmp/mount_state/identity/{APP}_{pid}.identity"
@@ -313,7 +360,16 @@ done'''])
         self.owned_files.extend((private, real))
         text = self.app_case(user, name, "file_write", file_path=path, payload=payload, expected_payload=payload)
         metadata = self.su(f"if test -f {shlex.quote(private)}; then stat -c '%u:%g:%a' {shlex.quote(private)}; fi").strip()
-        record = dict(raw=text, payload=payload, private=self.read(private), real=self.read(real), metadata=metadata)
+        def landing(path):
+            quoted = shlex.quote(path)
+            helper = Path(__file__).with_name("check-public-fixtures.sh").read_text(encoding="utf8")
+            reply = self.su(f'test -d /data/media/{user} && test -x /data/media/{user} || exit 1; '
+                            f'if test ! -L {quoted} && test -f {quoted}; then printf "file\\n"; cat {quoted}; '
+                            f'else sh -c {shlex.quote(helper)} sh unexpected_path {quoted} && printf "absent\\n"; fi')
+            if reply == "absent\n": return None
+            if not reply.startswith("file\n"): raise ValueError(f"无效落点回执：{path}")
+            return reply[5:]
+        record = dict(raw=text, payload=payload, private=landing(private), real=landing(real), metadata=metadata)
         self.output.joinpath(name + "-io.json").write_text(json.dumps(record, indent=2), encoding="utf8")
         return record
 
@@ -339,7 +395,7 @@ done'''])
                 raise AssertionError(f"启动应用前用户 {user} 的存储未就绪")
             time.sleep(2)
 
-    def start(self, user: int, namespace_bind: bool = False, system_only: bool = False) -> str:
+    def start(self, user: int, namespace_bind: bool = False, system_only: bool = False, *, any_redirect: bool = False) -> str:
         if namespace_bind and system_only:
             raise ValueError("仅检查系统视图时不能使用 namespace-bind 就绪判据")
         self.adb("shell", f"am force-stop --user {user} {APP}")
@@ -367,6 +423,8 @@ done'''])
                     if system_only:
                         system = top(state["init_mountinfo"], f"/mnt/user/{user}/emulated")
                         ready = current and system and current["dev"] == system["dev"] and current["root"] == "/"
+                    elif any_redirect:
+                        ready = active_redirect_view(state, user)
                     else:
                         ready = current and (current["root"].endswith(f"/{user}/Android/data/{APP}/sdcard") if namespace_bind else current["dev"] == host.get("dev"))
                     if (system_only or state["ledger"] != "__absent__") and ready:
@@ -379,19 +437,42 @@ done'''])
             time.sleep(1)
         raise AssertionError("SRX 视图和账本未就绪")
 
-    def cleanup(self, user: int, original: dict[str, str]) -> None:
+    def save_permissions(self, user, token, package=APP):
+        path = self.output / f"permissions-{token}-{user}-{package}.json"
+        command = [sys.executable, str(Path(__file__).with_name("scenario-permission-state.py"))]
+        options = [str(path), token, "--user", str(user), "--package", package]
+        env = os.environ | {"ANDROID_SERIAL": self.serial, "SRT_DISPOSABLE_DEVICE":"1"}
+        subprocess.run([*command, "save", *options], env=env, check=True)
+        self.permission_saves.append(lambda: subprocess.run([*command, "restore", *options], env=env, check=True))
+
+    def restore_permissions(self):
+        errors = []
+        while self.permission_saves:
+            try: self.permission_saves.pop()()
+            except Exception as error: errors.append(str(error))
+        if errors: raise RuntimeError("; ".join(errors))
+
+    def cleanup(self, user: int, original: dict[str, dict]) -> None:
         actions = [("stop", lambda: self.adb("shell", f"am force-stop --user {user} {APP}"))]
-        actions += [(path, lambda path=path, content=content: self.write(path, content)) for path, content in original.items()]
+        actions += [(path, lambda path=path, content=content: self.restore_config(path, content)) for path, content in original.items()]
         if self.owned_files:
             actions.append(("files", lambda: self.su("rm -f " + shlex.join(self.owned_files))))
         actions.append(("fixture", lambda: self.su("rm -rf " + self.remote)))
-        actions.append(("lock", lambda: self.su(f'test "$(cat {LOCK}/owner)" = {self.remote.rsplit("/", 1)[1]} && rm {LOCK}/owner && rmdir {LOCK}')))
+        actions.append(("permissions", self.restore_permissions))
         failures = []
+        configs_ok = True
         for name, action in actions:
             try:
                 action()
             except Exception as error:
                 failures.append(f"{name}: {error}")
+                if name in original:
+                    configs_ok = False
+        if configs_ok and not failures:
+            try:
+                self.su(f'test "$(cat {LOCK}/owner)" = {self.remote.rsplit("/", 1)[1]} && rm {LOCK}/owner && rmdir {LOCK}')
+            except Exception as error:
+                failures.append(f"lock: {error}")
         if failures:
             raise RuntimeError("清理未完成：" + "; ".join(failures))
 
@@ -496,6 +577,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--user", type=int, default=0)
     parser.add_argument("--isolation-user", type=int)
+    parser.add_argument("--disposable", action="store_true", help="允许在独占模拟器中授予测试权限")
     parser.add_argument("--timeout", type=int, default=360)
     parser.add_argument("--namespace-bind", action="store_true", help="验证无附加规则的 namespace 回退与父入口覆盖")
     args = parser.parse_args()
@@ -513,7 +595,7 @@ def main() -> None:
     original = {}
     reports = []
     try:
-        original = {path: device.read(path) for path in (CONFIG, GLOBAL)}
+        original = {path: device.config_snapshot(path) for path in (CONFIG, GLOBAL)}
         args.output.joinpath("original-config.json").write_text(json.dumps(original, indent=2), encoding="utf8")
         device.adb("shell", "mkdir " + device.remote)
         device.adb("push", str(args.fixture), device.remote + "/fixture")
@@ -523,7 +605,10 @@ def main() -> None:
         users = [args.user] + ([] if args.isolation_user is None else [args.isolation_user])
         for user in users:
             device.prepare_user(user)
-            permissions = device.su(f"sh {device.remote}/permissions.sh {APP} {user}", timeout=180)
+            mode = "disposable" if args.disposable else "check"
+            if args.disposable:
+                device.save_permissions(user, device.remote.rsplit("/", 1)[1])
+            permissions = device.su(f"sh {device.remote}/permissions.sh {APP} {user} {mode}", timeout=180)
             args.output.joinpath(f"permissions-{user}.txt").write_text(permissions, encoding="utf8")
         device.write(GLOBAL, json.dumps(dict(file_monitor_enabled=False, fuse_fix_enabled=True, storage_backend_mode="auto", verbose_logging_enabled=True, auto_enable_redirect_for_new_apps=False)))
         if args.namespace_bind:

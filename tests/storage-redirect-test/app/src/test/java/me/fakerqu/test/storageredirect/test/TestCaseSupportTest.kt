@@ -15,6 +15,25 @@ class TestCaseSupportTest {
   @get:Rule val temporary = TemporaryFolder()
 
   @Test
+  fun binderDenialRequiresExactPathAndReason() {
+    val path = "/storage/emulated/0/Download/SrtMonitorLocked/test.bin"
+    val message = "Unknown exception code: 1 msg $path: Read-only file system"
+    assertTrue(isMediaCreateDenied(RuntimeException(message), path))
+    assertFalse(isMediaCreateDenied(RuntimeException(message), null))
+    assertFalse(isMediaCreateDenied(RuntimeException(message), "$path.other"))
+    assertFalse(isMediaCreateDenied(RuntimeException(message.replace("code: 1", "code: 2")), path))
+    assertFalse(
+        isMediaCreateDenied(
+            RuntimeException(message.replace("Read-only file system", "No such file or directory")),
+            path,
+        )
+    )
+    assertFalse(
+        isMediaCreateDenied(RuntimeException(message, IOException("read failed: EIO")), path)
+    )
+  }
+
+  @Test
   fun emptyDirectoryAndListingFailureAreDistinct() {
     assertEquals(0, temporary.root.listFilesOrFail().size)
     File(temporary.root, "entry").writeText("content")

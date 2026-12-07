@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -56,27 +57,44 @@ Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"fixture")
                         self.assertEqual(name.encode(), (output / target).read_bytes())
 
     def test_failures_preserve_exit_status_and_always_attempt_cleanup(self):
-        for stage, expected in (("none", 0), ("push", 7), ("test", 8), ("cleanup", 1)):
-            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+        source = (ROOT/".github/tests/run-android-test-flow.sh").read_text()
+        start = source.index('if [[ "$(cat "$SRT_ARTIFACT_DIR/native-cleanup.txt"')
+        gate = source[start:source.index("\nfi", start)+3] + '\nexit "$native_exit"'
+        for fault, expected, safe, dispatched in (
+            ("none", 0, True, True), ("first-push", 7, True, False), ("second-push", 7, True, False),
+            ("test", 8, True, True), ("cleanup", 1, False, True), ("no-proof", 1, False, True),
+            ("double", 1, False, True), ("owner-write", 1, False, False),
+            ("root-before-dispatch", 1, True, False), ("save-refused", 1, True, False),
+            ("wrong-boot", 1, False, False), ("reboot", 1, False, True),
+            ("stale-proof", 1, False, True), ("disposable", 0, True, True),
+        ):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                adb = root / "adb"
-                adb.write_text('''#!/bin/sh
-printf '%s\\n' "$*" >> "$SRX_NATIVE_TRACE"
-case "$1 $2" in
-  'shell mktemp') echo /data/local/tmp/srx-native-tests.fixture ;;
-  'push '*) [ "$SRX_NATIVE_FAILURE" != push ] || exit 7 ;;
-  'shell su '*) [ "$SRX_NATIVE_FAILURE" != test ] || exit 8 ;;
-  'shell rm') [ "$SRX_NATIVE_FAILURE" != cleanup ] || exit 9 ;;
-esac
-''')
+                adb = root/"adb"
+                shutil.copyfile(ROOT/".github/tests/harness/native-runner-adb.py", adb)
                 adb.chmod(0o755)
-                trace = root / "trace"
-                result = subprocess.run(
-                    [BASH, ".github/tests/run-native-tests.sh", str(root), "x86_64"],
-                    cwd=ROOT, capture_output=True, text=True, timeout=15,
-                    env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
-                         "SRX_NATIVE_TRACE": str(trace), "SRX_NATIVE_FAILURE": stage},
-                )
-                self.assertEqual(expected, result.returncode, result.stdout + result.stderr)
-                self.assertEqual("shell rm -rf /data/local/tmp/srx-native-tests.fixture", trace.read_text().splitlines()[-1])
-                self.assertEqual(stage == "cleanup", "FAIL [native_cleanup]" in result.stderr)
+                stage = "mock/boot-test/stage"
+                (root/"native-cleanup.txt").write_text(stage + "\n")
+                env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", MOCK_HOME=directory,
+                           ANDROID_SERIAL="mock", FAULT=fault, SRT_STAGE_ID=stage, SRT_ARTIFACT_DIR=directory,
+                           SRT_DEDICATED_DEVICE="1", SRT_DISPOSABLE_DEVICE="1" if fault in ("save-refused","disposable") else "0")
+                result = subprocess.run([BASH, ".github/tests/run-native-tests.sh", directory, "x86_64"],
+                                        env=env, cwd=ROOT, capture_output=True, text=True, timeout=20)
+                self.assertEqual(expected, result.returncode, result.stderr)
+                self.assertEqual(dispatched, (root/"started").exists(), result.stderr)
+                receipt = root/"native-cleanup.txt"
+                self.assertEqual(safe, receipt.exists(), result.stderr)
+                if safe:
+                    self.assertEqual(stage, receipt.read_text().strip())
+                    self.assertFalse((root/"lock").exists())
+                    self.assertFalse((root/"remote").exists())
+                if fault == "double":
+                    status = json.loads((root/"native-status.json").read_text())
+                    self.assertEqual(8, status["test_exit"])
+                    self.assertTrue(status["cleanup_errors"])
+                checked = subprocess.run([BASH, "-c", gate], env=env | {"native_exit":str(result.returncode)})
+                self.assertEqual(expected if safe else 125, checked.returncode)
+
+
+if __name__ == "__main__":
+    unittest.main()

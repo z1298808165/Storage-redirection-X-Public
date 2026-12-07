@@ -1,0 +1,58 @@
+{
+  "me.fakerqu.mediafileapi.SelectedPhotosTest": ["grantsOnlyTheSelectedAlbumItem"],
+  "me.fakerqu.test.storageredirect.SelectedItemGrantTest": ["ownerChangesOnlyTheNamedItemGrant"],
+  "org.srx.manager.data.ManagerProfileFlowTest": ["staleEditorDoesNotReplaceTheOtherUser"],
+  "me.fakerqu.test.storageredirect.PickerFlowTest": ["cancelledSelectionDoesNotWrite", "selectionDoesNotWrite", "selectedDocumentWritesBytes", "invalidatedSelectionDoesNotWrite"],
+  "me.fakerqu.mediafileapi.RestrictedMediaTest": ["foreignImageUsesTheCurrentReadGrant"],
+  "me.fakerqu.test.storageredirect.WalViewTest": ["peerSeesOnlyCommittedRowsAcrossViews"],
+  "org.srx.hook.SafDocumentRowsTest": [
+    "incompatibleMethodsAndRootLayoutsFallBack",
+    "lookupUsesTheProvidersRootsWithoutProbingExistence",
+    "projectionOnlySharesMetadataThatTheRowWillRead",
+    "callbacksPreservePathOnCreateAndLookupFailure",
+    "nestedRowCannotConsumeAnOuterRowsFileLookup",
+    "metadataIsPerRowAndFollowsLinksAndFileDefaults",
+    "providerPublishesMatchingRows"
+  ],
+  "org.srx.manager.data.ArchivePublicationTest": [
+    "concurrentExportsPreserveOriginal",
+    "cancelledExportPreservesOriginal",
+    "backupReplacementMatchesZipBytes"
+  ],
+  "org.srx.manager.data.MediaCursorContractTest": [
+    "windowPreservesRewrittenValues"
+  ],
+  "org.srx.manager.data.MediaOpenContractTest": [
+    "selectionRespectsDocumentAuthority",
+    "originalQueryExceptionIsPreserved",
+    "collectionHintsRequireOneRow",
+    "typedRequestsKeepProviderSemantics",
+    "mappedOpensKeepPlatformModes"
+  ],
+  "org.srx.manager.data.RootInventoryInstrumentedTest": [
+    "enumeratesAndResolvesOnlyTheRequestedUser",
+    "writerRejectionClosesPipe",
+    "readTimeoutClosesTheClientEndAndUnblocksTheWriter",
+    "cancellationUnblocksPipeWriter",
+    "abandonedReadKeepsWriterUsable",
+    "parcelRoundTripValidatesInventoryFrame"
+  ],
+  "me.fakerqu.test.storageredirect.MediaBindingLifecycleTest": [
+    "bulkInsertTracksEachFile",
+    "allowedBatchFailureKeepsOnlySuccessfulItems",
+    "rejectedBindingLeavesNoItemOrNotification",
+    "failedBatchRollsBackPrecedingInsert"
+  ],
+  "me.fakerqu.test.storageredirect.MediaDeleteContractTest": [
+    "deletingOneItemPreservesItsSibling"
+  ],
+  "me.fakerqu.test.storageredirect.MediaPreviewTest": [
+    "imagePreviewUsesTheSelectedSource",
+    "videoPreviewIsAnImageAndRawReadIsVideo"
+  ],
+  "me.fakerqu.mediafileapi.MediaPublicationTest": [
+    "emptyCursorAndMissingCursorStayDistinct",
+    "publicationRequiresExactlyOneUpdatedRow",
+    "successfulPublicationAndPendingRowsStayDistinct"
+  ]
+}

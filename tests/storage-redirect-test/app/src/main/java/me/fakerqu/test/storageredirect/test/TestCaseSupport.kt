@@ -9,6 +9,18 @@ import java.io.IOException
 internal fun File.listFilesOrFail(): Array<File> =
     listFiles() ?: throw IOException("directory listing failed: $path")
 
+internal fun isMediaCreateDenied(error: Exception, expectedPath: String?): Boolean {
+  if (isAccessDenied(error)) return true
+  if (
+      expectedPath == null || error.javaClass != RuntimeException::class.java || error.cause != null
+  )
+      return false
+  val prefix = "Unknown exception code: 1 msg $expectedPath: "
+  return listOf("Read-only file system", "Permission denied", "Operation not permitted").any {
+    error.message == prefix + it
+  }
+}
+
 internal fun isAccessDenied(error: Exception): Boolean {
   val seen = HashSet<Throwable>()
   var cause: Throwable? = error

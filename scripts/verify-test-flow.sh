@@ -81,8 +81,10 @@ if [ "$RUN_DEVICE_SCENARIOS" = "0" ]; then
 fi
 
 echo "==> Verify connected device and installed module state"
-adb wait-for-device
-adb shell 'while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done'
+if [ -z "${ANDROID_SERIAL:-}" ]; then ANDROID_SERIAL=$(adb get-serialno) || exit 1; fi
+export ANDROID_SERIAL
+python3 .github/tests/device-preflight.py target
+before_boot=$(python3 .github/tests/device-preflight.py boot)
 
 ADB_SU_MODE=""
 
@@ -112,7 +114,9 @@ adb_su() {
 }
 
 verify_module_runtime_state() {
-  adb_su "id; module_dir=/data/adb/modules/storage.redirect.x; logs_dir=\"\$module_dir/logs\"; boot_id=\$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true); daemon_pid=\$(cat \"\$logs_dir/.srx_daemon.pid\" 2>/dev/null || true); test -d \"\$module_dir\"; test ! -e \"\$module_dir/disable\"; for file in module.prop post-fs-data.sh service.sh sepolicy.rule LICENSE COPYING bin/srx_daemon zygisk/${MODULE_ABI}.so; do test -s \"\$module_dir/\$file\" || exit 1; done; test -d \"\$module_dir/config/apps\"; test -d \"\$logs_dir\"; { [ -z \"\$boot_id\" ] || [ \"\$(cat \"\$module_dir/.boot_ok\" 2>/dev/null || true)\" = \"\$boot_id\" ] || test -f \"\$logs_dir/boot_\${boot_id}.marker\"; }; { [ -n \"\$daemon_pid\" ] && kill -0 \"\$daemon_pid\" 2>/dev/null || pidof srx_daemon >/dev/null 2>&1; }; cat \"\$module_dir/module.prop\"" >/dev/null
+  local args=(module --abi "$MODULE_ABI")
+  if [ "$INSTALL_MODULE" != 0 ]; then args+=(--artifact "$MODULE_ZIP"); fi
+  python3 .github/tests/device-preflight.py "${args[@]}"
 }
 
 if [ "$INSTALL_MODULE" != "0" ]; then
@@ -126,19 +130,26 @@ if [ "$INSTALL_MODULE" != "0" ]; then
     adb_su "magisk --install-module '$remote_zip'"
   fi
   adb_su "rm -f '$remote_zip'" || true
+  adb_su sync
   adb reboot
-  adb wait-for-device
-  adb shell 'while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 2; done'
+  python3 .github/tests/device-preflight.py boot --previous "$before_boot"
 fi
 
 verify_module_runtime_state
+python3 .github/tests/device-preflight.py provider --seconds 180
 
 echo "==> Install test APK"
 adb install -r "$TEST_APP_APK"
+python3 .github/tests/device-preflight.py apk --artifact "$TEST_APP_APK"
 
 echo "==> Run native unit and ZN callback tests"
-bash .github/tests/run-native-tests.sh "$BUILD_DIR/native" "$MODULE_ABI"
+native_exit=0
+export SRT_ARTIFACT_DIR="${SRT_ARTIFACT_DIR:-$BUILD_DIR/zn-results}"
+export SRT_STAGE_ID="$ANDROID_SERIAL/$(python3 .github/tests/device-preflight.py boot)/$(cat /proc/sys/kernel/random/uuid)"
+bash .github/tests/run-native-tests.sh "$BUILD_DIR/native" "$MODULE_ABI" || native_exit=$?
+if [[ $native_exit != 0 && ( ${SRT_FAIL_FAST:-1} != 0 || $(cat "$SRT_ARTIFACT_DIR/native-cleanup.txt" 2>/dev/null) != "$SRT_STAGE_ID" ) ]]; then exit "$native_exit"; fi
 
 echo "==> Run device scenario suite"
 MODULE_ZIP="$MODULE_ZIP" APP_APK="$TEST_APP_APK" \
   bash .github/tests/run-storage-redirect-scenarios.sh
+exit "$native_exit"

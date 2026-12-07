@@ -35,6 +35,7 @@ param([string]$ArtifactDir)
 $ErrorActionPreference = 'Stop'
 $script:ArtifactDir = $ArtifactDir
 $script:CreatedMediaResults = Join-Path $ArtifactDir "created-media"
+$script:OwnedResultMarkers = [Collections.Generic.HashSet[string]]::new()
 $script:Failures = [System.Collections.Generic.List[string]]::new()
 $script:ServiceCaseSettleMilliseconds = 0
 $script:FailFast = $env:SRX_REPORT_FAULT -eq 'fail-fast'
@@ -417,14 +418,14 @@ restore_config_backup() { "$1"; }
                 result = subprocess.run([BASH, str(path)], text=True, capture_output=True, timeout=15,
                                         env={**os.environ, "SRX_CLEANUP_FAULT": failure, "SRX_CLEANUP_TRACE": (base / "trace").as_posix()})
                 self.assertEqual(failure == "none", result.returncode == 0, result.stdout + result.stderr)
-                self.assertEqual([*steps, *(["unlock"] if entry == "exit-trap" else [])], (base / "trace").read_text().splitlines())
+                self.assertEqual([*steps, *(["unlock"] if entry == "exit-trap" and failure == "none" else [])], (base / "trace").read_text().splitlines())
                 self.assertEqual(0 if failure == "none" else 1, (result.stdout + result.stderr).count("FAIL [cleanup]"))
 
     @unittest.skipUnless(PWSH, "需要 PowerShell 验证清理错误传播")
     def test_powershell_cleanup_reports_exit_codes_and_exceptions(self):
         source = (ROOT / ".github/tests/run-storage-redirect-scenarios.ps1").read_text(encoding="utf-8")
         cleanup = source[source.index("function Invoke-TestArtifactCleanup {"):source.index("function Restart-App {")]
-        steps = ("Invoke-Adb", "Clear-Results", "Invoke-Su", "Remove-TestTargetArtifacts",
+        steps = ("Invoke-Adb", "Clear-Results", "Invoke-Su", "Invoke-SidecarFixture", "Remove-TestTargetArtifacts",
                  "Remove-CreatedMediaStoreRows", "Remove-TestResultDirectories", "cross_config", "provider_config",
                  "app_config", "global_config", "Restart-MediaProvider", "Restore-DeviceExecutionState")
         combinations = list(itertools.product(("none", *steps), ("exit", "throw")))
@@ -434,12 +435,14 @@ restore_config_backup() { "$1"; }
         if ($env:SRX_CLEANUP_MODE -eq 'throw') {{ throw 'injected cleanup error' }}
         $global:LASTEXITCODE=7
     }}
+    {('return ($global:LASTEXITCODE -eq 0)' if step == 'Invoke-SidecarFixture' else '')}
 }}''' for step in steps)
         stub = '''
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $script:CleanupDone=$false
 $script:ConfigBackupsReady=$true
+$script:OwnedResultMarkers=@('/data/local/tmp/srx-result-owned.marker')
 $ReadOnlyOwnerConfig='cross_config'
 $ProviderConfig='provider_config'
 $Config='app_config'

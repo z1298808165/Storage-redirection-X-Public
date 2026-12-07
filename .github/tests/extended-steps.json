@@ -1,0 +1,16 @@
+[
+  "inventory",
+  "permissions",
+  "editor",
+  "interrupted-attach",
+  "picker",
+  "wal-native",
+  "wal-redirect",
+  "mapped-preview",
+  "rejection",
+  "shared-fuse",
+  "namespace-bind",
+  "package-lifecycle",
+  "repeat-cleanup",
+  "cleanup"
+]

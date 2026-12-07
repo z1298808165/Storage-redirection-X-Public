@@ -82,6 +82,8 @@ mod module_mount_source {
 // "热重载保留重定向根"的判定由 reload_keep_redirect_root harness 单独执行真实实现，
 // 这里让保留分支恒不触发，避免两处判据互相掩盖。
 mod mount_identity {
+    pub fn system_storage_view_anchor(_: i32) -> Option<crate::LiveMount> { None }
+    pub fn is_system_storage_view(_: &str, _: &crate::LiveMount, _: i32, _: Option<&crate::LiveMount>) -> bool { false }
     pub fn namespace_identity(_: i32) -> Option<crate::NamespaceIdentity> { Some(crate::NamespaceIdentity { dev: 1, ino: 1 }) }
     pub fn load(_pkg: &str, _pid: i32) -> Option<crate::MountLedger> {
         crate::CLEANUP_LEDGER.lock().unwrap().clone()
@@ -93,6 +95,20 @@ mod mount_identity {
 
     // 清理路径会连带移除同 pid 的遗留登记；桩里不需要实际状态，只提供签名。
     pub fn remove(_pkg: &str, _pid: i32) {}
+}
+
+mod fuse_host {
+    pub static PARKED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+    pub fn saved_view_targets(_: i32, _: i32) -> std::io::Result<Vec<String>> {
+        Ok(if PARKED.lock().unwrap().is_some() { vec!["/storage/emulated".into()] } else { vec![] })
+    }
+    pub fn restore_saved_view(target: &str, _: i32) -> Result<bool, ()> {
+        assert_eq!(target, "/storage/emulated");
+        match *PARKED.lock().unwrap() {
+            Some(true) => Ok(true),
+            _ => Err(()),
+        }
+    }
 }
 
 // ---- fs 桩：返回内存里固定的 mountinfo，代替真实 /proc/<pid>/mountinfo。 ----
@@ -243,6 +259,7 @@ fn should_keep_reload_redirect_root(
 #[derive(PartialEq, Debug)]
 pub enum ClearOutcome {
     Cleared,
+    Preserved,
     Unverified,
 }
 
@@ -259,6 +276,8 @@ fn read_fuse_children(_state_path: &str) -> Vec<String> {
 fn read_mount_targets(_state_path: &str) -> Vec<String> {
     READ_TARGETS.lock().unwrap().clone()
 }
+
+fn shared_host_children_owned(_: &[String], _: &[String], _: Option<&MountLedger>, _: i32) -> bool { true }
 
 fn clear_mount_target_stack_verified(target: &str, _ledger: Option<&MountLedger>, _uid: i32) -> bool {
     // 只记录被要求清理的目标及其顺序，不真正 umount。
@@ -602,6 +621,13 @@ fn main() {
         assert_eq!(!CLEARED_TARGETS.lock().unwrap().is_empty(), current && same_namespace, "旧进程或旧 namespace 的账本不能授权清理");
     }
     *CLEANUP_LEDGER.lock().unwrap() = None;
+    for restored in [false, true] {
+        *fuse_host::PARKED.lock().unwrap() = Some(restored);
+        std::fs::write(&plan.state_path, "state").unwrap();
+        assert_eq!(clear_previous_mounts(&request, &plan).is_cleared(), restored);
+        assert_eq!(std::path::Path::new(&plan.state_path).exists(), !restored);
+    }
+    *fuse_host::PARKED.lock().unwrap() = None;
     UNRECORDED_LAYERS.store(2, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(clear_previous_mounts(&request, &plan), ClearOutcome::Unverified, "摘掉可达层后新露出的残留不能被误报为已清空");
     assert_eq!(UNRECORDED_LAYERS.load(std::sync::atomic::Ordering::Relaxed), 1);

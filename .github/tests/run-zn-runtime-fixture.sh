@@ -7,9 +7,14 @@ permissions="${3:?missing permission helper}"
 module=/data/adb/modules/storage.redirect.x
 app=me.fakerqu.test.storageredirect
 lock=/data/local/tmp/srx-test-flow.lock
-token="zn-$$-$(date +%s)"
-mkdir "$lock" 2>/dev/null || { echo 'ZN fixture: device test lock held' >&2; exit 1; }
-if ! printf '%s' "$token" > "$lock/owner"; then rmdir "$lock"; exit 1; fi
+token=${SRT_ZN_OWNER:-zn-$$-$(date +%s)}
+if [ -n "${SRT_ZN_OWNER:-}" ]; then
+  [ "$(cat "$lock/owner")" = "$token" ] || exit 1
+else
+  [ "${SRT_PERMISSION_MODE:-check}" = check ] || exit 1
+  mkdir "$lock" 2>/dev/null || { echo 'ZN fixture: device test lock held' >&2; exit 1; }
+  if ! printf '%s' "$token" > "$lock/owner"; then rmdir "$lock"; exit 1; fi
+fi
 scratch=''
 reload_pid=''
 backed_up=0
@@ -23,17 +28,21 @@ restore() {
     cp "$scratch/global.json" "$module/config/global.json" || restored=0
     if [ -f "$scratch/app.json" ]; then cp "$scratch/app.json" "$config" || restored=0; else rm -f "$config" || restored=0; fi
     if [ -f "$scratch/uid-map" ]; then cp "$scratch/uid-map" "$module/config/system_writer_uids.list" || restored=0; fi
-    rm -f "$module/.runtime_disabled" || result=1
-    rm -rf "$source_dir" "$target_dir" "$sandbox_dir" || result=1
+    rm -f "$module/.runtime_disabled" || restored=0
+    rm -rf "$source_dir" "$target_dir" "$sandbox_dir" || restored=0
   fi
   if [ "$restored" -eq 0 ]; then
     echo "FAIL [zn_restore] configuration backup retained at $scratch" >&2
     result=1
   elif [ -n "$scratch" ]; then
-    rm -rf "$scratch" || result=1
+    rm -rf "$scratch" || restored=0
   fi
-  if [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ]; then
-    rm "$lock/owner" && rmdir "$lock" || result=1
+  if [ "$restored" -eq 1 ] && [ "$(cat "$lock/owner" 2>/dev/null)" = "$token" ]; then
+    if [ -n "${SRT_ZN_OWNER:-}" ]; then
+      printf '%s' "$token" > "$lock/zn-restored" || result=1
+    else
+      rm "$lock/owner" && rmdir "$lock" || result=1
+    fi
   else
     result=1
   fi
@@ -42,12 +51,12 @@ restore() {
 trap restore EXIT
 trap 'exit 130' INT TERM HUP
 # 权限准备先于任何配置修改与测试。
-sh "$permissions" "$app"
+sh "$permissions" "$app" 0 "${SRT_PERMISSION_MODE:-check}"
 wait_for_media_provider() {
   timeout 120 sh -c '
     while :; do
       output=$(content query --uri content://media/external_primary/file --projection _id --where "_id=-1" 2>&1) || { sleep 2; continue; }
-      if ! printf "%s" "$output" | grep -Eiq "Error while accessing provider:media|Volume [^ ]+ not found|IllegalArgumentException|Unknown URL|Unsupported Uri"; then exit 0; fi
+      if [ "$output" = "No result found." ]; then exit 0; fi
       sleep 2
     done
   '
@@ -57,7 +66,7 @@ if ! wait_for_media_provider; then
   echo 'FAIL [zn_media_provider_ready] provider query unavailable' >&2
   exit 1
 fi
-uid="$(cmd package list packages --user 0 -U "$app" | sed -n 's/.* uid://p')"
+uid="$(cmd package list packages --user 0 -U "$app" | awk -v app="package:$app" '$1 == app && $2 ~ /^uid:[0-9]+$/ { print substr($2, 5) }')"
 case "$uid" in ''|*[!0-9]*) echo 'ZN fixture: test application UID unavailable' >&2; exit 1 ;; esac
 test ! -e "$module/.runtime_disabled"
 scratch="$(mktemp -d /data/local/tmp/srx-zn-runtime.XXXXXX)"

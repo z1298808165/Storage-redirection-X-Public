@@ -24,7 +24,7 @@ path = Path(os.environ["SRT_PERMISSION_STATE"])
 state = json.loads(path.read_text())
 name, args = Path(sys.argv[0]).name, sys.argv[1:]
 if name == "getprop":
-    print(state["sdk"])
+    print(state.get("qemu", 1) if args == ["ro.kernel.qemu"] else state["sdk"])
 elif name == "dumpsys":
     print("    requested permissions:")
     for permission in state["declared"]:
@@ -61,7 +61,7 @@ path.write_text(json.dumps(state))
 
 @unittest.skipUnless(SH and os.name == "posix", "需要 POSIX shell 执行设备命令替身")
 class StoragePermissionTests(unittest.TestCase):
-    def run_helper(self, sdk=37, declared=PERMISSIONS, user=0, **overrides):
+    def run_helper(self, sdk=37, declared=PERMISSIONS, user=0, mode="disposable", **overrides):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             state_path = root / "state.json"
@@ -72,7 +72,7 @@ class StoragePermissionTests(unittest.TestCase):
                 executable.write_text(f"#!{sys.executable}\n" + STUB, encoding="utf-8")
                 executable.chmod(0o755)
             result = subprocess.run(
-                [SH, str(HELPER), "test.storage", str(user)],
+                [SH, str(HELPER), "test.storage", str(user), mode],
                 env=dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"], SRT_PERMISSION_STATE=str(state_path)),
                 text=True, capture_output=True, timeout=20,
             )
@@ -86,6 +86,13 @@ class StoragePermissionTests(unittest.TestCase):
             for scope in ("uid", "package"):
                 self.assertEqual("allow", state["operations"][scope + "/" + operation])
         self.assertIn("测试存储权限已就绪", result.stdout)
+
+    def test_shared_device_is_read_only_and_disposable_mode_rejects_phones(self):
+        for mode, qemu in (("check", 1), ("disposable", 0)):
+            result, state = self.run_helper(mode=mode, qemu=qemu)
+            self.assertNotEqual(0, result.returncode)
+            self.assertEqual([], state["granted"])
+            self.assertEqual({}, state["operations"])
 
     def test_android_12_skips_newer_runtime_permissions_and_selected_media_op(self):
         result, state = self.run_helper(sdk=31)

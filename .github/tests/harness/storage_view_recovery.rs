@@ -46,6 +46,7 @@ pub mod paths {
     // __PATHS__
 }
 mod fuse_host {
+    pub fn is_module_fuse_mount(live: &crate::LiveMount) -> bool { live.dev == "0:38" }
     pub fn current_host_dev() -> Option<String> { Some("0:38".into()) }
     pub fn host_storage_alias_roots(target: &str, user: i32) -> Vec<String> {
         vec![target.into(), format!("/mnt/user/{user}/emulated"), format!("/mnt/installer/{user}/emulated"), format!("/mnt/androidwritable/{user}/emulated")]
@@ -88,10 +89,11 @@ static LIVE: Mutex<Option<LiveMount>> = Mutex::new(None);
 static NS: Mutex<Option<NamespaceIdentity>> = Mutex::new(None);
 static ALIVE: Mutex<bool> = Mutex::new(true);
 static OBSERVATION_FAILED: Mutex<bool> = Mutex::new(false);
+static POISONED: Mutex<bool> = Mutex::new(false);
 static UNMOUNT_ERRNO: Mutex<i32> = Mutex::new(0);
 impl MountLedger {
     fn target_is_current(&self) -> bool { *ALIVE.lock().unwrap() }
-    fn is_poisoned(&self) -> bool { false }
+    fn is_poisoned(&self) -> bool { *POISONED.lock().unwrap() }
 }
 pub fn namespace_identity(_: i32) -> Option<NamespaceIdentity> { *NS.lock().unwrap() }
 pub fn topmost_live_mount(pid: i32, _: &str) -> Option<LiveMount> {
@@ -147,6 +149,8 @@ fn main() {
     *REQUEST_TARGET.lock().unwrap() = target.into();
     *VISIBLE_POINT.lock().unwrap() = target.into();
     let ledger = MountLedger { namespace, target_pid: 40, mounts: vec![MountIdentity { mount_point: target.into(), mount_id: 3, dev: "0:95".into() }] };
+    *LIVE.lock().unwrap() = Some(layer(200, "0:38", "/"));
+    assert!(!shared_host_children_owned(&[target.to_owned()], &[], Some(&ledger), 0));
     for (live, allowed, retained) in [
         (layer(3, "0:95", "/"), true, false),
         (layer(2, "0:95", "/"), true, true),
@@ -237,6 +241,17 @@ fn main() {
     assert_eq!(aggregate_actions([RecoveryAction::DetachThenReinject, RecoveryAction::SkipSuperseded]), RecoveryAction::SkipSuperseded);
     assert_eq!(aggregate_actions([RecoveryAction::DetachThenReinject, RecoveryAction::RefusePoisoned]), RecoveryAction::RefusePoisoned);
     let request = MountRequest { pid: 40, uid: 10100, package_name: "test".into() };
+    *ALIVE.lock().unwrap() = true;
+    *POISONED.lock().unwrap() = true;
+    for (device, expected) in [
+        ("0:95", RecoveryAction::DetachThenReinject),
+        ("0:999", RecoveryAction::RefusePoisoned),
+        ("0:38", RecoveryAction::RefusePoisoned),
+    ] {
+        *LIVE.lock().unwrap() = Some(layer(201, device, "/"));
+        assert_eq!(supervise_mount_request(&request).unwrap().last_action, expected);
+    }
+    *POISONED.lock().unwrap() = false;
     for (live, current, expected, probes) in [
         (layer(200, "0:38", "/"), true, RecoveryAction::DetachThenReinject, 1),
         (layer(201, "0:38", "/"), true, RecoveryAction::DetachThenReinject, 0),

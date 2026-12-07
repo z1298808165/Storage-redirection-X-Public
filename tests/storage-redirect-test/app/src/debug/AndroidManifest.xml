@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="org.srx.test.WAL_PEER" />
+    <queries><provider android:authorities="org.srx.test.wal" /><package android:name="me.fakerqu.mediafileapi.test" />
+        <intent><action android:name="android.intent.action.CREATE_DOCUMENT" /><category android:name="android.intent.category.OPENABLE" /><data android:mimeType="text/plain" /></intent>
+    </queries>
+    <application><activity android:name=".PickerProbeActivity" android:exported="false" /></application>
+</manifest>

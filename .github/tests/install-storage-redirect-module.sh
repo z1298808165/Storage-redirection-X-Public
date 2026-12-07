@@ -592,12 +592,6 @@ install_test_app_before_module_boot() {
     adb shell "cmd package list packages 2>&1" || true
     exit 1
   fi
-  adb shell pm grant "$APP_ID" android.permission.READ_EXTERNAL_STORAGE >/dev/null 2>&1 || true
-  adb shell pm grant "$APP_ID" android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1 || true
-  adb shell pm grant "$APP_ID" android.permission.READ_MEDIA_IMAGES >/dev/null 2>&1 || true
-  adb shell pm grant "$APP_ID" android.permission.READ_MEDIA_VIDEO >/dev/null 2>&1 || true
-  adb shell pm grant "$APP_ID" android.permission.READ_MEDIA_AUDIO >/dev/null 2>&1 || true
-  adb shell appops set "$APP_ID" MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1 || true
 }
 
 ensure_test_app_available() {
@@ -686,4 +680,3 @@ verify_zygisk_injection_chain
 ensure_test_app_available
 adb shell "am start -n $APP_ID/.MainActivity" >/dev/null 2>&1 || true
 sleep 3
-adb shell appops set "$APP_ID" MANAGE_EXTERNAL_STORAGE allow >/dev/null 2>&1 || true

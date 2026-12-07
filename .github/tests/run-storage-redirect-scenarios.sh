@@ -179,6 +179,7 @@ DL_OWNER_MAPPED_BACKEND_FILE="${BACKEND_ROOT}/${DL_OWNER_MAPPED_REL}/${DL_OWNER_
 # 转发，不依赖模拟器外部网络）；显式设置时优先使用该外源。
 SRT_DOWNLOAD_URL="${SRT_DOWNLOAD_URL:-}"
 SRT_DOWNLOAD_NETWORK_HELPER="$(base64 < "$(dirname "${BASH_SOURCE[0]}")/prepare-download-test-network.sh" | tr -d '\n')"
+export SRT_SIDECAR_HELPER="$(base64 < "$(dirname "${BASH_SOURCE[0]}")/sqlite-sidecar-fixture.sh" | tr -d '\n')"
 export SRT_MEDIA_PROVIDER_PID_SCRIPT="$(dirname "${BASH_SOURCE[0]}")/media-provider-pid.sh"
 SRT_TEST_APP_PID_COMMAND="$(cat "$(dirname "$SRT_MEDIA_PROVIDER_PID_SCRIPT")/test-app-pid.sh")"
 export SRT_TEST_APP_PID_COMMAND
@@ -265,7 +266,7 @@ detect_adb_root_mode() {
 }
 
 test_app_uid() {
-  adb shell "cmd package list packages --user 0 -U '$APP_ID' 2>/dev/null | sed -n 's/.* uid://p' | head -1" | tr -d '\r'
+  adb shell "cmd package list packages --user 0 -U '$APP_ID' 2>/dev/null | awk -v p='package:$APP_ID' '\$1==p && \$2 ~ /^uid:[0-9]+\$/ {print substr(\$2,5)}'" | tr -d '\r'
 }
 
 fix_private_backend_permissions() {
@@ -1255,7 +1256,7 @@ expect_no_read_only_failure_record() {
 }
 
 cleanup_test_artifacts() {
-  local status=$?
+  local status=0
   if [ "${cleanup_done:-0}" -eq 1 ]; then
     return "$status"
   fi
@@ -1266,6 +1267,10 @@ cleanup_test_artifacts() {
     status=1
   fi
   local step
+  if [ -n "${SRT_MARKER_DIR:-}" ] && ! adb_su "printf %s '$SRT_SIDECAR_HELPER' | base64 -d | sh -s -- cleanup '$APP_ID' '$SRT_MARKER_DIR'"; then
+    echo "FAIL [cleanup] step=sidecar" >&2
+    status=1
+  fi
   for step in clean_results remove_test_target_artifacts \
     remove_created_mediastore_rows remove_test_result_directories; do
     if ! "$step"; then
@@ -1342,40 +1347,18 @@ exit 1"
 }
 
 wait_app_mount_confirmed() {
-  # 认三类稳定成功日志：应用侧 specialize_post 的 `app mount confirmed pid=`、daemon 主动重挂
-  # 的 `daemon mount ... op=Reload ok=true`，以及 companion 挂载完成的
-  # `perf companion mount pkg=... pid=... ... ok=true`。这里曾经还有第三条「读挂载状态标记文件成功」，
-  # 但标记文件机制已废弃（它按 PID 命名、在应用数据目录里无限累积），不要把它加回来。
-  # 确认到 PID 之后仍会由 app_mountinfo_has_expected_paths 独立复核挂载点，日志只是触发器。
-  local label="$1"
-  local expect_mount="${2:-1}"
-  if [ "$expect_mount" -ne 1 ]; then
-    return 0
-  fi
-  if [ "$SRT_MOUNT_CONFIRM_TIMEOUT_MS" -le 0 ]; then
-    return 1
-  fi
-  local timeout_seconds=$(((SRT_MOUNT_CONFIRM_TIMEOUT_MS + 999) / 1000))
-  local host_timeout_seconds=$((timeout_seconds + 15))
-  local output
-  if output="$(adb_su_timeout "$host_timeout_seconds" "deadline=\$((\$(date +%s) + $timeout_seconds)); pid=''; while [ \$(date +%s) -le \$deadline ]; do pid=\$(package='$APP_ID'
-$SRT_TEST_APP_PID_COMMAND
-); [ -n \"\$pid\" ] && break; sleep 0.1; done; if [ -z \"\$pid\" ]; then echo pid_not_found; exit 2; fi; confirmed=\"app mount confirmed pid=\$pid([[:space:]]|$)\"; daemon=\"daemon mount pkg=$APP_ID pid=\$pid op=Reload ok=true\"; companion=\"perf companion mount pkg=$APP_ID pid=\$pid .* ok=true\"; while [ \$(date +%s) -le \$deadline ]; do if logcat -d -t 300 -s StorageRedirect:V SRX:V 2>/dev/null | grep -Eq \"(\$confirmed|\$daemon|\$companion)\"; then echo confirmed_pid=\$pid; exit 0; fi; if grep -Eq \"(\$confirmed|\$daemon|\$companion)\" '$LOG_PATH' 2>/dev/null; then echo confirmed_pid=\$pid; exit 0; fi; sleep 0.1; done; echo pid=\$pid; exit 1")"; then
-    local confirmed_pid
-    confirmed_pid="$(grep -E '^confirmed_pid=' <<<"$output" | tail -1 | cut -d= -f2)"
-    if [ -n "$confirmed_pid" ] && app_mountinfo_has_expected_paths "$label" "$confirmed_pid"; then
-      LAST_MOUNT_CONFIRMED_PID="$confirmed_pid"
-      return 0
-    fi
-    echo "mount confirm missing expected mountinfo: $label pid=${confirmed_pid:-missing}"
-    return 1
-  fi
-  if grep -Fq "pid_not_found" <<<"$output"; then
-    echo "mount confirm skipped: app pid not found for $label"
-  else
-    echo "mount confirm timeout: $label $(grep -E '^pid=' <<<"$output" | tail -1)"
-  fi
-  return 1
+  local label="$1" expect_mount="${2:-1}"
+  [ "$expect_mount" -eq 1 ] || return 0
+  [ "$SRT_MOUNT_CONFIRM_TIMEOUT_MS" -gt 0 ] || return 1
+  local output pid
+  detect_adb_root_mode || return 1
+  output="$(python3 "$(dirname "$SRT_MEDIA_PROVIDER_PID_SCRIPT")/confirm-app-mount.py" \
+    --serial "$ANDROID_SERIAL" --mode "$ADB_ROOT_MODE" --package "$APP_ID" --log "$LOG_PATH" \
+    --seconds "$(((SRT_MOUNT_CONFIRM_TIMEOUT_MS + 999) / 1000))")" || return 1
+  [[ "$output" =~ ^confirmed_pid=([0-9]+)$ ]] || return 1
+  pid="${BASH_REMATCH[1]}"
+  app_mountinfo_has_expected_paths "$label" "$pid" || return 1
+  LAST_MOUNT_CONFIRMED_PID="$pid"
 }
 
 scenario_from_label() {
@@ -1754,10 +1737,7 @@ media_provider_query_ready() {
   if ! output="$(timeout 15s adb shell content query --uri "$uri" --projection _id --where '_id=-1' 2>&1)"; then
     return 1
   fi
-  if grep -Eiq 'Error while accessing provider:media|Volume [^ ]+ not found|IllegalArgumentException|Unknown URL|Unsupported Uri' <<<"$output"; then
-    return 1
-  fi
-  return 0
+  [[ "${output//$'\r'/}" == 'No result found.' ]]
 }
 
 # 在设备端并行探测一组集合 URI，单次 adb 往返完成。每次 `content query` 都要在设备上
@@ -1765,10 +1745,9 @@ media_provider_query_ready() {
 # 2.5s。判定口径与 media_provider_query_ready 一致：命令失败或输出命中错误串即未就绪。
 # 未就绪时向 stdout 输出首个失败 URI。
 media_provider_queries_ready() {
-  local pattern='Error while accessing provider:media|Volume [^ ]+ not found|IllegalArgumentException|Unknown URL|Unsupported Uri'
   local script="" uri output
   for uri in "$@"; do
-    script+="(o=\$(content query --uri '$uri' --projection _id --where '_id=-1' 2>&1) && ! printf '%s' \"\$o\" | grep -Eiq '$pattern' || echo 'SRT_MP_FAIL $uri') &"$'\n'
+    script+="(o=\$(content query --uri '$uri' --projection _id --where '_id=-1' 2>&1) && [ \"\$o\" = 'No result found.' ] || echo 'SRT_MP_FAIL $uri') &"$'\n'
   done
   script+=$'wait\necho SRT_MP_DONE\n'
   local runner='eval "$(cat)"'
@@ -2025,7 +2004,7 @@ run_service_case() {
     fi
     sleep_ms "$SRT_SERVICE_CASE_SETTLE_MS"
     clean_results
-    freshness_marker="/data/local/tmp/srx-result-$$-${scenario}-${RANDOM}.marker"
+    freshness_marker="${SRT_MARKER_DIR:-/data/local/tmp}/srx-result-$$-${scenario}-${RANDOM}.marker"
     if ! adb_su "touch '$freshness_marker'" >/dev/null; then
       echo "FAIL [${test_case}] scenario=${scenario} label=${label} reason=freshness_marker_failed" >&2
       return 1
@@ -5212,38 +5191,7 @@ run_sandbox_root_metadata_scenario() {
 run_sqlite_sidecar_ghost_scenario() {
   local scenario="$1"
   local label="scenario-${scenario}"
-  local rel="Android/media/${APP_ID}/SrtSidecarGhost"
-  local view_root="${REAL_ROOT}/${rel}"
-  local ghost_backend_dir="${BACKEND_ROOT}/${rel}"
-  local db_name="srt_sidecar_ghost.db"
-  local sidecar="${db_name}-journal"
-
-  # 视图侧与后端侧都清：上一轮残留下来的同名文件会让「幽灵态」根本建不起来。
-  adb_su "rm -rf '${view_root}' '${ghost_backend_dir}'" >/dev/null
-
-  # 1. 经 MP 视图建库与边车：让 MP 的节点簿记记住这两个名字。
-  adb_su "mkdir -p '${view_root}' && : > '${view_root}/${db_name}' && : > '${view_root}/${sidecar}'" || return 1
-  check_file_exists "${label}-sidecar-created" "${view_root}/${sidecar}" || return 1
-
-  # 2. 绕过视图删掉后端边车：MP 簿记不动，后端名字消失。
-  adb_su "rm -f '${ghost_backend_dir}/${sidecar}'" || return 1
-  if adb_su "test -e '${ghost_backend_dir}/${sidecar}'"; then
-    echo "ghost_state_not_established label=${label} path=${ghost_backend_dir}/${sidecar}" >&2
-    return 1
-  fi
-  echo "  - ${label} ghost-state-established"
-
-  # 3. 再建同名边车：必须成功，且后端出现同名文件。
-  if ! adb_su ": > '${view_root}/${sidecar}'"; then
-    echo "sidecar_recreate_failed label=${label} path=${view_root}/${sidecar}" >&2
-    echo "  幽灵节点未被治愈：检查 is_sqlite_sidecar_path 是否覆盖 journal" >&2
-    return 1
-  fi
-  check_file_exists "${label}-sidecar-recreated" "${ghost_backend_dir}/${sidecar}" || return 1
-
-  # 4. 收尾：清夹具，避免跨场景残留（视图删 + 后端兜底）。
-  adb_su "rm -rf '${view_root}' '${ghost_backend_dir}'" >/dev/null
-  return 0
+  adb_su "printf %s '$SRT_SIDECAR_HELPER' | base64 -d | sh -s -- run '$APP_ID' '$SRT_MARKER_DIR'"
 }
 
 # 场景 43：存储视图根的条目集合必须与系统视图逐项一致。
@@ -5830,58 +5778,23 @@ device_run_lock_held=0
 
 acquire_device_run_lock() {
   if ! adb_su "mkdir '$device_run_lock_path' 2>/dev/null" >/dev/null; then
-    if ! reclaim_stale_device_run_lock; then
-      echo "设备测试锁已占用：$device_run_lock_path；本次未修改设备配置。" >&2
-      return 1
-    fi
-    if ! adb_su "mkdir '$device_run_lock_path' 2>/dev/null" >/dev/null; then
-      echo "设备测试锁回收后仍无法创建：$device_run_lock_path；本次未修改设备配置。" >&2
-      return 1
-    fi
+    echo "设备测试锁已占用：$device_run_lock_path；请核对归属，不按锁龄抢占。" >&2
+    return 1
   fi
   if ! adb_su "printf '%s' '$device_run_lock_token' > '$device_run_lock_path/owner'" >/dev/null; then
     echo "设备测试锁标识写入失败，保留锁目录供排查：$device_run_lock_path" >&2
     return 1
   fi
   device_run_lock_held=1
+  export SRT_MARKER_DIR="$device_run_lock_path/markers-$device_run_lock_token"
+  adb_su "mkdir '$SRT_MARKER_DIR'" >/dev/null || return 1
 }
 
-# 陈旧锁回收：被 SIGKILL 结束的上一轮（CI 取消、手动 kill、宿主机掉线）不会走到
-# EXIT trap，锁目录会永久残留，之后的每一次运行都被直接拒绝。判定依据是锁目录自身的
-# mtime（创建或写 owner 时都会更新），超过 SRT_DEVICE_LOCK_STALE_SECONDS 即视为陈旧。
-# 默认 4 小时，远长于单轮全量约 40 分钟，正常并发的第二个人不会被误踢；
-# 确需立即清场时用 SRT_FORCE_RELEASE_DEVICE_LOCK=1，两条路径都会留下机器可读的日志行。
-reclaim_stale_device_run_lock() {
-  local stale_seconds="${SRT_DEVICE_LOCK_STALE_SECONDS:-14400}"
-  if [ "${SRT_FORCE_RELEASE_DEVICE_LOCK:-0}" = "1" ]; then
-    adb_su "rm -f '$device_run_lock_path/owner'; rmdir '$device_run_lock_path' 2>/dev/null" >/dev/null || true
-    echo "device_run_lock_force_released path=${device_run_lock_path}" >&2
-    return 0
-  fi
-  local started now age
-  started="$(adb_su "stat -c %Y '$device_run_lock_path' 2>/dev/null" 2>/dev/null | tr -d '\r')"
-  case "$started" in
-    '' | *[!0-9]*)
-      echo "device_run_lock_age_unknown path=${device_run_lock_path} note=锁目录 mtime 读不到，按占用处理" >&2
-      return 1
-      ;;
-  esac
-  now="$(date +%s)"
-  age=$((now - started))
-  if [ "$age" -lt "$stale_seconds" ]; then
-    return 1
-  fi
-  adb_su "rm -f '$device_run_lock_path/owner'; rmdir '$device_run_lock_path' 2>/dev/null" >/dev/null || true
-  echo "device_run_lock_stale_reclaimed path=${device_run_lock_path} age_seconds=${age}" >&2
-  return 0
-}
 
 release_device_run_lock() {
   [ "$device_run_lock_held" -eq 1 ] || return 0
-  # 与 cleanup_frozen_daemon 同理：退出路径上的 adb 不许无限阻塞，否则脚本结束时
-  # 卡住、只能等看门狗硬杀。超时后按「释放失败」处理并保留现场——设备端陈旧锁有
-  # 4 小时 mtime 回收兜底（reclaim_stale_device_run_lock），CI 每轮又是全新模拟器。
-  if ! adb_su_timeout 20 "test \"\$(cat '$device_run_lock_path/owner' 2>/dev/null)\" = '$device_run_lock_token' && rm '$device_run_lock_path/owner' && rmdir '$device_run_lock_path'" >/dev/null; then
+  # 退出时限时释放本轮的锁；失败时保留现场，不按锁龄回收。
+  if ! adb_su_timeout 20 "test \"\$(cat '$device_run_lock_path/owner' 2>/dev/null)\" = '$device_run_lock_token' && rm -f '$SRT_MARKER_DIR'/srx-result-*.marker && { test ! -d '$SRT_MARKER_DIR' || rmdir '$SRT_MARKER_DIR'; } && rm '$device_run_lock_path/owner' && rmdir '$device_run_lock_path'" >/dev/null; then
     echo "FAIL [cleanup] step=device_lock path=$device_run_lock_path" >&2
     device_run_lock_held=0
     return 1
@@ -5935,17 +5848,27 @@ capture_shared_fuse_snapshot_once() {
 }
 
 finish_test_run() {
-  local status=$?
-  cleanup_frozen_daemon || status=1
+  local status=$? clean=0 interrupted=0
+  trap 'interrupted=1' HUP INT TERM
+  cleanup_frozen_daemon || clean=1
   capture_shared_fuse_snapshot_once after || true
   # 即使 CI 跳过产物清理，也必须释放本次持有的锁。
   if [ "$device_run_lock_held" -eq 1 ]; then
-    set_download_test_network restore || status=1
+    set_download_test_network restore || clean=1
     if [ "$config_backups_ready" -eq 1 ] && [ "${SRT_SKIP_FINAL_CLEANUP:-0}" != "1" ]; then
-      cleanup_test_artifacts || status=1
+      cleanup_test_artifacts || clean=1
     fi
-    release_device_run_lock || status=1
+    if [ -n "${permission_backup:-}" ] && ! host_python "$(dirname "${BASH_SOURCE[0]}")/scenario-permission-state.py" restore "$permission_backup" "$device_run_lock_token" --package "$APP_ID"; then
+      echo 'FAIL [cleanup] step=permissions' >&2; clean=1
+    fi
+    if [ "$clean" -eq 0 ]; then
+      release_device_run_lock || clean=1
+    fi
+    if [ "$clean" -eq 0 ] && [ -n "${SRT_STAGE_ID:-}" ] && [ "${SRT_SKIP_FINAL_CLEANUP:-0}" != 1 ]; then
+      printf '%s\n' "$SRT_STAGE_ID" > "$SRT_ARTIFACT_DIR/numbered-cleanup.txt" || clean=1
+    fi
   fi
+  if [ "$clean" -ne 0 ] || [ "$interrupted" -ne 0 ]; then status=1; fi
   exit "$status"
 }
 
@@ -5954,6 +5877,7 @@ config_backups_ready=0
 declare -A config_backups
 device_execution_state_backup_ready=0
 trap finish_test_run EXIT
+trap 'exit 130' HUP INT TERM
 
 # 顶层探测一次并导出：adb_su 把 adb_root 的输出送进管道，函数体在子 shell 中执行，
 # 子 shell 里探测到的 ADB_ROOT_MODE 无法回传父进程，导致每次 adb_su 都重新探测
@@ -5961,6 +5885,9 @@ trap finish_test_run EXIT
 detect_adb_root_mode
 export ADB_ROOT_MODE
 
+if [ -z "${ANDROID_SERIAL:-}" ]; then ANDROID_SERIAL=$(adb get-serialno) || exit 1; fi
+export ANDROID_SERIAL
+host_python "$(dirname "${BASH_SOURCE[0]}")/device-preflight.py" target
 wait_boot_completed
 acquire_device_run_lock
 wait_storage_ready "fixture-preflight" 90
@@ -5971,17 +5898,25 @@ read_only_media_rows check
 # （2026-11-18 真机 duchamp 实测，脚本在此处直接以 255 退出）。两条路径都用同脚本，
 # 非 root 环境先推到设备再经 adb_su 执行，行为与 CI 一致。
 grant_script="$(dirname "${BASH_SOURCE[0]}")/grant-storage-test-permissions.sh"
+grant_mode=check
+if [ "${SRT_DISPOSABLE_DEVICE:-0}" = 1 ]; then
+  grant_mode=disposable
+  saved="$SRT_ARTIFACT_DIR/permissions-$device_run_lock_token.json"
+  host_python "$(dirname "${BASH_SOURCE[0]}")/scenario-permission-state.py" save "$saved" "$device_run_lock_token" --package "$APP_ID"
+  permission_backup="$saved"
+fi
 if [ "$(adb shell id -u 2>/dev/null | tr -d '\r')" = "0" ]; then
-  adb shell sh -s -- "$APP_ID" < "$grant_script"
+  adb shell sh -s -- "$APP_ID" 0 "$grant_mode" < "$grant_script"
 else
-  adb push "$grant_script" /data/local/tmp/srx-grant-perms.sh >/dev/null
-  adb_su "sh /data/local/tmp/srx-grant-perms.sh $APP_ID"
+  encoded_grant=$(base64 < "$grant_script" | tr -d '\r\n')
+  adb_su "printf '%s' '$encoded_grant' | base64 -d | sh -s -- '$APP_ID' 0 '$grant_mode'"
 fi
 for path in "$GLOBAL_CONFIG" "$CONFIG" "$READ_ONLY_OWNER_CONFIG" "$PROVIDER_CONFIG"; do
   config_backups["$path"]="$(read_config_backup "$path")" || { echo "读取配置备份失败：$path" >&2; exit 1; }
 done
 backup_device_execution_state
 config_backups_ready=1
+echo 'runner_checkpoint=prepared'
 prepare_device_execution_state
 fix_private_backend_permissions || true
 echo "场景脚本 preflight：restart_media_provider" >&2
@@ -6006,6 +5941,29 @@ fi
 
 fail=0
 build_scenario_list
+
+run_basic_suite() {
+  local kind basic_status=0
+  set_backend_config auto || return 1
+  write_config '{"users":{"0":{"enabled":true}}}' || return 1
+  clean_targets || return 1
+  start_app_and_confirm_mount all-basic 1 || return 1
+  run_service_case basic all all '^PASS ' || basic_status=1
+  for kind in image video audio file download; do
+    run_service_case basic "mediastore_query_$kind" "mediastore_query_$kind" "^PASS \\[mediastore_query_$kind\\]" || basic_status=1
+  done
+  return "$basic_status"
+}
+
+if [ "${SRT_SCENARIOS:-all}" = all ] || [ -z "${SRT_SCENARIOS:-}" ]; then
+  if run_basic_suite; then
+    echo 'PASS [basic]'
+  else
+    echo 'FAIL [basic]'
+    fail=1
+    if [ "$SRT_FAIL_FAST" = 1 ]; then exit 1; fi
+  fi
+fi
 
 export READ_ONLY_OWNER_CONFIG
 export MONITOR_TRIGGER_CONFIG MONITOR_TRIGGER_PAYLOAD_A MONITOR_TRIGGER_PAYLOAD_B
@@ -6093,14 +6051,6 @@ if ! timeout --kill-after=30s 120s bash -c 'check_health'; then
 fi
 if [ "$failure_artifacts_captured" -eq 0 ] && ! timeout --kill-after=30s 180s bash -c 'capture_test_flow_artifacts'; then
   echo "test-flow artifact capture timed out"
-fi
-
-if [ "${SRT_SKIP_FINAL_CLEANUP:-0}" != "1" ]; then
-  trap - EXIT
-  cleanup_test_artifacts || fail=1
-  # 撤掉 EXIT trap 后 finish_test_run 不再执行，必须在这里释放设备锁；
-  # 否则正常跑完也会残留锁目录，下一次运行被拒（需手工 rm -rf）。
-  release_device_run_lock || fail=1
 fi
 
 if [ "$fail" -ne 0 ]; then

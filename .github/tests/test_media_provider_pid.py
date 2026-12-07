@@ -27,46 +27,16 @@ class TestAppProcessSelection(unittest.TestCase):
 
 
 class MountConfirmationTest(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("sh") and shutil.which("bash") and shutil.which("pwsh"), "需要三个 shell 验证实际挂载确认命令")
     def test_only_the_selected_pid_can_confirm_a_mount(self):
-        tests = HELPER.parent
-        selector = HELPER.with_name("test-app-pid.sh").read_text()
-        with tempfile.TemporaryDirectory() as directory:
-            probe = Path(directory) / "probe"
-            logfile = Path(directory) / "log"
-            logfile.touch()
-            env = dict(os.environ, SELECTOR=selector, PROBE=str(probe), LOGFILE=str(logfile))
-            for host, suffix, first, last, driver in (
-                ("bash", "sh", "wait_app_mount_confirmed() {", "\nscenario_from_label() {", '''
-APP_ID=test.app LOG_PATH="$LOGFILE" SRT_TEST_APP_PID_COMMAND="$SELECTOR" SRT_MOUNT_CONFIRM_TIMEOUT_MS=1000
-adb_su_timeout() { printf '%s' "$2" > "$PROBE"; return 1; }
-wait_app_mount_confirmed scenario-2 || :
-'''),
-                ("pwsh", "ps1", "function Wait-AppMountConfirmed {", "\nfunction Get-ScenarioFromLabel {", '''
-$AppId="test.app"; $LogPath=$env:LOGFILE; $script:TestAppPidCommand=$env:SELECTOR
-$script:MountConfirmTimeoutMilliseconds=1000
-function Invoke-Su($cmd) { [IO.File]::WriteAllText($env:PROBE,$cmd); $global:LASTEXITCODE=1 }
-Wait-AppMountConfirmed scenario-2 | Out-Null
-'''),
-            ):
-                source = (tests / ("run-storage-redirect-scenarios." + suffix)).read_text(encoding="utf-8-sig")
-                start = source.index(first)
-                body = source[start:source.index(last, start)]
-                probe.unlink(missing_ok=True)
-                args = [host, "-c"] if host == "bash" else [host, "-NoProfile", "-Command"]
-                subprocess.run([*args, body + driver], env=env, check=True, capture_output=True, timeout=12)
-                stubs = """ps() { printf '%s\\n' '1010192 659 test.app' '10192 123 test.app' '10192 981 test.app:worker'; }
-logcat() { echo "$LINE"; }
-"""
-                for fmt in ("app mount confirmed pid={} mounts=1 observed_ms=3 pkg=test.app",
-                            "daemon mount pkg=test.app pid={} op=Reload ok=true",
-                            "perf companion mount pkg=test.app pid={} uid=10192 ok=true"):
-                    for pid in (123, 1234, 659):
-                        with self.subTest(host=host, fmt=fmt, pid=pid):
-                            run = subprocess.run(["sh", "-c", stubs + probe.read_text()], env=dict(env, LINE=fmt.format(pid)),
-                                                 capture_output=True, text=True, timeout=6)
-                            self.assertEqual(0 if pid == 123 else 1, run.returncode, run.stderr)
-                            self.assertEqual("confirmed_pid=123" if pid == 123 else "pid=123", run.stdout.strip())
+        confirmed = runpy.run_path(str(HELPER.with_name("confirm-app-mount.py")))["confirmed"]
+        for line in ("app mount confirmed pid=123 mounts=1 observed_ms=3 pkg=test.app",
+                     "daemon mount pkg=test.app pid=123 op=Reload ok=true",
+                     "perf companion mount pkg=test.app pid=123 uid=10192 ok=true"):
+            self.assertTrue(confirmed(line, "test.app", "123"))
+            for alternate in ("1234", "12", "659"):
+                self.assertFalse(confirmed(line.replace("pid=123", "pid="+alternate), "test.app", "123"))
+            self.assertFalse(confirmed(line.replace("pkg=test.app", "pkg=test.app.test"), "test.app", "123"))
+        self.assertFalse(confirmed("daemon mount pkg=test.app pid=123 op=Reload ok=false", "test.app", "123"))
 
 
 class CollectionDelegationTest(unittest.TestCase):

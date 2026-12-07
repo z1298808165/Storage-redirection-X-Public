@@ -9,45 +9,17 @@ import unittest
 
 import yaml
 from pathlib import Path
+from fixture_shell import fixture_bash
+
+from source_readers import read_daemon_mount_module, read_fuse_host_module, read_paths_module
 
 ROOT = Path(__file__).resolve().parents[2]
+
+BASH = fixture_bash()
 
 def read(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
 
-def read_fuse_host_module() -> str:
-    """读取 `src/fuse_host*.rs` 的合并内容（主文件在前，控制通道模块在后）。
-
-    控制通道协议已拆到独立模块，守卫需要看到合并后的内容，
-    否则按函数名截取片段时会因文件边界而失败。
-    """
-    files = sorted((ROOT / "src").glob("fuse_host*.rs"))
-    ordered = [p for p in files if p.name == "fuse_host.rs"] + [
-        p for p in files if p.name != "fuse_host.rs"
-    ]
-    return "".join(path.read_text(encoding="utf-8") for path in ordered)
-
-def read_daemon_mount_module() -> str:
-    """读取 `src/daemon_mount*.rs` 的合并内容（主文件在前，诊断与回收模块在后）。
-
-    诊断取证与子进程回收已拆到独立模块，守卫需要看到合并后的内容，
-    否则按函数名截取片段时会因文件边界而失败。
-    """
-    files = sorted((ROOT / "src").glob("daemon_mount*.rs"))
-    ordered = [p for p in files if p.name == "daemon_mount.rs"] + [
-        p for p in files if p.name != "daemon_mount.rs"
-    ]
-    return "".join(path.read_text(encoding="utf-8") for path in ordered)
-
-def read_paths_module() -> str:
-    """读取 `src/platform/paths*.rs` 的全部内容。
-
-    paths 已按职责拆出 paths_alias / paths_roots / paths_rules / paths_safety 同级
-    模块，守卫测试需要看到合并后的内容，否则抽取函数时会因文件边界而失败。
-    """
-    platform_dir = ROOT / "src" / "platform"
-    files = sorted(platform_dir.glob("paths*.rs"))
-    return "\n".join(path.read_text(encoding="utf-8") for path in files)
 
 def section(source: str, start: str, end: str) -> str:
     return source[source.index(start) : source.index(end, source.index(start))]
@@ -69,7 +41,7 @@ def load_workflow(path: str) -> dict:
 
 def android17_matrix_entry(jobs: dict) -> dict:
     for entry in jobs["test-flow"]["strategy"]["matrix"]["android"]:
-        if entry.get("version") == 17:
+        if entry.get("version") == 17 and entry["page"] == "4k":
             return entry
     raise AssertionError("test-flow 矩阵中未包含 Android 17 条目")
 
@@ -80,6 +52,9 @@ def _assert_android17_unified(jobs: dict, label: str) -> dict:
     """
     if "test-flow-android17" in jobs:
         raise AssertionError(f"{label}: 不应保留独立的 test-flow-android17 job")
+    matrix = jobs["test-flow"]["strategy"]["matrix"]["android"]
+    if sorted((e["api_level"], e["page"]) for e in matrix) != [("35", "4k"), ("36", "4k"), ("37.0", "4k"), ("37.2", "16k")]:
+        raise AssertionError(f"{label}: unexpected API/page-size matrix")
     entry = android17_matrix_entry(jobs)
     if entry["api_level"] != "37.0":
         raise AssertionError(f"{label}: api_level 应为 37.0，实际 {entry['api_level']}")
@@ -117,7 +92,8 @@ def _assert_android17_unified(jobs: dict, label: str) -> dict:
             raise AssertionError(f"{label}: 其余版本 disable_animations 应为 true")
         if e["disable_linux_hw"] != "auto":
             raise AssertionError(f"{label}: 其余版本 disable_linux_hw 应保持上游默认 auto")
-    if jobs["test-flow"]["strategy"]["fail-fast"] is not True:
+    expected_fail_fast = "${{ !inputs.device_audit }}" if "init-ci-release" in jobs else True
+    if jobs["test-flow"]["strategy"]["fail-fast"] != expected_fail_fast:
         raise AssertionError(f"{label}: 矩阵必须跨版本 fail-fast")
     required_needs = jobs["test-flow-required"]["needs"]
     if "test-flow" not in required_needs:
@@ -150,7 +126,11 @@ class ScenarioConsistencyTest(unittest.TestCase):
         ci = read(".github/workflows/ci.yml")
         release = read(".github/workflows/release.yml")
         self.assertIn("branches: [SRX-R, preview]", ci)
-        self.assertGreaterEqual(ci.count("github.ref_name != 'preview'"), 4)
+        jobs = yaml.safe_load(ci)["jobs"]
+        for job, upload in (("module", "Upload module to draft CI release"),
+                            ("app", "Upload manager APK to draft CI release")):
+            step, = [s for s in jobs[job]["steps"] if s.get("name") == upload]
+            self.assertIn("github.ref_name != 'preview'", step["if"])
         self.assertIn("preview-module-v", ci)
         self.assertIn("preview-manager-v", ci)
         self.assertIn("tags:", release)
@@ -346,7 +326,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         # 调用点必须走带重试的入口，不能再裸调 start_emulator + wait_for_boot。
         self.assertNotIn("start_emulator\nwait_for_boot 300", script)
 
-    @unittest.skipUnless(shutil.which("bash"), "需要 Bash 验证模拟器重启恢复")
+    @unittest.skipUnless(BASH, "需要 Bash 验证模拟器重启恢复")
     def test_ksu_reboot_requires_new_stable_boot_and_recovers_emulator_death(self) -> None:
         script = read(".github/tests/install-storage-redirect-module.sh")
         reboot = section(script, "wait_for_reboot() {", "# 先固定可用的 su 形式")
@@ -372,37 +352,36 @@ class ScenarioConsistencyTest(unittest.TestCase):
                 "  'kill-server') : ;;\n"
                 "  *) echo \"unexpected adb call: $*\" >&2; exit 2 ;;\n"
                 "esac\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
             adb.chmod(0o755)
             harness = (
-                f"export PATH={root}:$PATH MOCK_BOOT_ID={boot_id} MOCK_REBOOT_EVENTS={root / 'reboot-events'}\n"
+                'export PATH="$PWD:$PATH" MOCK_BOOT_ID=boot-id MOCK_REBOOT_EVENTS=reboot-events\n'
                 "export CURRENT_BOOT=old\n"
                 "adb_root() { [ \"$*\" = sync ] && printf 'sync\\n' >> \"$MOCK_REBOOT_EVENTS\"; }\n"
                 "sleep() { command sleep 0.01; }\n"
                 "wait_for_emulator_shutdown() { wait \"$EMULATOR_PID\" 2>/dev/null || true; }\n"
                 "start_emulator_and_boot() {\n"
-                "  (command sleep 30) & EMULATOR_PID=$!\n"
+                "  command sleep 30 </dev/null >/dev/null 2>&1 & EMULATOR_PID=$!\n"
                 "  export EMULATOR_PID\n"
                 "  CURRENT_BOOT=new; export CURRENT_BOOT\n"
                 "  printf 'new\\n' > \"$MOCK_BOOT_ID\"\n"
                 "}\n"
-                "(command sleep 30) & EMULATOR_PID=$!; export EMULATOR_PID\n"
+                "command sleep 30 </dev/null >/dev/null 2>&1 & EMULATOR_PID=$!; export EMULATOR_PID\n"
+                "trap 'kill \"$EMULATOR_PID\" 2>/dev/null || :; wait \"$EMULATOR_PID\" 2>/dev/null || :' EXIT\n"
                 + reboot
                 + "\nwait_for_reboot 20\n"
-                "kill \"$EMULATOR_PID\" 2>/dev/null || true\n"
-                "wait \"$EMULATOR_PID\" 2>/dev/null || true\n"
             )
             result = subprocess.run(
-                [shutil.which("bash"), "-eu", "-c", harness],
-                text=True, capture_output=True, timeout=15,
+                [BASH, "-eu", "-c", harness],
+                cwd=root, text=True, encoding="utf-8", capture_output=True, timeout=15,
             )
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertIn("重新启动已打补丁的 AVD", result.stderr)
             self.assertIn("boot_id=new", result.stdout)
             self.assertEqual(["sync", "reboot"], (root / "reboot-events").read_text().splitlines())
 
-    @unittest.skipUnless(shutil.which("bash"), "需要 Bash 验证重启前落盘失败")
+    @unittest.skipUnless(BASH, "需要 Bash 验证重启前落盘失败")
     def test_ksu_reboot_stops_when_sync_fails(self) -> None:
         source = read(".github/tests/install-storage-redirect-module.sh")
         reboot = section(source, "wait_for_reboot() {", "# 先固定可用的 su 形式")
@@ -419,12 +398,12 @@ class ScenarioConsistencyTest(unittest.TestCase):
                 "  'shell cat /proc/sys/kernel/random/boot_id') printf 'old\\n' ;;\n"
                 "  *) printf '%s\\n' \"$*\" >> \"$MOCK_REBOOT_EVENTS\"; exit 2 ;;\n"
                 "esac\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
             adb.chmod(0o755)
             result = subprocess.run(
-                [shutil.which("bash"), "-eu", "-c", f"export PATH={directory}:$PATH MOCK_REBOOT_EVENTS={events}\n" + harness],
-                text=True, capture_output=True, timeout=5,
+                [BASH, "-eu", "-c", 'export PATH="$PWD:$PATH" MOCK_REBOOT_EVENTS=reboot-events\n' + harness],
+                cwd=directory, text=True, encoding="utf-8", capture_output=True, timeout=5,
             )
             self.assertFalse(events.exists(), "落盘失败后不得发起重启或继续轮询")
         self.assertNotEqual(0, result.returncode)
@@ -809,10 +788,11 @@ class ScenarioConsistencyTest(unittest.TestCase):
                         ps_start.index("Grant-TestAppStoragePermissions"))
         self.assertLess(ps_start.index("Grant-TestAppStoragePermissions"),
                         ps_start.index("Get-ConfigBackup"))
-        # 收尾顺序：产物清理 → 放锁 → 停 adb 会话。清理期间设备仍算被占用，放锁必须在
-        # 清理之后；会话最后停，因为清理与放锁都还要发 adb 命令（与 bash 侧 finish_test_run 同一语义）。
+        # 清理、权限恢复、放锁和 ADB 会话关闭必须保持这个顺序。
         ps_finish = ps_start[ps_start.index("} finally {") :]
         self.assertLess(ps_finish.index("Invoke-TestArtifactCleanup"),
+                        ps_finish.index('scenario-permission-state.py\" restore'))
+        self.assertLess(ps_finish.index('scenario-permission-state.py\" restore'),
                         ps_finish.index("Exit-DeviceRunLock"))
         self.assertLess(ps_finish.index("Exit-DeviceRunLock"),
                         ps_finish.index("Stop-AdbSessionProcess"))
@@ -1316,6 +1296,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn("trap finish_test_run EXIT", script)
         # 行为验证：用与脚本同形的结构（函数 local + export -f + bash -c）实际跑一遍。
         self.assertIn("CLEANED", self._run_exit_trap_probe(body))
+        self.assertIn("LEAKED", self._run_exit_trap_probe("set_download_test_network restore"))
 
     def _run_exit_trap_probe(self, trap_body: str) -> str:
         """在真实 bash 里复现「函数 local + EXIT trap + 早退」，返回 CLEANED/LEAKED。
@@ -1324,8 +1305,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         `return 1`，再由 `bash -c` 调用——只有这样 trap 才会在函数作用域弹出之后
         求值，才测得出「变量取不到值」这类空壳 trap。
         """
-        bash = shutil.which("bash")
-        if bash is None:
+        if BASH is None:
             self.skipTest("bash 不可用：本次仅做结构断言")
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             pid_file = Path(tmp) / "pid.txt"
@@ -1340,7 +1320,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
                 "set_download_test_network() { :; }\n"
                 "probe() {\n"
                 '  local dl_server_pid=""\n'
-                "  ( exec sleep 300 </dev/null >/dev/null 2>&1 ) &\n"
+                "  sleep 30 </dev/null >/dev/null 2>&1 &\n"
                 "  dl_server_pid=$!\n"
                 '  SRT_DL_SERVER_PID="$dl_server_pid"\n'
                 f"  trap '{trap_body}' EXIT\n"
@@ -1348,8 +1328,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
                 "  return 1\n"
                 "}\n"
                 "export -f probe set_download_test_network\n"
-                "bash -e -o pipefail -c 'probe' || true\n"
-                "sleep 1\n"
+                "\"$BASH\" -e -o pipefail -c 'probe' || true\n"
                 f'pid=$(cat "{pid_path}")\n'
                 'if kill -0 "$pid" 2>/dev/null; then\n'
                 "  echo LEAKED\n"
@@ -1361,13 +1340,13 @@ class ScenarioConsistencyTest(unittest.TestCase):
                 newline="\n",
             )
             proc = subprocess.run(
-                [bash, probe_path],
+                [BASH, probe_path],
                 cwd=tmp,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=60,
+                timeout=15,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             return proc.stdout
@@ -1531,7 +1510,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn("policy_registration_failed", ps_body)
         self.assertIn("fuse redirect mount start pkg=$ProviderPackage", ps_body)
 
-    @unittest.skipUnless(os.name == "posix", "需要 grep 执行设备日志判据")
+    @unittest.skipUnless(BASH, "需要 Bash 和 grep 执行设备日志判据")
     def test_provider_hook_marker_requires_completed_install(self) -> None:
         package = "com.android.providers.downloads"
         for script, variable in ((self.bash, "${PROVIDER_PACKAGE}"), (self.powershell, "$ProviderPackage")):
@@ -1544,7 +1523,8 @@ class ScenarioConsistencyTest(unittest.TestCase):
                 (f"hook refresh start profile=system-writer pkg={package}", False),
             ):
                 with self.subTest(script=variable, message=message):
-                    result = subprocess.run(["grep", "-Eq", pattern], input=message + "\n", text=True)
+                    result = subprocess.run([BASH, "-c", 'exec grep -Eq "$1"', "test", pattern],
+                                            input=(message + "\n").encode("utf-8"))
                     self.assertEqual(result.returncode, 0 if matches else 1)
 
     def test_scenario_40_runs_all_attribution_checks_in_both_runners(self) -> None:
@@ -2062,7 +2042,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         # 本地全量验证会漏跑 38-40）。
         self.assertIn(f"@(1..{expected_max})", self.powershell)
 
-    @unittest.skipUnless(shutil.which("bash"), "需要 Bash 校验场景选择")
+    @unittest.skipUnless(BASH, "需要 Bash 校验场景选择")
     def test_default_and_explicit_all_execute_same_complete_scope(self) -> None:
         functions = section(
             self.bash, "prune_version_scenario_excludes() {", "remove_test_target_artifacts() {"
@@ -2070,7 +2050,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         for selector in ("", "all"):
             with self.subTest(selector=selector):
                 result = subprocess.run(
-                    ["bash", "-eu", "-c", functions + '\nSRT_SCENARIOS=$1\n'
+                    [BASH, "-eu", "-c", functions + '\nSRT_SCENARIOS=$1\n'
                      'SRT_VERSION_SCENARIO_EXCLUDE=\nbuild_scenario_list\nprintf "%s\\n" "${scenarios[@]}"',
                      "test-scope", selector], text=True, capture_output=True, check=True, timeout=10,
                 )
@@ -2144,8 +2124,8 @@ class ScenarioConsistencyTest(unittest.TestCase):
             # 矩阵级为 true：任一 Android 版本失败即取消其余，尽快释放模拟器资源。
             # 需要跨版本对比证据时用不带 --failed 的完整重跑单独获取。
             # 版本内的快速停止仍由 SRT_FAIL_FAST 负责。
-            self.assertIn("fail-fast: true", test_flow)
-            self.assertIn("SRT_FAIL_FAST: 1", test_flow)
+            self.assertIn("fail-fast: ${{ !inputs.device_audit }}" if workflow.endswith("ci.yml") else "fail-fast: true", test_flow)
+            self.assertIn("SRT_FAIL_FAST: ${{ inputs.device_audit && '0' || '1' }}" if "init-ci-release:" in source else "SRT_FAIL_FAST: 1", test_flow)
             # 17 并入矩阵后，SRT_FRESH_APP_PER_CASE 由矩阵字段驱动：17=1、其余=0。
             self.assertIn("SRT_FRESH_APP_PER_CASE: ${{ matrix.android.fresh_app_per_case }}", test_flow)
             self.assertIn("fresh_app_per_case: 0", test_flow)
@@ -2162,42 +2142,15 @@ class ScenarioConsistencyTest(unittest.TestCase):
             self.assertNotIn("needs.test-flow-android17.result", required)
 
     def test_android17_flow_is_integrated_without_diagnostic_artifact_upload(self) -> None:
-        source = read(".github/workflows/ci.yml")
-        # Android 17 已并入统一矩阵，不再有独立 job；门禁改用统一矩阵覆盖 17。
-        self.assertNotIn("  test-flow-android17:", source)
-        jobs = load_workflow(".github/workflows/ci.yml")
-        _assert_android17_unified(jobs, "A15-A17")
-        # 17 并入矩阵后，统一 job 通过 17 特有参数承载差异；env 通过矩阵字段引用。
-        test_flow = section(source, "  test-flow:", "  test-flow-required:")
-        self.assertNotIn("MAGISK_URL", test_flow)
-        self.assertIn("EMULATOR_GPU_MODE: ${{ matrix.android.gpu_mode }}", test_flow)
-        self.assertIn('ANDROID_API_LEVEL: ${{ matrix.android.api_level }}', test_flow)
-        self.assertIn("SRT_FRESH_APP_PER_CASE: ${{ matrix.android.fresh_app_per_case }}", test_flow)
-        self.assertNotIn("MODULE_INSTALL_SCRIPT", test_flow)
-        self.assertIn("ADB_ROOT_MODE: su0", test_flow)
-        self.assertIn("SRT_FRESH_APP_SCENARIOS: ${{ matrix.android.fresh_app_scenarios || '' }}", test_flow)
-        self.assertIn("Download test-flow runtime", test_flow)
-        self.assertIn("emulator-options: -no-window -gpu swiftshader_indirect", test_flow)
-        # 17 不上传诊断 artifact：上传步骤必须以 matrix.android.version != 17 为条件。
-        upload_start = test_flow.index("Upload test-flow artifacts")
-        upload_block = test_flow[upload_start:]
-        self.assertIn("matrix.android.version != 17", upload_block)
-        self.assertIn("actions/upload-artifact@v7.0.1", upload_block)
-        self.assertIn("Upload shared FUSE snapshots", test_flow)
-        self.assertIn("test-flow-shared-fuse-before.txt", test_flow)
-        self.assertIn("test-flow-shared-fuse-after.txt", test_flow)
-        # 门禁：统一矩阵被校验，不再单列 android17。
-        required = source[source.index("  test-flow-required:") :]
-        self.assertIn("needs.test-flow.result", required)
-        self.assertNotIn("test-flow-android17", required)
-        self.assertNotIn("needs.test-flow-android17.result", required)
+        self.assert_android17_flow(".github/workflows/ci.yml", "Download test-flow runtime")
 
     def test_release_android17_flow_mirrors_matrix_gate(self) -> None:
-        # Release 的 Android17 必须并入统一矩阵（与主矩阵同一 job），被
-        # Test-flow required gate 一并校验；漏掉任一处都会让 Android17 失败静默放行发布。
-        source = read(".github/workflows/release.yml")
+        self.assert_android17_flow(".github/workflows/release.yml", "Download release test-flow runtime")
+
+    def assert_android17_flow(self, workflow: str, download_step: str) -> None:
+        source = read(workflow)
         self.assertNotIn("  test-flow-android17:", source)
-        jobs = load_workflow(".github/workflows/release.yml")
+        jobs = load_workflow(workflow)
         _assert_android17_unified(jobs, "A15-A17")
         # 17 并入矩阵后，统一 job 通过 17 特有参数承载差异；env 通过矩阵字段引用。
         test_flow = section(source, "  test-flow:", "  test-flow-required:")
@@ -2208,18 +2161,17 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertNotIn("MODULE_INSTALL_SCRIPT", test_flow)
         self.assertIn("ADB_ROOT_MODE: su0", test_flow)
         self.assertIn("SRT_FRESH_APP_SCENARIOS: ${{ matrix.android.fresh_app_scenarios || '' }}", test_flow)
-        self.assertIn("Download release test-flow runtime", test_flow)
+        self.assertIn(download_step, test_flow)
         self.assertIn("emulator-options: -no-window -gpu swiftshader_indirect", test_flow)
-        # 17 不上传诊断 artifact：上传步骤必须以 matrix.android.version != 17 为条件。
         upload_start = test_flow.index("Upload test-flow artifacts")
         upload_block = test_flow[upload_start:]
-        self.assertIn("matrix.android.version != 17", upload_block)
+        self.assertNotIn("matrix.android.version != 17", upload_block)
         self.assertIn("actions/upload-artifact@v7.0.1", upload_block)
         self.assertIn("Upload shared FUSE snapshots", test_flow)
         self.assertIn("test-flow-shared-fuse-before.txt", test_flow)
         self.assertIn("test-flow-shared-fuse-after.txt", test_flow)
         # 门禁：统一矩阵被校验，不再单列 android17。
-        required = section(source, "  test-flow-required:", "  publish-release:")
+        required = section(source, "  test-flow-required:", "  publish-release:") if workflow.endswith("release.yml") else source[source.index("  test-flow-required:") :]
         self.assertIn("- test-flow", required)
         self.assertIn("needs.test-flow.result", required)
         self.assertNotIn("test-flow-android17", required)
@@ -2322,8 +2274,8 @@ class ScenarioConsistencyTest(unittest.TestCase):
             )
             self.assertIn("bash .github/scripts/build_test_flow_runtime.sh", build)
             self.assertIn("build/test-flow/native/*", source)
-            self.assertIn("SRT_FAIL_FAST: 1", test_flow)
-            self.assertIn("SRT_SKIP_FINAL_CLEANUP: 1", test_flow)
+            self.assertIn("SRT_FAIL_FAST: ${{ inputs.device_audit && '0' || '1' }}" if "init-ci-release:" in source else "SRT_FAIL_FAST: 1", test_flow)
+            self.assertIn("SRT_SKIP_FINAL_CLEANUP: 0", test_flow)
             self.assertIn("SRT_SCENARIO_TIMEOUT_SECONDS: 300", test_flow)
             for path in expected_artifacts:
                 self.assertIn(path, artifact)
@@ -2338,7 +2290,8 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn('cargo test -p srx_core --target "$target" --no-run --message-format=json', native_build)
         self.assertIn('item.get("executable")', native_build)
         self.assertIn('bash .github/tests/run-native-tests.sh build/test-flow/native "$MODULE_ABI"', read(".github/tests/run-android-test-flow.sh"))
-        self.assertIn("run-zn-runtime-fixture.sh", read("scripts/verify-test-flow.ps1"))
+        self.assertIn("run-zn-stage.py", read("scripts/verify-test-flow.ps1"))
+        self.assertIn("run-zn-runtime-fixture.sh", read(".github/tests/run-zn-stage.py"))
         self.assertIn('bash .github/tests/run-native-tests.sh "$BUILD_DIR/native" "$MODULE_ABI"', read("scripts/verify-test-flow.sh"))
 
     def test_every_job_is_bounded_and_build_jobs_wait_for_quality(self) -> None:
@@ -2466,16 +2419,15 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn("ADB_SU_MODE", resolve_shell)
         self.assertNotRegex(invoke_shell, r"adb shell .*\|\|\s*adb shell")
 
-    def test_windows_test_flow_polls_boot_property_without_remote_shell_expression(self) -> None:
+    def test_local_test_flow_uses_the_same_bounded_boot_check(self) -> None:
         script = read("scripts/verify-test-flow.ps1")
-        wait = section(script, "function Wait-DeviceBootCompleted", "function Assert-ModuleRuntimeState")
-        self.assertIn('Invoke-Checked -FilePath "adb" -Arguments @("wait-for-device")', wait)
-        self.assertIn("adb shell getprop sys.boot_completed", wait)
-        self.assertIn('$bootCompleted -eq "1"', wait)
-        self.assertIn("$attempt -le 450", wait)
-        self.assertIn("设备在 900 秒内未完成启动", wait)
-        self.assertNotIn("while [", script)
-        self.assertEqual(2, script.count("Wait-DeviceBootCompleted\n"))
+        shell = read("scripts/verify-test-flow.sh")
+        self.assertIn("Wait-DeviceBootCompleted $beforeBoot", script)
+        self.assertIn('boot --previous "$before_boot"', shell)
+        for entry in (script, shell):
+            self.assertIn("device-preflight.py", entry)
+            self.assertNotIn("wait-for-device", entry)
+        self.assertNotIn("kill-server", script)
 
     def test_basic_all_leaves_media_cleanup_to_the_device_runner(self) -> None:
         runner = read(
@@ -2976,7 +2928,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
     def test_test_flow_waits_for_services_after_module_reboot(self) -> None:
         flow = read(".github/tests/run-android-test-flow.sh")
         post_install = section(
-            flow, 'bash .github/tests/install-storage-redirect-module.sh', "appops set me.fakerqu.test.storageredirect"
+            flow, 'bash .github/tests/install-storage-redirect-module.sh', 'run_setup_phase "验证活动模块摘要"'
         )
         self.assertIn("wait_for_adb_ready", post_install)
         self.assertIn("package_service_deadline", post_install)
@@ -2990,7 +2942,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
             "prepare_device_health\n",
         )
         post_install = section(
-            flow, 'bash .github/tests/install-storage-redirect-module.sh', "appops set me.fakerqu.test.storageredirect"
+            flow, 'bash .github/tests/install-storage-redirect-module.sh', 'run_setup_phase "验证活动模块摘要"'
         )
 
         self.assertIn("service call window 137 i32 0", workaround)
@@ -3039,7 +2991,7 @@ timeout() {
 }
 print_storage_state() { :; }
 '''
-            run = subprocess.run(["bash", "-c", driver + wait + "\nwait_storage_ready preflight 1"],
+            run = subprocess.run([BASH, "-c", driver + wait + "\nwait_storage_ready preflight 1"],
                                  cwd=directory, capture_output=True, text=True, timeout=5)
             self.assertEqual(0, run.returncode, run.stderr)
             self.assertTrue((Path(directory) / "received").exists())
@@ -3053,7 +3005,7 @@ print_storage_state() { :; }
         self.assertIn("adb_su_timeout()", root)
         self.assertIn('adb_su_timeout 30 ": > \'$LOG_PATH\' 2>/dev/null || true"', start)
         self.assertNotRegex(flow, r"timeout(?: --foreground)? [0-9]+s? adb_su(?:\s|$)")
-        self.assertIn('adb_su_timeout "$host_timeout_seconds"', section(flow, "wait_app_mount_confirmed()", "scenario_from_label()"))
+        self.assertIn('--seconds', section(flow, "wait_app_mount_confirmed()", "scenario_from_label()"))
         self.assertIn('adb_su_timeout "$host_timeout_seconds"', section(flow, "wait_service_result()", "scenario_from_label()"))
         self.assertIn('adb_su_timeout "$host_timeout_seconds"', section(flow, "wait_config_applied()", "service_case_timeout_seconds()"))
 
@@ -3165,7 +3117,7 @@ print_storage_state() { :; }
         flow = read(".github/tests/run-storage-redirect-scenarios.sh")
         query = section(flow, "media_provider_query_ready()", "wait_media_provider_ready()")
         self.assertIn('timeout 15s adb shell content query', query)
-        self.assertIn("Error while accessing provider:media", query)
+        self.assertIn("No result found.", query)
         readiness = section(flow, "wait_media_provider_ready()", "media_provider_pid()")
         self.assertIn("local uris=(\"content://media/external_primary/file\")", readiness)
         hook = section(flow, "ensure_media_provider_hook_ready()", "restart_media_provider_with_hook_ready()")
@@ -3388,10 +3340,7 @@ print_storage_state() { :; }
         self.assertNotIn("write_mount_status_marker", daemon_mount)
 
         confirm = section(self.bash, "wait_app_mount_confirmed() {", "\nscenario_from_label() {")
-        self.assertIn("app mount confirmed pid=", confirm)
-        # 变量在 shell 双引号里写作 \$pid，这里只锚定不随转义变化的部分。
-        self.assertIn("daemon mount pkg=$APP_ID", confirm)
-        self.assertIn("op=Reload ok=true", confirm)
+        self.assertIn("confirm-app-mount.py", confirm)
         self.assertNotIn(".srx_mount_status_", confirm)
 
     def test_namespace_redirect_mount_rule_matches_real_mountinfo(self) -> None:
@@ -3739,7 +3688,9 @@ print_storage_state() { :; }
         ]
         for name, script in (("bash", self.bash), ("powershell", self.powershell)):
             for token in stable:
-                self.assertIn(token, script, f"{name} 脚本缺少稳定的对外日志串 `{token}`")
+                matcher = read(".github/tests/confirm-app-mount.py")
+                self.assertTrue(token in script or token.split(" pkg=")[0] in matcher or
+                                token == "op=Reload ok=true" and all(t in matcher for t in token.split()), token)
             for token in volatile:
                 self.assertNotIn(
                     token,
@@ -3748,45 +3699,10 @@ print_storage_state() { :; }
                     "诊断字段属实现细节，应改为匹配稳定串或断言物理状态",
                 )
 
-        # 挂载确认必须两脚本一致地认「应用侧」与「daemon 重挂」两条日志。
-        # 只认应用侧那一条时，仅由 daemon 重挂的场景（热更新后的 reconcile）会在这里空等超时——
-        # `.ps1` 曾经就是这样落后于 `.sh` 的。
-        #
-        # 断言前先剔除注释行：函数注释里也会提到这两个日志名，只断言裸串会被注释满足，
-        # 把真正的代码删掉也测不出来（反向验证踩过）。
-        confirm_bash = section(
-            self.bash, "wait_app_mount_confirmed() {", "\nscenario_from_label() {"
-        )
-        confirm_ps = section(
-            self.powershell, "function Wait-AppMountConfirmed {", "\nfunction "
-        )
-        for name, body in (("bash", confirm_bash), ("powershell", confirm_ps)):
-            code = "\n".join(
-                line for line in body.splitlines() if not line.strip().startswith("#")
-            )
-            self.assertIn(
-                "app mount confirmed pid=", code, f"{name} 缺少应用侧确认串"
-            )
-            self.assertIn(
-                "op=Reload ok=true",
-                code,
-                f"{name} 的挂载确认缺少 daemon 重挂串"
-                "（`daemon mount pkg=... op=Reload ok=true`）",
-            )
-            self.assertIn("perf companion mount pkg=", code, f"{name} 缺少 companion 挂载确认串")
-            # 三条串必须被同一个匹配表达式用上，不能只是定义后不用。
-            # `.ps1` 在 PowerShell here-string 里写作 `` `$confirmed|`$daemon ``（`$` 被反引号转义），
-            # 因此按「同一行 grep -Eq 同时含两个变量名」判定，不比较字面写法。
-            combined = [
-                line
-                for line in code.splitlines()
-                if "grep -Eq" in line
-                and "$confirmed" in line
-                and "$daemon" in line
-                and ("$companion" in line or "`$companion" in line)
-            ]
-            self.assertTrue(combined, f"{name} 未把三类串一起用于匹配")
-            self.assertNotIn("tail -240", code, f"{name} 不应截断本次启动日志，避免 companion 成功行被挤出尾部")
+        matcher = read(".github/tests/confirm-app-mount.py")
+        self.assertIn('confirmed(line, args.package, pid)', matcher)
+        for script in (self.bash, self.powershell):
+            self.assertIn("confirm-app-mount.py", script)
 
     def test_powershell_runner_matches_bash_mountinfo_recheck(self) -> None:
         """`.ps1` 必须与 `.sh` 一样，在挂载确认后独立复核挂载点。
@@ -4058,7 +3974,7 @@ adb_su_timeout() {
             for mode, success, attempts in [("good", True, 0), ("bad", False, 6), ("recover", True, 1)]:
                 with self.subTest(mode=mode):
                     run = subprocess.run(
-                        ["bash", "-c", driver + helper + "\nwait_download_provider_ready"],
+                        [BASH, "-c", driver + helper + "\nwait_download_provider_ready"],
                         cwd=temp, env=dict(os.environ, MODE=mode, MARKER="first-attempt"),
                         capture_output=True, text=True, timeout=10,
                     )

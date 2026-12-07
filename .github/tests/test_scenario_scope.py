@@ -338,6 +338,8 @@ class ScenarioScopeParseTest(unittest.TestCase):
                     "scenarios": "29",
                     "scenario_limited": True,
                     "validation_mode": "scope",
+                    "probe": "",
+                    "probe_reduced": False,
                     "publish_ci": False,
                     "test_flow_timeout_minutes": 17,
                     "test_flow_job_timeout_minutes": 32,

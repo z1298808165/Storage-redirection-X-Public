@@ -61,6 +61,8 @@ int main(int argc, char **argv) {
     }
     bool allowed = !strcmp(target, "/storage/emulated");
     snprintf(expected, sizeof(expected), "/storage/emulated/%d", user);
+    bool foreign_user_root = !strcmp(mode, "foreign") && !strcmp(target, expected);
+    allowed |= foreign_user_root;
     allowed |= !strcmp(mode, "missing") && !strcmp(target, expected);
     const char *views[] = {"user", "installer", "androidwritable"};
     for (size_t i = 0; i < sizeof(views) / sizeof(*views); ++i) {
@@ -97,7 +99,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "fault requires the expected storage view\n");
         return 1;
     }
-    if (mount(NULL, target, NULL, MS_PRIVATE, NULL)) fail("isolate target");
+    // 用户目录本身可能不是挂载点，先隔离承载它的已核验存储根。
+    if (mount(NULL, foreign_user_root ? "/storage/emulated" : target, NULL, MS_PRIVATE, NULL)) fail("isolate target");
     if (!strcmp(mode, "replace") || !strcmp(mode, "missing")) {
         // 只摘测试前确认的 SRX 层，遇到其它超级块立即停止。
         unsigned count = 0;
