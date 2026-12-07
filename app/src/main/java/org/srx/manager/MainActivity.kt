@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.rememberPagerState
@@ -47,6 +48,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -76,11 +79,14 @@ import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
 import com.kyant.backdrop.backdrops.rememberCombinedBackdrop as rememberKyantCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
 import io.github.suqi8.coui.kmp.basic.InfiniteProgressIndicator as CouiInfiniteProgressIndicator
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import org.srx.manager.data.AppFilter
 import org.srx.manager.data.BottomBarStyle
 import org.srx.manager.data.ConfigTemplate
+import org.srx.manager.data.LogEntry
 import org.srx.manager.data.UiPreferences
 import org.srx.manager.data.UiThemeMode
 import org.srx.manager.data.UiThemeStyle
@@ -513,7 +519,8 @@ private fun SrxManagerApp(
     }
   }
   val scope = rememberCoroutineScope()
-  val state by viewModel.state.collectAsStateWithLifecycle()
+  val stateHolder = viewModel.state.collectAsStateWithLifecycle()
+  val state by stateHolder
   var page by navState.page
   var pageHistory by navState.pageHistory
   var themeRouteOpen by navState.themeRouteOpen
@@ -613,6 +620,12 @@ private fun SrxManagerApp(
           // 不变，只有栈顶变化能重新触发，否则列表带着旧位置回来却不再滚顶。
           logsListState.scrollToItem(0)
           viewModel.refreshLogs()
+          // 刷新的结果是异步落地的：上面这次 scrollToItem 对齐的是旧列表，新记录一插入，
+          // LazyColumn 会按 key 锚定「旧的第一个可见项」，把新记录留在视口上方——
+          // 表现出来就是「最上面那条只露出下半截，真正的头两条被顶出去了」
+          // （2026-12-07 真机：导出备份后回到监视页，16:34 的备份记录不可见）。
+          // 因此等这次刷新的数据真正进入列表后再对齐一次，由数据身份变化驱动，不用定时器。
+          awaitRefreshedLogsThenRealignTop(logsListState) { stateHolder.value.logs }
         }
         else -> Unit
       }
@@ -1271,3 +1284,48 @@ private fun <T : NavigationEventInfo> SrxBackHandler(
       onBackCompleted = { currentOnBack() },
   )
 }
+
+/**
+ * 等这次刷新的日志真正进入列表后再把监视页对齐到顶部。
+ *
+ * 为什么需要第二次对齐：`scrollToItem(0)` 与 `refreshLogs()` 之间隔着一次异步读盘， 第一次对齐发生在旧列表上；新数据一插入，LazyColumn 按 key
+ * 锚定此前的首项， 新记录就被留在视口上方，滚动偏移落在某张卡片中间（真机表现为「最上面一条只露出 下半截」）。这里以「条数 + 首条时间/路径」作为身份，等它变化后再对齐，全程由数据
+ * 驱动，没有任何定时轮询。
+ *
+ * 保护阅读位置：等待期间用户若已开始滑动，就放弃这次对齐——宁可停在用户自己选的 位置，也不把手已经放在屏幕上的读者拽回顶部。
+ */
+private suspend fun awaitRefreshedLogsThenRealignTop(
+    listState: LazyListState,
+    logsProvider: () -> List<LogEntry>,
+) {
+  val before = logsIdentity(logsProvider())
+  val changed =
+      withTimeoutOrNull(LOGS_REALIGN_TIMEOUT_MS) {
+        snapshotFlow { logsIdentity(logsProvider()) }.first { it != before }
+      } != null
+  if (!changed || listState.isScrollInProgress) return
+  // 此刻列表还没按新数据重新测量：它依旧报告「索引 0、偏移 0」，直接
+  // scrollToItem(0) 会被当成原地不动而短路（2026-12-07 模拟器实测：日志里
+  // realigned first=0/0，紧接着新数据量完，锚点落到旧首项的新索引上，新记录
+  // 留在视口上方）。requestScrollToItem 把对齐挂到下一次测量，正好在新数据
+  // 布局完成之后生效；再等一帧复核，处理「请求被旧数据那次测量提前消费」。
+  listState.requestScrollToItem(0)
+  withFrameNanos {}
+  if (listState.isScrollInProgress) return
+  if (listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0) {
+    listState.scrollToItem(0)
+  }
+}
+
+/**
+ * 日志列表的身份指纹：条数 + 首条的时间与路径。
+ *
+ * 只取首条而不是整表哈希：刷新时日志表整体替换，但绝大多数条目的内容不变， 用整表哈希会让「同一份内容重新解析」也被判定成变化，白白多对齐一次。
+ */
+private fun logsIdentity(entries: List<LogEntry>): Int {
+  val first = entries.firstOrNull() ?: return 0
+  return entries.size * 31 + first.timestamp.hashCode() * 7 + first.path.hashCode()
+}
+
+/** 等待刷新结果落地的上限：日志快照是本地读盘，正常在几十毫秒内回来。 */
+private const val LOGS_REALIGN_TIMEOUT_MS = 2_000L
