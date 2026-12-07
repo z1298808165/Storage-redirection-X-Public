@@ -1,3 +1,4 @@
+use crate::monitor::RecentPrivateOwnerIdentity;
 use crate::platform::proc_identity::{AttributionBoundary, RequestIdentity, attribution_boundary};
 
 /// 仅对带 `field_encoding=percent` 的记录调用；旧日志中的百分号保持字面值。
@@ -184,6 +185,21 @@ pub(super) fn enrich_monitor_record_identity(message: &str) -> Option<String> {
     if crate::redirect::policy::get_uid_for_package_in_user(label, uid / 100000) == uid {
         return None;
     }
+    // 中间层代写进程（SAF 桥/下载提供器/MTP）的进程身份按政策不构成来源：不能
+    // 把 hook 侧已按 hint 归出的发起方冲回中间层。先按同路径 hint 链回查登记的
+    // 发起方（与观察行 correlation 同一数据源），命中则改写为 hint 归属；查不到
+    // 再落回进程身份，保持既有行为。
+    if crate::redirect::policy::is_attribution_intermediate_package(&identity.package)
+        && let Some(hint) = monitor_path_hint_identity(message, uid)
+    {
+        return Some(rewrite_monitor_identity(
+            message,
+            &hint.package_name,
+            hint.source,
+            hint.confidence,
+            Some(&identity),
+        ));
+    }
     let cross_thread = monitor_field(message, "caller_evidence") == Some("cross_thread");
     let reliability = if cross_thread { "medium" } else { "high" };
     let (label, method, reliability) = if !identity.package.is_empty() {
@@ -200,6 +216,24 @@ pub(super) fn enrich_monitor_record_identity(message: &str) -> Option<String> {
         reliability,
         Some(&identity),
     ))
+}
+
+/// 中间层代写进程的请求行按同路径 hint 链回查登记的发起方；数据源与观察行的
+/// correlation 一致（30 秒窗口、精确路径匹配）。路径取记录第 5 列并按
+/// field_encoding 解码，`/data/media/` 形态先归一为 `/storage/emulated/`。
+fn monitor_path_hint_identity(message: &str, uid: i32) -> Option<RecentPrivateOwnerIdentity> {
+    let raw_path = message.split('|').nth(4)?;
+    let path = if monitor_field(message, "field_encoding") == Some("percent") {
+        decode(raw_path)
+    } else {
+        std::borrow::Cow::Borrowed(raw_path)
+    };
+    let normalized = if path.starts_with("/data/media/") {
+        std::borrow::Cow::Owned(crate::platform::paths::data_media_to_storage_path(&path))
+    } else {
+        path
+    };
+    crate::monitor::infer_recent_path_caller_identity(&normalized, uid / 100000)
 }
 
 pub(super) fn rewrite_monitor_identity(

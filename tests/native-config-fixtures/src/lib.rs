@@ -26,6 +26,15 @@ pub mod redirect {
 }
 
 pub mod monitor {
+    // identity.rs 的中间层 hint 回查在夹具内取桩：harness 不模拟 hint 持久化，
+    // 推断始终 miss（等价于 30 秒窗口内无同路径登记），归因落回进程身份。
+    pub struct RecentPrivateOwnerIdentity {
+        pub package_name: String,
+        pub source: &'static str,
+        pub confidence: &'static str,
+        pub correlation_id: String,
+    }
+
     pub fn remember_public_path_caller_hint_with_op_filter(
         _path: &str,
         _package: &str,
@@ -36,6 +45,13 @@ pub mod monitor {
         _correlation: &str,
     ) -> String {
         String::new()
+    }
+
+    pub fn infer_recent_path_caller_identity(
+        _path: &str,
+        _user_id: i32,
+    ) -> Option<RecentPrivateOwnerIdentity> {
+        None
     }
 }
 pub mod log_identity {

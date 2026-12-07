@@ -14,7 +14,7 @@ pub(crate) use source_hint::infer_public_path_package_name;
 // daemon_monitor 消费，lib 视角未使用（源码被 bin #[path] 再编译的两侧差异）。
 #[allow(unused_imports)]
 pub(crate) use source_hint::{
-    has_recent_public_path_request, infer_recent_path_caller_identity,
+    RecentPrivateOwnerIdentity, has_recent_public_path_request, infer_recent_path_caller_identity,
     remember_private_path_caller_hint, remember_private_path_caller_hint_in_memory,
     remember_private_path_caller_uid_hint_in_memory, remember_private_path_owner_hint,
     remember_public_path_caller_hint, remember_saf_path_caller_hint,
@@ -1292,7 +1292,15 @@ fn resolve_caller_info_for_path(
                 || task.package == state.package_name
                 || policy::is_system_writer_package(&task.package))
     });
+    // 中间层代写进程（SAF 桥/下载提供器/MTP）的身份按政策不构成来源：即使有
+    // 请求任务也不能据此早退，必须落到下面的同路径 hint 链，回查 SAF/
+    // provider_open 登记的真实发起方。hint 有 30 秒窗口且按精确路径匹配，
+    // 不会借到另一条请求的路径历史。判据用请求方包名（快照解析对中间层
+    // 返回 unknown，identity.package_name 为空不可用）。
+    let identity_is_intermediate = is_intermediate_caller_package(&identity.package_name)
+        || is_intermediate_caller_package(caller_package);
     if !task_is_writer_self
+        && !identity_is_intermediate
         && (crate::hook::is_current_caller_scope_active()
             || caller_identity.task.is_some()
             || (caller_uid >= 0 && !policy::is_shared_uid_process(caller_uid)))

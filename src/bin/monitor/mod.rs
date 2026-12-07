@@ -9,6 +9,6 @@ fn is_caller_attribution_stopped() -> bool {
 }
 
 pub(crate) use source_hint::{
-    has_recent_public_path_request, infer_public_path_package_name,
+    RecentPrivateOwnerIdentity, has_recent_public_path_request, infer_public_path_package_name,
     infer_recent_path_caller_identity, remember_public_path_caller_hint_with_op_filter,
 };
