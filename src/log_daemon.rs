@@ -13,7 +13,7 @@ use libc::{
     close, cmsghdr, iovec, msghdr, poll, pollfd, recvmsg, sendto, setsockopt, sockaddr,
     sockaddr_un, socket, ucred,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::mem;
@@ -76,7 +76,7 @@ const CONTROL_RECONCILE_RUNNING: &str = "reconcile-running";
 const CONTROL_REGISTER_POLICY_PREFIX: &str = "register-policy:";
 const STATS_SCHEMA: &str = "2";
 
-static RECONCILE_REQUEST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static RECONCILE_REQUEST: OnceLock<Mutex<VecDeque<ReconcileRequest>>> = OnceLock::new();
 static POLICY_REGISTER_REQUEST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static DAEMON_WAKE_EVENTFD: AtomicI32 = AtomicI32::new(-1);
 
@@ -101,9 +101,48 @@ fn wake_daemon() {
     }
 }
 
-fn reconcile_request_slot() -> &'static Mutex<Option<String>> {
-    RECONCILE_REQUEST.get_or_init(|| Mutex::new(None))
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReconcileRequest {
+    pub id: String,
+    pub packages: Option<Vec<String>>,
 }
+
+impl ReconcileRequest {
+    fn parse(command: &str) -> Option<Self> {
+        let (id, packages) = if command == CONTROL_RECONCILE_RUNNING {
+            ("legacy", None)
+        } else if let Some(id) = command.strip_prefix("reconcile-running:") {
+            (id, None)
+        } else {
+            let (id, list) = command.strip_prefix("reconcile-app:")?.split_once(':')?;
+            let packages: Vec<String> = list.split(',').map(str::to_owned).collect();
+            if packages.iter().any(|p| {
+                p.is_empty()
+                    || !p
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }) {
+                return None;
+            }
+            (id, Some(packages))
+        };
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return None;
+        }
+        Some(Self {
+            id: id.into(),
+            packages,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/native-unit/targeted_reconcile.rs"]
+mod targeted_reconcile_tests;
 
 /// companion 请求 daemon 为指定应用（`<pkg>:<pid>`）即时预登记宿主策略。
 ///
@@ -160,11 +199,16 @@ pub fn send_control(command: &str) -> io::Result<()> {
     result
 }
 
-pub fn take_reconcile_request() -> Option<String> {
-    reconcile_request_slot()
+pub fn take_reconcile_request() -> Option<ReconcileRequest> {
+    let mut queue = RECONCILE_REQUEST
+        .get_or_init(Default::default)
         .lock()
-        .ok()
-        .and_then(|mut request| request.take())
+        .ok()?;
+    let next = queue.pop_front();
+    if !queue.is_empty() {
+        wake_daemon();
+    }
+    next
 }
 
 fn send_control_packet(fd: i32, command: &str) -> io::Result<()> {
@@ -762,20 +806,11 @@ impl LogState {
             }
             CONTROL_FLUSH_ALL => self.flush_pending(),
             CONTROL_RESET_STATS => self.reset_stats(),
-            CONTROL_RECONCILE_RUNNING => {
-                if let Ok(mut request) = reconcile_request_slot().lock() {
-                    // quality-allow(chinese-language): legacy 是控制协议的固定请求标识，供旧调用方保留完成日志语义。
-                    *request = Some("legacy".to_string());
-                    wake_daemon();
-                }
-            }
-            command if command.starts_with("reconcile-running:") => {
-                let token = command.trim_start_matches("reconcile-running:");
-                if !token.is_empty()
-                    && let Ok(mut request) = reconcile_request_slot().lock()
+            command if command.starts_with("reconcile-") => {
+                if let Some(request) = ReconcileRequest::parse(command)
+                    && let Ok(mut queue) = RECONCILE_REQUEST.get_or_init(Default::default).lock()
                 {
-                    // quality-allow(chinese-language): token 来自控制协议，作为机器匹配字段必须保持原值。
-                    *request = Some(token.to_string());
+                    queue.push_back(request);
                     wake_daemon();
                 }
             }

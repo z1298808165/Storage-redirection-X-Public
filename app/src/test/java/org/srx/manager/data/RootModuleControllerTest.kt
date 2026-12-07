@@ -9,6 +9,28 @@ import org.srx.manager.root.shellQuote
 
 class RootModuleControllerTest {
   @Test
+  fun reconcileWaitsForCompletion() = runBlocking {
+    val shell =
+        CapturingShell(
+            ShellResult(0, "enabled", ""),
+            ShellResult(0, "running app remount completed request=1 applied=true", ""),
+        )
+    val controller = RootModuleController(shell)
+
+    assertTrue(controller.reconcileRunningApps(listOf("com.example.app", "com.example.app")))
+
+    assertTrue(shell.invocations.last().command.contains("reconcile-app 'com.example.app'"))
+  }
+
+  @Test
+  fun runningAppReconcileSkipsForDisabledModule() = runBlocking {
+    val shell = CapturingShell(ShellResult(0, "disabled", ""))
+
+    assertTrue(RootModuleController(shell).reconcileRunningApps(listOf("com.example.app")))
+    assertEquals(1, shell.invocations.size)
+  }
+
+  @Test
   fun statusParsesKnownSrxctlOutputs() = runBlocking {
     val cases =
         mapOf(

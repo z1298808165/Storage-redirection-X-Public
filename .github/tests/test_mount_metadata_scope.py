@@ -328,7 +328,7 @@ class MountMetadataScopeTest(unittest.TestCase):
         # daemon 侧必须在 fork 之前准备：子进程只允许 setns/mount/write，禁止堆分配。
         self.assertLess(
             daemon.index("prepare_mapping_target_dirs(request);"),
-            daemon.index("run_mount_in_forked_child(request);"),
+            daemon.index("run_mount_in_forked_child(request, start)"),
         )
         companion = read("src/lifecycle/companion_mount.rs")
         self.assertIn("mount_mgr.prepare_mapping_target_dirs(", companion)

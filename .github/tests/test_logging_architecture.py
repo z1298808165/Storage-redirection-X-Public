@@ -385,6 +385,53 @@ fn main() {{
             call = re.search(r'record_mount_identity\(\s*"%s"' % tag, read(path))
             self.assertIsNotNone(call, f"{path} 必须登记挂载身份账本")
 
+    def test_delayed_reload_checks_current_owner_under_mount_lock(self) -> None:
+        mount = read("src/daemon_mount.rs")
+        execute = extract_fn(mount, "execute_mount_request")
+        self.assertLess(execute.index("try_mount_transaction"), execute.index("queued_reload_is_current"))
+        self.assertLess(execute.index("queued_reload_is_current"), execute.index("run_mount_in_forked_child"))
+        check = extract_fn(mount, "queued_reload_is_current")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            source = path / "queued.rs"
+            source.write_text("""
+struct MountRequest { pid: i32, package_name: String, current: bool }
+fn has_current_mount_state(r: &MountRequest) -> bool { r.current }
+fn shared_host_ready_for_fallback(_: &MountRequest) -> bool { false }
+mod mount_identity {
+    #[derive(Clone)] pub struct Ledger { pub target_pid: i32, pub package_name: String,
+        pub target_start_time: u64, pub poisoned: bool, pub live: bool }
+    impl Ledger { pub fn is_poisoned(&self) -> bool { self.poisoned } }
+    pub static ENTRY: std::sync::Mutex<Option<Ledger>> = std::sync::Mutex::new(None);
+    pub fn load(_: &str, _: i32) -> Option<Ledger> { ENTRY.lock().unwrap().clone() }
+    pub fn recorded_mounts_current(l: &Ledger) -> bool { l.live }
+}
+""" + check + """
+fn main() {
+    use mount_identity::{Ledger, ENTRY};
+    let mut request = MountRequest { pid: 15, package_name: "app".into(), current: true };
+    let ledger = Ledger { target_pid: 15, package_name: "app".into(), target_start_time: 7,
+                          poisoned: false, live: true };
+    assert!(!queued_reload_is_current(&request, Some(7)));
+    *ENTRY.lock().unwrap() = Some(ledger.clone());
+    assert!(queued_reload_is_current(&request, Some(7)));
+    for bad in [Ledger { target_pid: 16, ..ledger.clone() },
+                Ledger { target_start_time: 8, ..ledger.clone() },
+                Ledger { package_name: "other".into(), ..ledger.clone() },
+                Ledger { poisoned: true, ..ledger.clone() },
+                Ledger { live: false, ..ledger.clone() }] {
+        *ENTRY.lock().unwrap() = Some(bad);
+        assert!(!queued_reload_is_current(&request, Some(7)));
+    }
+    *ENTRY.lock().unwrap() = Some(ledger);
+    request.current = false;
+    assert!(!queued_reload_is_current(&request, Some(7)));
+}
+""", encoding="utf8")
+            binary = path / "queued"
+            subprocess.run(["rustc", "--edition=2024", str(source), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_reconcile_remount_is_idempotent(self) -> None:
         """reconcile 重挂必须有幂等判据，否则对已收敛的应用反复叠加挂载层。
 
@@ -397,22 +444,32 @@ fn main() {{
         守卫锁定：判据存在且被调用；幂等跳过排在其它分支之前；显式请求（Forced）不受跳过影响。
         """
         daemon = read("src/daemon.rs")
-        self.assertIn("fn should_skip_as_current(&self)", daemon)
-        self.assertIn("is_mount_current", daemon)
-        loop = section(
-            daemon,
-            "for offset in 0..plans.len() {",
-            "\n    if should_log_reconcile_summary(",
-        )
-        # 跳过必须排在 Prewarm/MissingOnly 分支之前，否则那些分支会先放行。
-        self.assertLess(
-            loop.index("plan.should_skip_as_current()"),
-            loop.index("should_run_in_prewarm()"),
-        )
-        # 显式请求要能强制重挂，不能被幂等判据吞掉。
-        self.assertIn("mode != ReconcileMode::Forced && plan.should_skip_as_current()", loop)
-        self.assertIn("ReconcileMode::Forced", daemon)
-
+        decision = extract_fn(daemon, "should_skip_as_current")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            probe = path / "decision.rs"
+            probe.write_text("""
+#[derive(Clone,Copy,PartialEq)] enum ReconcileMode { Forced, Full }
+mod daemon_mount { #[derive(Clone,Copy,PartialEq)] pub enum HostUpdate { NotApplicable, Reconcile } }
+""" + decision + """
+fn main() {
+    use daemon_mount::HostUpdate::*;
+    for mode in [ReconcileMode::Forced, ReconcileMode::Full] {
+        for incremental in [true, false] {
+            for current in [true, false] {
+                assert_eq!(should_skip_as_current(mode, incremental, current, NotApplicable),
+                           current && (incremental || mode == ReconcileMode::Full));
+                assert!(!should_skip_as_current(mode, incremental, current, Reconcile));
+            }
+        }
+    }
+}""", encoding="utf8")
+            binary = path / "decision"
+            subprocess.run(["rustc", "--edition=2024", str(probe), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+        loop = section(daemon, "for offset in 0..plans.len() {", "if should_log_reconcile_summary(")
+        self.assertLess(loop.index("try_fast_update_shared_host("), loop.index("should_skip_as_current("))
+        self.assertLess(loop.index("should_skip_as_current("), loop.index("should_run_in_prewarm()"))
         # 判据本身：状态健康 + 记录的配置指纹与当前一致。
         mount = read("src/daemon_mount.rs")
         self.assertIn("pub fn has_current_mount_state(request: &MountRequest) -> bool", mount)

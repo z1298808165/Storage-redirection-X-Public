@@ -19,6 +19,48 @@ def section(path, first, following):
 
 @unittest.skipUnless(BASH and PWSH and os.name == "posix", "需要 POSIX Bash 和 PowerShell")
 class RemountReceiptTest(unittest.TestCase):
+    def test_targeted_app_reconcile_waits_for_package_request(self):
+        ctl = "assets/zygisk_module/bin/srxctl"
+        control = (
+            section(ctl, "remount_fail_reason()", "\n}\n") + "\n}\n"
+            + section(ctl, "running_app_remount_completed_count()", "wait_for_media_provider_hot_reload()")
+            + section(ctl, "request_running_app_remount()", "\n}\n")
+            + "\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/"bin").mkdir()
+            daemon = root/"bin/srx_daemon"
+            daemon.write_text(
+                '#!/bin/sh\nprintf "%s" "$2" > control-request\nrequest=${2#reconcile-app:}\nrequest=${request%%:*}\n'
+                'if [ "$MODE" = reject ]; then printf "running app remount rejected request=%s reason=config-reload\\n" "$request" >> "$RUNNING_LOG_FILE"; exit 0; fi\n'
+                'if [ "$MODE" = mount ]; then printf "running app remount rejected request=%s reason=mount\\n" "$request" >> "$RUNNING_LOG_FILE"; exit 0; fi\n'
+                'printf "running app remount completed request=%s applied=true\\n" "$request" >> "$RUNNING_LOG_FILE"\n',
+                encoding="utf8",
+            )
+            daemon.chmod(0o755)
+            script = root/"run.sh"
+            script.write_text(
+                control + f'\nMODDIR={root}; export RUNNING_LOG_FILE={root}/running.log\n'
+                'log_ctl() { :; }; is_daemon_alive() { return 0; }; '
+                'usleep() { :; }; request_running_app_remount 1 com.example.app,com.example.peer\n',
+                encoding="utf8",
+            )
+            result = subprocess.run([BASH,str(script)],cwd=root,capture_output=True,text=True,timeout=8)
+            log = (root/"running.log").read_text() if (root/"running.log").exists() else "<missing running log>"
+            control_request = (root/"control-request").read_text() if (root/"control-request").exists() else "<missing control request>"
+            self.assertEqual(0,result.returncode,result.stdout + result.stderr + log + control_request)
+            self.assertRegex((root/"running.log").read_text(),r"request=[0-9]+-[0-9]+")
+            completed = (root/"running.log").read_text().split("request=")[1].split()[0]
+            self.assertEqual(f"reconcile-app:{completed}:com.example.app,com.example.peer", (root/"control-request").read_text())
+            (root/"running.log").unlink()
+            rejected = subprocess.run([BASH,str(script)],cwd=root,env=os.environ|{"MODE":"reject"},capture_output=True,text=True,timeout=8)
+            self.assertEqual(1,rejected.returncode)
+            self.assertEqual("remount_reason=config-reload-failed\n",rejected.stdout)
+            mount = subprocess.run([BASH, str(script)], cwd=root, env=os.environ | {"MODE":"mount"},
+                                   capture_output=True, text=True, timeout=8)
+            self.assertEqual((1, "remount_reason=mount-failed\n"), (mount.returncode, mount.stdout))
+
     def test_missing_provider_reports_reason_to_app(self):
         ctl = ROOT / "assets/zygisk_module/bin/srxctl"
         command = 'pidof() { return 1; }; log() { :; }; source "$0" remount-running'

@@ -31,6 +31,36 @@ def extract_fn(source: str, name: str) -> str:
 
 
 class HostAttachResultTest(unittest.TestCase):
+    def test_restore_moves_the_saved_mount_and_preserves_unowned_layers(self):
+        source = (ROOT / "src/fuse_host.rs").read_text(encoding="utf8")
+        template = (ROOT / ".github/tests/harness/restore_saved_view.rs").read_text(encoding="utf8")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "restore.rs"
+            path.write_text(template.replace("// __RESTORE__", extract_fn(source, "restore_saved_view")), encoding="utf8")
+            binary = path.with_suffix(".exe" if os.name == "nt" else "")
+            subprocess.run(["rustc", "--edition=2024", str(path), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+    def test_saved_mount_move_rechecks_topmost_mount_after_opening_it(self) -> None:
+        source = (ROOT / "src/fuse_host.rs").read_text(encoding="utf8")
+        move = extract_fn(source, "move_view_mount")
+        self.assertLess(move.index('strip_prefix("mnt_id:")'), move.index("try_topmost_live_mount(0, source)"))
+        self.assertLess(move.index("try_topmost_live_mount(0, source)"), move.index("move_detached_mount(fd.get(), &dest)"))
+
+    def test_saved_system_view_recovery_requires_exact_receipt_before_discard(self) -> None:
+        source = (ROOT / "src/fuse_host.rs").read_text(encoding="utf8")
+        discard = extract_fn(source, "discard_stale_saved_view")
+        self.assertLess(discard.index("saved_view_receipt_matches("), discard.index("umount2("))
+        self.assertLess(discard.index("try_topmost_live_mount(0, saved)"), discard.index("umount2("))
+        self.assertLess(discard.index("try_live_mounts_at(0, saved)"), discard.index("remove_saved_view_receipt("))
+        self.assertLess(discard.index("is_system_storage_view("), discard.index("umount2("))
+
+    def test_restore_saved_view_never_discards_an_unreceipted_mount(self) -> None:
+        source = (ROOT / "src/fuse_host.rs").read_text(encoding="utf8")
+        restore = extract_fn(source, "restore_saved_view")
+        self.assertLess(restore.index("discard_stale_saved_view("), restore.index("detach_all_layers_at_target("))
+        self.assertIn("is_system_storage_view(target, &original", restore)
+
     def test_failure_exits_send_one_result(self) -> None:
         """执行生产代码，覆盖命名空间、克隆、挂载、复核和回包失败。"""
         rustc = shutil.which("rustc")

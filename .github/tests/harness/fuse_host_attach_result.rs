@@ -247,6 +247,8 @@ fn move_detached_mount(_: i32, _: &CStr) -> Result<(), i32> {
     }
 }
 // 主目标替换前的传播降级成功；传播失败由附着后的路径单独注入。
+fn park_system_view(_: &str, _: i32) -> Result<bool, ()> { Ok(false) }
+fn restore_saved_view(_: &str, _: i32) -> Result<bool, ()> { Ok(false) }
 fn make_mount_slave_only(_: &CStr) -> bool {
     true
 }

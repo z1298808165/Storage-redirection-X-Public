@@ -1,6 +1,7 @@
 package org.srx.manager.data
 
 import org.srx.manager.root.ShellExecutor
+import org.srx.manager.root.isSafePackageName
 import org.srx.manager.root.shellQuote
 
 private const val StatusSectionMarker = "__SRX_STATUS__"
@@ -30,6 +31,34 @@ class RootModuleController(
         failureReason = parseRemountFailReason(result.stdout),
     )
   }
+
+  suspend fun reconcileRunningApps(packageNames: Collection<String>): Boolean {
+    val packages = packageNames.filter(::isSafePackageName).distinct().sorted()
+    if (packages.isEmpty()) return true
+    return when (status()) {
+      ModuleStatus.Disabled -> true
+      ModuleStatus.RebootRequired -> false
+      ModuleStatus.Unknown -> false
+      ModuleStatus.Enabled ->
+          shell
+              .exec(
+                  withSrxCtlFallback(
+                      "reconcile-app ${shellQuote(packages.joinToString(","))}",
+                      "exit 1",
+                  )
+              )
+              .isSuccess
+    }
+  }
+
+  suspend fun reconcileRunningApps(): Boolean =
+      when (status()) {
+        ModuleStatus.Disabled -> true
+        ModuleStatus.RebootRequired -> false
+        ModuleStatus.Enabled ->
+            shell.exec(withSrxCtlFallback("reconcile-running", "exit 1")).isSuccess
+        ModuleStatus.Unknown -> false
+      }
 
   private fun parseRemountFailReason(stdout: String): String? =
       Regex("remount_reason=([a-z0-9-]+)").find(stdout)?.groupValues?.get(1)

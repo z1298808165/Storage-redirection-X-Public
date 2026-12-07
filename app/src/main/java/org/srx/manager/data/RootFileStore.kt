@@ -17,12 +17,12 @@ class RootFileStore(
 ) {
   suspend fun read(path: String): String = shell.exec("cat ${shellQuote(path)} 2>/dev/null").stdout
 
-  suspend fun readOptionalConfig(path: String): String? {
+  suspend fun readOptionalConfig(path: String, encoded: Boolean = false): String? {
     val dir = shellQuote(path.substringBeforeLast('/'))
     val file = shellQuote(path)
     val result =
         shell.exec(
-            "[ -d $dir ] && [ -x $dir ] || exit 1; [ -e $file ] || exit 44; [ -f $file ] && [ -r $file ] || exit 1; cat $file"
+            "[ -d $dir ] && [ -x $dir ] || exit 1; [ -e $file ] || exit 44; [ -f $file ] && [ -r $file ] || exit 1; ${if (encoded) "base64" else "cat"} $file"
         )
     if (result.code == 44) return null
     if (!result.isSuccess)
@@ -93,15 +93,24 @@ class RootFileStore(
       path: String,
       content: String,
       touchAfter: Boolean = false,
+      expected: String? = null,
   ): Boolean {
     if (!isManagedWritePath(path)) return false
     val targetDir = path.substringBeforeLast('/', ConfigDir)
     val encoded = base64Utf8(content)
     val touchCommand = if (touchAfter) " && ${touchConfigCommand()}" else ""
+    val compare =
+        when (expected) {
+          null -> ""
+          "absent" -> "[ ! -e \"\$target\" ] && [ ! -L \"\$target\" ] || exit 73; "
+          else ->
+              "digest=\$(sha256sum < \"\$target\") && [ \"\${digest%% *}\" = ${shellQuote(expected)} ] || exit 73; "
+        }
     val result =
         shell.exec(
             "target=${shellQuote(path)}; target_dir=${shellQuote(targetDir)}; apps=${shellQuote(AppsDir)}; " +
                 (if (path.startsWith("$ConfigDir/")) lockConfig() else "") +
+                compare +
                 "tmp=\$(mktemp /data/local/tmp/srx_manager.XXXXXX) || exit 1; " +
                 "cleanup() { rm -f \"\$tmp\"; }; trap cleanup EXIT; " +
                 "mkdir -p \"\$target_dir\" \"\$apps\" && " +
@@ -109,6 +118,7 @@ class RootFileStore(
                 "chmod 644 \"\$tmp\" && mv \"\$tmp\" \"\$target\"$touchCommand; " +
                 "rc=\$?; trap - EXIT; [ \$rc -eq 0 ] || rm -f \"\$tmp\"; exit \$rc"
         )
+    if (result.code == 73) throw java.io.IOException("应用配置已变化，请重新打开后保存")
     return result.isSuccess
   }
 

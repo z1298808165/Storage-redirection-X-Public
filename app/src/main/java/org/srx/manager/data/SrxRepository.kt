@@ -12,9 +12,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 import org.srx.manager.PerfLog
 import org.srx.manager.root.RootShell
 import org.srx.manager.root.isSafePackageName
+import org.srx.manager.root.isSafeUserId
 
 data class MonitorLogSnapshot(
     val entries: List<LogEntry>,
@@ -158,12 +162,37 @@ internal class SrxRepository(
       readAppConfig(app.packageName)
           ?: AppConfig(users = mapOf(app.userId to UserProfile(enabled = false)))
 
-  suspend fun writeAppConfig(packageName: String, config: AppConfig): Boolean {
-    if (!isSafePackageName(packageName)) return false
-    return writeMergedConfigFile(
-        "$AppsDir/$packageName.json",
-        json.encodeToString(SrxConfigNormalizer.normalizeAppConfig(config)) + "\n",
-    )
+  suspend fun saveEditorProfile(pkg: String, user: String, profile: UserProfile): AppConfig {
+    require(isSafePackageName(pkg) && isSafeUserId(user))
+    val path = "$AppsDir/$pkg.json"
+    val old =
+        fileStore.readOptionalConfig(path, encoded = true)?.let {
+          java.util.Base64.getMimeDecoder().decode(it)
+        }
+    val previous =
+        old?.let { json.parseToJsonElement(it.decodeToString()).jsonObject }
+            ?: JsonObject(emptyMap())
+    val users = previous["users"]?.jsonObject.orEmpty()
+    val normalized =
+        SrxConfigNormalizer.normalizeAppConfig(AppConfig(mapOf(user to profile)))
+            .users
+            .getValue(user)
+    val entry =
+        JsonObject(
+            users[user]?.jsonObject.orEmpty() - "_srx_uninstall_disabled_serial" +
+                json.encodeToJsonElement(normalized).jsonObject
+        )
+    val merged = JsonObject(previous + ("users" to JsonObject(users + (user to entry))))
+    val result = json.decodeFromString<AppConfig>(merged.toString())
+    val digest =
+        old?.let { bytes ->
+          java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") {
+            "%02x".format(it)
+          }
+        } ?: "absent"
+    check(fileStore.write(path, json.encodeToString(merged) + "\n", true, digest)) { "应用配置写入失败" }
+    invalidateConfiguredAppsCache()
+    return result
   }
 
   suspend fun writeAppConfigs(configs: Map<String, AppConfig>): Boolean {
@@ -196,6 +225,9 @@ internal class SrxRepository(
     if (deleted) invalidateConfiguredAppsCache()
     return deleted
   }
+
+  suspend fun reconcileRunningApps(packageNames: Collection<String>): Boolean =
+      moduleController.reconcileRunningApps(packageNames)
 
   suspend fun readTemplates(): List<ConfigTemplate> {
     val text = readFile(TemplatesConfigPath)

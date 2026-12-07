@@ -43,8 +43,6 @@ const MAX_UNMOUNT_PASSES_PER_TARGET: usize = 32;
 const MAX_UNMOUNT_PASSES_HARD_LIMIT: usize = MAX_UNMOUNT_PASSES_PER_TARGET * 4;
 static ACTIVE_MOUNT_PIDS: LazyLock<Mutex<HashSet<i32>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
-static LAST_SUCCESS_BY_PID: LazyLock<Mutex<HashMap<i32, (u64, u64)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountOperation {
     Reload,
@@ -546,7 +544,18 @@ pub fn supervise_mount_request(
         }
         let known_storage_view = matches!(&verdict, MountVerdict::Superseded(_))
             && (system_replacement || host_replacement);
-        let action = fuse_supervisor::plan_recovery(&verdict, health, poisoned, known_storage_view);
+        // 旧账本耗尽预算后，只有当前进程和命名空间中精确匹配的系统替代层可重新核验。
+        let replaced_by_system = target_is_current
+            && current_namespace == Some(ledger.namespace)
+            && visible_is_target
+            && system_replacement
+            && known_storage_view;
+        let action = fuse_supervisor::plan_recovery(
+            &verdict,
+            health,
+            poisoned && !replaced_by_system,
+            known_storage_view,
+        );
         actions.push(action);
     }
 
@@ -664,56 +673,121 @@ pub(crate) fn module_mapped_into(pid: i32) -> Option<bool> {
 /// 这是配置热重载的快速路径：宿主 FUSE 的策略是动态查表，规则变化不需要重新 fork
 /// scoped FUSE 或清理/重建整棵挂载栈。任何身份、端点或挂载源不匹配都返回 false，调用方
 /// 随后继续走完整的清理与回退流程。
-pub(crate) fn try_fast_update_shared_host(request: &MountRequest) -> bool {
-    if request.operation != MountOperation::Reload
-        || !matches!(
-            request.storage_backend_mode,
-            crate::config::StorageBackendMode::Auto
-        )
-        // path_mappings 需要 planner 物化子路径 bind；只更新宿主策略会留下旧根/旧映射层。
-        || !request.path_mappings.is_empty()
-    {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostUpdate {
+    NotApplicable,
+    Applied,
+    Reconcile,
+}
+
+pub(crate) fn try_fast_update_shared_host(
+    request: &MountRequest,
+    expected_start: Option<u64>,
+) -> HostUpdate {
+    use HostUpdate::*;
+    if request.operation != MountOperation::Reload {
+        return NotApplicable;
     }
-    let user_id = crate::platform::user_id_from_uid(request.uid);
-    let storage_root = crate::platform::paths::storage_user_root_for_user(user_id);
-    let Some(live) = crate::mount_identity::topmost_live_mount(request.pid, &storage_root) else {
-        return false;
+    let path = state_file_path(request);
+    let Some(_transaction) = crate::fuse_session::try_mount_transaction(request.pid) else {
+        return Reconcile;
     };
-    if !crate::fuse_host::is_current_host_mount(&live)
+    let Some(recorded_host) = read_fuse_host_session(&path) else {
+        // 旧版本或中断发布缺少宿主标记时，实际宿主层仍须完整核验。
+        let user = crate::platform::user_id_from_uid(request.uid);
+        let target = crate::fuse_redirect::config::host_attach_root_for_user(user);
+        return match mount_identity::try_topmost_live_mount(request.pid, &target) {
+            Ok(Some(live)) if crate::fuse_host::is_module_fuse_mount(&live) => Reconcile,
+            Err(_) => Reconcile,
+            _ => NotApplicable,
+        };
+    };
+    let Some(host) = crate::fuse_host::get_fuse_host() else {
+        return Reconcile;
+    };
+    let host_identity = (host.child_pid, host.child_start_time_ticks);
+    let current_host = || crate::fuse_host::current_identity() == Some(host_identity);
+    if !matches!(
+        request.storage_backend_mode,
+        crate::config::StorageBackendMode::Auto
+    ) || !request.path_mappings.is_empty()
+        || !shared_host_preattach_candidate(request, &scoped_fuse_mount_roots(request))
+        || !crate::fuse_redirect::config::mount_request_has_explicit_rules(request)
+        || (recorded_host.pid, recorded_host.start_time_ticks)
+            != (host.child_pid, Some(host.child_start_time_ticks))
+    {
+        return Reconcile;
+    }
+    let user = crate::platform::user_id_from_uid(request.uid);
+    let target = crate::fuse_redirect::config::host_attach_root_for_user(user);
+    let user_root = paths::storage_user_root_for_user(user);
+    let Ok(content) = std::fs::read_to_string(&path) else {
+        return Reconcile;
+    };
+    let Some(ledger) = mount_identity::load(&request.package_name, request.pid) else {
+        return Reconcile;
+    };
+    let aliases = crate::fuse_host::host_storage_alias_roots(&target, user);
+    let view_current = || {
+        if !current_host()
+            || expected_start != Some(ledger.target_start_time)
+            || ledger.is_poisoned()
+            || !mount_identity::recorded_mounts_current(&ledger)
+            || ledger
+                .mounts
+                .iter()
+                .any(|m| m.dev != host.dev || !aliases.contains(&m.mount_point))
+        {
+            return false;
+        }
+        aliases.iter().all(|alias| {
+            let Some(recorded) = ledger.mounts.iter().find(|m| &m.mount_point == alias) else {
+                return alias != &target && matches!(std::fs::symlink_metadata(format!("/proc/{}/root{alias}", request.pid)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+            };
+            let (visible_path, expected_root) = if target == user_root {
+                (alias.clone(), "/".to_string())
+            } else {
+                (format!("{alias}/{user}"), format!("/{user}"))
+            };
+            mount_identity::try_visible_mount_at(request.pid, &visible_path).is_ok_and(|entry|
+                entry.is_some_and(|(point, live)| point == *alias && live.mount_id == recorded.mount_id
+                    && live.dev == host.dev && live.root == expected_root))
+        })
+    };
+    if !view_current()
+        || state_value(&content, "app_start_time=").and_then(|s| s.parse::<u64>().ok())
+            != expected_start
+        || state_value(&content, "uid=").and_then(|s| s.parse::<i32>().ok()) != Some(request.uid)
+        || state_value(&content, "package=") != Some(request.package_name.as_str())
         || !matches!(
-            crate::fuse_supervisor::probe_endpoint(request.pid, &storage_root),
-            crate::fuse_supervisor::EndpointHealth::Healthy
+            crate::fuse_supervisor::probe_endpoint(request.pid, &user_root),
+            EndpointHealth::Healthy
         )
     {
-        return false;
+        return Reconcile;
     }
     let config = fuse_config_from_request(request, None, None);
     if !crate::fuse_host::register_app_policy(
         &config,
         request.policy_fingerprint,
         crate::fuse_host_control::HOST_POLICY_ACK_BUDGET_MAX_MS,
-    ) {
-        return false;
-    }
-    if !refresh_mount_state_fingerprint(request) {
-        return false;
+    ) || !view_current()
+        || !refresh_mount_state_fingerprint(request, &path, &content)
+    {
+        return Reconcile;
     }
     log::info!(
-        "daemon shared host policy hot-updated pid={} pkg={} source={} fingerprint={:016x}",
+        "daemon shared host policy hot-updated pid={} pkg={} dev={} fingerprint={:016x}",
         request.pid,
         request.package_name,
-        live.source,
+        host.dev,
         request.policy_fingerprint
     );
-    true
+    Applied
 }
 
-fn refresh_mount_state_fingerprint(request: &MountRequest) -> bool {
-    let path = state_file_path(request);
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return false;
-    };
+fn refresh_mount_state_fingerprint(request: &MountRequest, path: &str, content: &str) -> bool {
     let fingerprint = crate::config::SettingsHub::instance().config_fingerprint();
     let policy_fingerprint = request.policy_fingerprint;
     let mut replaced = false;
@@ -748,7 +822,7 @@ fn refresh_mount_state_fingerprint(request: &MountRequest) -> bool {
         return false;
     }
     let updated = lines.join("\n");
-    let temp = crate::fuse_session::mount_state_temp_path(&path);
+    let temp = crate::fuse_session::mount_state_temp_path(path);
     if std::fs::write(&temp, format!("{updated}\n")).is_err()
         || std::fs::rename(&temp, path).is_err()
     {
@@ -779,7 +853,55 @@ fn prepare_mapping_target_dirs(request: &MountRequest) {
     planner.prepare_mapping_target_dirs(&request.path_mappings, request.uid);
 }
 
-pub fn execute_mount_request(request: &MountRequest) -> bool {
+fn request_process_matches(request: &MountRequest, start: Option<u64>) -> bool {
+    start.is_some_and(|ticks| crate::platform::is_process_instance_alive(request.pid, ticks))
+        && crate::platform::proc_identity::read_proc_uid(request.pid) == Some(request.uid)
+}
+
+fn queued_reload_is_current(request: &MountRequest, start: Option<u64>) -> bool {
+    has_current_mount_state(request)
+        && !shared_host_ready_for_fallback(request)
+        && mount_identity::load(&request.package_name, request.pid).is_some_and(|ledger| {
+            ledger.target_pid == request.pid
+                && ledger.package_name == request.package_name
+                && Some(ledger.target_start_time) == start
+                && !ledger.is_poisoned()
+                && mount_identity::recorded_mounts_current(&ledger)
+        })
+}
+
+pub(crate) fn shared_host_ready_for_fallback(request: &MountRequest) -> bool {
+    if request.operation != MountOperation::Reload
+        || request.storage_backend_mode != crate::config::StorageBackendMode::Auto
+        || !crate::fuse_redirect::config::mount_request_has_explicit_rules(request)
+        || !shared_host_preattach_candidate(request, &scoped_fuse_mount_roots(request))
+        || read_fuse_host_session(&state_file_path(request)).is_some()
+    {
+        return false;
+    }
+    let user = crate::platform::user_id_from_uid(request.uid);
+    let target = crate::fuse_redirect::config::host_attach_root_for_user(user);
+    crate::fuse_host::can_attach_app(request.uid, &target)
+        && crate::fuse_host::read_host_session_view().is_some_and(|host| {
+            host.policy_fingerprints.get(&(request.uid as u32)) == Some(&request.policy_fingerprint)
+        })
+}
+
+pub fn execute_mount_request(
+    request: &MountRequest,
+    start: Option<u64>,
+    recheck_current: bool,
+) -> bool {
+    let Some(_transaction) = crate::fuse_session::try_mount_transaction(request.pid) else {
+        return false;
+    };
+    if !request_process_matches(request, start) {
+        return false;
+    }
+    // companion 可能已在排队期间完成接入；持同一把锁核验后再决定是否摘除。
+    if recheck_current && queued_reload_is_current(request, start) {
+        return true;
+    }
     let started_ms = monotonic_ms();
     let initial_state = if request.operation == MountOperation::Disable {
         "disabled"
@@ -814,20 +936,21 @@ pub fn execute_mount_request(request: &MountRequest) -> bool {
             request.config_version,
             "duplicate",
         );
-        return recently_mounted(request);
+        return false;
     };
     // 映射目标目录必须在接入与策略生效前落到真实存储。bind 布局由规划器在挂载时顺带建好，
     // FUSE 布局没有对应的挂载动作承担这一步；而下载提供器等系统代写链路会先用 isDirectory
     // 判定目标父目录，缺失即放弃写入（CI 场景 39：`Failed to create parent for …`）。
     // 必须在父进程做：fork 之后的子进程禁止堆分配与全局锁等待。
     prepare_mapping_target_dirs(request);
-    let is_success = run_mount_in_forked_child(request);
-    let final_state = if request.operation == MountOperation::Disable {
-        "disabled"
-    } else if is_success {
-        "mounted"
-    } else {
+    let is_success =
+        run_mount_in_forked_child(request, start) && request_process_matches(request, start);
+    let final_state = if !is_success {
         "failed"
+    } else if request.operation == MountOperation::Disable {
+        "disabled"
+    } else {
+        "mounted"
     };
     crate::mount_intent::mark_state(
         &request.package_name,
@@ -837,11 +960,8 @@ pub fn execute_mount_request(request: &MountRequest) -> bool {
         request.config_version,
         final_state,
     );
-    if is_success {
-        remember_successful_mount(request);
-        if request.operation == MountOperation::Reload {
-            maybe_probe_passthrough(request);
-        }
+    if is_success && request.operation == MountOperation::Reload {
+        maybe_probe_passthrough(request);
     }
     let total_ms = monotonic_ms().saturating_sub(started_ms);
     if total_ms >= DAEMON_MOUNT_SLOW_MS || !is_success {
@@ -892,42 +1012,6 @@ impl Drop for MountPidGuard {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         active.remove(&self.pid);
-    }
-}
-
-fn recently_mounted(request: &MountRequest) -> bool {
-    if request.operation != MountOperation::Reload {
-        return false;
-    }
-    let now = monotonic_ms() as u64;
-    let mounted_recently = LAST_SUCCESS_BY_PID
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .get(&request.pid)
-        .copied()
-        .map(|(last, version)| {
-            version == request.config_version && now.saturating_sub(last) <= 5_000
-        })
-        .unwrap_or(false);
-    if mounted_recently {
-        log::info!(
-            "daemon mount duplicate treated as recent success pid={} pkg={}",
-            request.pid,
-            request.package_name
-        );
-    }
-    mounted_recently
-}
-
-fn remember_successful_mount(request: &MountRequest) {
-    let now = monotonic_ms() as u64;
-    let mut recent = LAST_SUCCESS_BY_PID
-        .lock()
-        .unwrap_or_else(|err| err.into_inner());
-    recent.insert(request.pid, (now, request.config_version));
-    if recent.len() > 128 {
-        let cutoff = now.saturating_sub(60_000);
-        recent.retain(|_, (timestamp, _)| *timestamp >= cutoff);
     }
 }
 
@@ -984,7 +1068,7 @@ fn parent_recv_timeout_sec(scoped_fuse_roots: &[String]) -> i64 {
         .saturating_add(FUSE_READY_TIMEOUT_SEC.saturating_mul(scoped_fuse_roots.len() as i64))
 }
 
-fn run_mount_in_forked_child(request: &MountRequest) -> bool {
+fn run_mount_in_forked_child(request: &MountRequest, start: Option<u64>) -> bool {
     // fork 之后的子进程只保留调用线程。此时若再做堆分配、首次初始化或获取全局锁，
     // 可能因为其它父线程在 fork 瞬间持有 malloc arena 或全局锁而永久阻塞。
     // 因此把可以提前算出的字符串与路径列表全部在父进程算好，子进程只做 setns/mount/write。
@@ -1014,16 +1098,25 @@ fn run_mount_in_forked_child(request: &MountRequest) -> bool {
     }
 
     unsafe { close(sockets[0]) };
-    let ok = handle_child_process(request, &plan, sockets[1]);
+    let ok = handle_child_process(request, &plan, sockets[1], start);
     unsafe { libc::_exit(if ok { 0 } else { 1 }) };
 }
 
-fn handle_child_process(request: &MountRequest, plan: &MountForkPlan, sock: c_int) -> bool {
+fn handle_child_process(
+    request: &MountRequest,
+    plan: &MountForkPlan,
+    sock: c_int,
+    start: Option<u64>,
+) -> bool {
     // 父进程只等 parent_timeout_sec：子进程必须在这之前回包，否则会被判卡死并 SIGKILL，
     // 这一轮挂载作废且可能留下死层。这里记下截止时间，后面所有可阻塞步骤都按剩余量收敛。
     let deadline_ms = crate::platform::paths::monotonic_ms()
         .saturating_add(plan.parent_timeout_sec.saturating_mul(1000));
-    if !set_mount_namespace(plan.mount_namespace_path.as_deref()) {
+    if !set_mount_namespace(plan.mount_namespace_path.as_deref())
+        || !request_process_matches(request, start)
+        || !mount_identity::namespace_identity(0)
+            .is_some_and(|ns| Some(ns) == mount_identity::namespace_identity(request.pid))
+    {
         let _ = send_mount_result(sock, -1);
         unsafe { close(sock) };
         return false;
@@ -1046,7 +1139,7 @@ fn handle_child_process(request: &MountRequest, plan: &MountForkPlan, sock: c_in
     // 仍然占用着挂载表，后续每一轮恢复都会让栈更高。这里把"摘除未验证"累计到账本，达到
     // 预算后显式拒绝注入，把问题暴露成持续可观测的状态，而不是让它无限叠加。
     if request.operation == MountOperation::Reload
-        && !cleanup.is_cleared()
+        && cleanup == ClearOutcome::Unverified
         && let Some(mut ledger) = mount_identity::load(&request.package_name, request.pid)
     {
         let poisoned = ledger.record_detach_failure();
@@ -1748,6 +1841,8 @@ fn handle_parent_process(
 enum ClearOutcome {
     /// 已确认目标上不再有本模块的挂载层，可以安全注入。
     Cleared,
+    /// 外部子挂载占用用户入口，本轮未尝试摘除，不消耗重试预算。
+    Preserved,
     /// 存在无法确认清除的残留：可能是其它组件的挂载，或卸载被内核拒绝。
     Unverified,
 }
@@ -1756,6 +1851,43 @@ impl ClearOutcome {
     fn is_cleared(&self) -> bool {
         matches!(self, Self::Cleared)
     }
+}
+
+fn shared_host_children_owned(
+    targets: &[String],
+    saved: &[String],
+    ledger: Option<&MountLedger>,
+    user: i32,
+) -> bool {
+    let aliases = crate::fuse_host::host_storage_alias_roots("/storage/emulated", user);
+    for parent in targets.iter().chain(saved).filter(|p| aliases.contains(p)) {
+        let live_parent = match mount_identity::try_topmost_live_mount(0, parent) {
+            Ok(Some(live)) => live,
+            Ok(None) => continue,
+            Err(_) => return false,
+        };
+        if !crate::fuse_host::is_module_fuse_mount(&live_parent) {
+            continue;
+        }
+        let path = format!("{parent}/{user}");
+        match mount_identity::try_topmost_live_mount(0, &path) {
+            Ok(None) => {}
+            Ok(Some(layer))
+                if ledger.is_some_and(|l| {
+                    l.mounts.iter().any(|m| {
+                        m.mount_point == path && m.mount_id == layer.mount_id && m.dev == layer.dev
+                    })
+                }) => {}
+            _ => {
+                log::warn!(
+                    "daemon refuses to detach parent with unverified child target={}",
+                    path
+                );
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 清理上一轮挂载。
@@ -1779,6 +1911,16 @@ fn clear_previous_mounts(request: &MountRequest, plan: &MountForkPlan) -> ClearO
     if let Some(ledger) = ledger.as_ref() {
         targets.extend(ledger.mounts.iter().map(|mount| mount.mount_point.clone()));
     }
+    let user_id = crate::platform::user_id_from_uid(request.uid);
+    // 接入中断可能发生在移走系统视图之后、发布账本之前。
+    let Ok(saved_targets) = crate::fuse_host::saved_view_targets(0, user_id) else {
+        return ClearOutcome::Unverified;
+    };
+    // 摘除父层会连带摘除子挂载，必须在改变任一入口前排除未登记的用户根覆盖。
+    if !shared_host_children_owned(&targets, &saved_targets, ledger.as_ref(), user_id) {
+        return ClearOutcome::Preserved;
+    }
+    targets.extend(saved_targets.iter().cloned());
     targets.extend(plan.overlay_targets.iter().cloned());
     // path_mappings 热重载必须显式覆盖全部存储别名根：旧状态文件可能来自 companion
     // 或上一轮部分失败，只记录了子映射目标；若漏掉视图根，旧沙箱层会继续压在新映射层上。
@@ -1874,6 +2016,34 @@ fn clear_previous_mounts(request: &MountRequest, plan: &MountForkPlan) -> ClearO
     }
     for child in &fuse_children {
         if !terminate_recorded_fuse_child(child) {
+            outcome = ClearOutcome::Unverified;
+        }
+    }
+    for target in saved_targets {
+        if crate::fuse_host::restore_saved_view(&target, user_id) != Ok(true) {
+            log::warn!("daemon system view restore failed target={}", target);
+            if outcome.is_cleared() {
+                outcome = ClearOutcome::Preserved;
+            }
+        }
+    }
+    if request.operation == MountOperation::Disable
+        && ledger.as_ref().is_some_and(|ledger| {
+            ledger
+                .mounts
+                .iter()
+                .any(|m| m.mount_point == "/storage/emulated")
+        })
+    {
+        let target = "/storage/emulated";
+        let system = mount_identity::system_storage_view_anchor(user_id);
+        if !mount_identity::topmost_live_mount(0, target).is_some_and(|live| {
+            mount_identity::is_system_storage_view(target, &live, user_id, system.as_ref())
+        }) {
+            log::warn!(
+                "daemon disable missing Android storage view user={}",
+                user_id
+            );
             outcome = ClearOutcome::Unverified;
         }
     }

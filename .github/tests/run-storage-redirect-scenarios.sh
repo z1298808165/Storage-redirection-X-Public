@@ -2075,6 +2075,7 @@ run_service_case() {
 
     adb_su "rm -f '$freshness_marker'" >/dev/null
     echo "result_timeout scenario=${scenario} test_case=${test_case} attempt=${drive_attempt}"
+    if [[ "$label" == hot-update-mapped-first || "$label" == quick-after ]]; then break; fi
     adb shell am force-stop "$APP_ID" >/dev/null || true
   done
   echo "FAIL [${test_case}] scenario=${scenario} label=${label} reason=result_timeout" >&2
@@ -2092,6 +2093,7 @@ run_write_case() {
     if run_service_case "$scenario" "$label" "file_write" '^PASS \[file_write\]' --es file_path "$path" --es payload "$payload" --es expected_payload "$payload"; then
       return 0
     fi
+    [ "$label" != hot-update-mapped-first ] || return 1
     [ "$attempt" -lt 2 ] || return 1
     if app_view_namespace_refresh_allowed "$scenario"; then
       echo "file_write_namespace_refresh scenario=${scenario} label=${label} attempt=${attempt}"
@@ -3923,66 +3925,32 @@ run_config_hot_reload_scenario() {
       return 1
     }
 
-  echo "config_hot_reload_update scenario=${scenario}: switch default redirect to path mapping without restarting app"
-  write_config '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe":"Download/Test"}}}}'
-  apply_config_and_wait "scenario-${scenario}-hot-reload"
-  # 配置文件 reload 只刷新进程内策略，不会自动让旧应用 PID 重新物化挂载。
-  # 显式走 srxctl remount-running，确保 daemon/companion 都按新 path_mappings
-  # 清理旧层并重建；单场景启动时之所以不暴露该缺口，是因为配置先于应用挂载。
-  local remount_watermark
-  remount_watermark="$(adb_su "wc -l < '$LOG_PATH' 2>/dev/null || echo 0" 2>/dev/null | tr -d '[:space:]' || echo 0)"
-  case "$remount_watermark" in
-    ''|*[!0-9]*) remount_watermark=0 ;;
-  esac
-  adb_su "/data/adb/modules/storage.redirect.x/bin/srxctl remount-running" || {
-    echo "config_hot_reload_remount_request_failed scenario=${scenario}" >&2
+  local identity_cmd identity receipt
+  identity_cmd="sed 's/^.*) //' /proc/$initial_pid/stat | awk '{print \$20}'; readlink /proc/$initial_pid/ns/mnt"
+  identity="$(adb_su "$identity_cmd")" || return 1
+  [[ "$identity" =~ ^[0-9]+$'\n'mnt:\[[0-9]+\]$ ]] || return 1
+  check_file_missing "scenario-$scenario-before-mapped" "$after_mapped" &&
+    check_file_missing "scenario-$scenario-before-request" "$after_request" &&
+    check_file_missing "scenario-$scenario-before-private" "$after_private" || return 1
+  echo "config_hot_reload_update scenario=$scenario"
+  write_config '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe":"Download/Test"}}}}' || return 1
+  apply_config_and_wait "scenario-$scenario-hot-reload" || return 1
+  receipt="$(adb_su "/data/adb/modules/storage.redirect.x/bin/srxctl reconcile-app '$APP_ID'")" || {
+    echo "config_hot_reload_remount_request_failed scenario=$scenario receipt=$receipt" >&2
     return 1
   }
-  if ! adb_su "tail -n +$((remount_watermark + 1)) '$LOG_PATH' 2>/dev/null | grep -F 'running app remount completed request=' >/dev/null"; then
-    echo "config_hot_reload_remount_completion_missing scenario=${scenario}" >&2
-    return 1
+  [[ "$receipt" =~ ^"running app remount completed request="[0-9]+-[0-9]+$ ]] || return 1
+  echo "$receipt"
+  [ "$(app_pid)" = "$initial_pid" ] && [ "$(adb_su "$identity_cmd")" = "$identity" ] || return 1
+  if run_write_case "$scenario" "hot-update-mapped-first" "$after_request" "$PAYLOAD" &&
+    check_file_exists "scenario-$scenario-hot-mapped" "$after_mapped" &&
+    check_file_missing "scenario-$scenario-hot-request" "$after_request" &&
+    check_file_missing "scenario-$scenario-hot-private" "$after_private" &&
+    [ "$(app_pid)" = "$initial_pid" ] && [ "$(adb_su "$identity_cmd")" = "$identity" ]; then
+    echo "config_hot_reload_applied scenario=$scenario pid=$initial_pid first_write=1"
+    return 0
   fi
-  current_pid="$(app_pid)"
-  if [ -z "$current_pid" ] || [ "$current_pid" != "$initial_pid" ]; then
-    echo "config_hot_reload_pid_changed_after_remount scenario=${scenario} before=${initial_pid} after=${current_pid:-missing}" >&2
-    return 1
-  fi
-
-  for attempt in $(seq 1 20); do
-    current_pid="$(app_pid)"
-    if [ -z "$current_pid" ] || [ "$current_pid" != "$initial_pid" ]; then
-      echo "config_hot_reload_pid_changed scenario=${scenario} before=${initial_pid} after=${current_pid:-missing}" >&2
-      return 1
-    fi
-
-    adb_su "rm -f '$after_request' '$after_mapped' '$after_private' 2>/dev/null || true" >/dev/null
-    resume_hot_reload_app "$scenario" "$initial_pid" || {
-      return 1
-    }
-    if run_write_case "$scenario" "hot-update-mapped-${attempt}" "$after_request" "$PAYLOAD" &&
-      check_file_exists "scenario-${scenario}-hot-mapped" "$after_mapped" &&
-      check_file_missing "scenario-${scenario}-hot-request" "$after_request" &&
-      check_file_missing "scenario-${scenario}-hot-private" "$after_private"; then
-      current_pid="$(app_pid)"
-      if [ -z "$current_pid" ] || [ "$current_pid" != "$initial_pid" ]; then
-        echo "config_hot_reload_pid_changed_after_apply scenario=${scenario} before=${initial_pid} after=${current_pid:-missing}" >&2
-        return 1
-      fi
-      # 成功路径也留一份视图根挂载快照：失败侧已有诊断，只有两边都采到才能对照出
-      # 「哪一层压在视图根最上面」。Android 13 失败侧的实测是 FUSE 层压在视图根之上，
-      # 且该层 root 正好指向会被 MediaProvider 拒绝的应用专属目录；通过版本需要在同一
-      # 位置采到对应快照，否则无法证明差异确实在层序而不是别处。
-      local view_layers rejected_count
-      view_layers="$(adb_su "grep -h ' /storage/emulated/0 ' /proc/$(app_pid)/mountinfo 2>/dev/null | tr '\n' ';'" 2>/dev/null | tr -d '\r')"
-      rejected_count="$(adb logcat -d 2>/dev/null | grep -ac 'Rejected access to app-private dir' || true)"
-      echo "hot_view_root_layers scenario=${scenario} rejected=${rejected_count:-0} layers=${view_layers:-none}"
-      echo "config_hot_reload_applied scenario=${scenario} pid=${initial_pid} attempt=${attempt}"
-      return 0
-    fi
-    sleep 1
-  done
-
-  echo "config_hot_reload_timeout scenario=${scenario} pid=${initial_pid}" >&2
+  echo "config_hot_reload_first_write_failed scenario=$scenario pid=$initial_pid" >&2
   # 诊断盲区补齐 1：失败侧既有进程（old_pid=initial_pid）重载后的视图根层序此前从未采样，
   # 只能靠重启探针新进程的层序反推，导致「既有进程重载后视图根最上层是 FUSE、ext4 还是被
   # 摘空」至今没有实测数据。这里在 initial_pid 仍存活时补采，落到一个可检索的明确标记，

@@ -113,6 +113,11 @@ running_app_remount_completed_count() {
   grep -F "running app remount completed request=$request_id " "$RUNNING_LOG_FILE" 2>/dev/null | wc -l
 }
 
+running_app_remount_rejected() {
+  request_id="$1"
+  grep -F "running app remount rejected request=$request_id " "$RUNNING_LOG_FILE" 2>/dev/null | tail -n 1
+}
+
 wait_for_media_provider_hot_reload() {
   request_id="$1"
   provider_pid="$2"
@@ -138,6 +143,7 @@ wait_for_media_provider_hot_reload() {
 
 request_running_app_remount() {
   required="${1:-1}"
+  target_packages="${2:-}"
   if ! is_daemon_alive; then
     log_ctl "running app remount skipped: daemon not running"
     remount_fail_reason daemon-not-running
@@ -148,7 +154,12 @@ request_running_app_remount() {
   [ -n "$request_id" ] || request_id="$(cat /proc/uptime 2>/dev/null | tr -d ' .')-$$"
   before_count=$(running_app_remount_completed_count "$request_id")
   daemon_bin="$MODDIR/bin/srx_daemon"
-  if [ ! -x "$daemon_bin" ] || ! "$daemon_bin" control "reconcile-running:$request_id" >/dev/null 2>&1; then
+  if [ -n "$target_packages" ] && [ "$target_packages" != all ]; then
+    control_request="reconcile-app:$request_id:$target_packages"
+  else
+    control_request="reconcile-running:$request_id"
+  fi
+  if [ ! -x "$daemon_bin" ] || ! "$daemon_bin" control "$control_request" >/dev/null 2>&1; then
     log_ctl "running app remount request failed"
     remount_fail_reason daemon-control-failed
     return 1
@@ -156,6 +167,15 @@ request_running_app_remount() {
   attempts=100
   i=0
   while [ "$i" -lt "$attempts" ]; do
+    rejected=$(running_app_remount_rejected "$request_id")
+    if [ -n "$rejected" ]; then
+      log_ctl "$rejected"
+      case "$rejected" in
+        *" reason=config-reload") remount_fail_reason config-reload-failed ;;
+        *) remount_fail_reason mount-failed ;;
+      esac
+      return 1
+    fi
     current_count=$(running_app_remount_completed_count "$request_id")
     if [ "$current_count" -gt "$before_count" ] 2>/dev/null; then
       log_ctl "running app remount completed request=$request_id"
@@ -459,6 +479,16 @@ case "$1" in
   start) start_runtime ;;
   restart) stop_runtime; start_runtime ;;
   remount-running|restart-media|media-restart|hot-reload-media) restart_media_provider 1 ;;
+  reconcile-app)
+    case "${2:-}" in
+      ''|*[!A-Za-z0-9._,-]*) echo "无效应用包名" >&2; exit 2 ;;
+    esac
+    case "${2:-}" in
+      ,*|*,|*,,*) echo "无效应用包名" >&2; exit 2 ;;
+    esac
+    request_running_app_remount 1 "$2"
+    ;;
+  reconcile-running) request_running_app_remount 1 all ;;
   ensure-collectors) start_collectors_if_needed ;;
   clear-monitor) clear_monitor_log ;;
   reset-stats) reset_runtime_stats ;;
@@ -466,5 +496,5 @@ case "$1" in
   diagnostic-archive) build_diagnostic_archive "$2" "$3" "$4" ;;
   host-status) host_status ;;
   status|"") status_runtime ;;
-  *) echo "用法：srxctl {start|stop|restart|remount-running|ensure-collectors|clear-monitor|reset-stats|doctor|diagnostic-archive|host-status|status}" >&2; exit 2 ;;
+  *) echo "用法：srxctl {start|stop|restart|remount-running|reconcile-app|ensure-collectors|clear-monitor|reset-stats|doctor|diagnostic-archive|host-status|status}" >&2; exit 2 ;;
 esac

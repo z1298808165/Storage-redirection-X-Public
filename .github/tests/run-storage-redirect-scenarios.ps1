@@ -1266,6 +1266,7 @@ function Invoke-ServiceCase {
             }
             return [pscustomobject]@{ Ok = $ok; Text = $result.Text; Path = $result.Path }
         }
+        if ($Label -in 'hot-update-mapped-first','quick-after') { break }
         Stop-AppAndWaitFuseCleanup "$Scenario/$Label/attempt-$driveAttempt-timeout" | Out-Null
     }
 
@@ -2431,34 +2432,27 @@ function Invoke-ConfigHotReloadScenario {
             return $false
         }
 
-        Write-Host "  - config_hot_reload_update scenario=$Scenario switch default redirect to path mapping without restarting app"
+        $identityCommand = "sed 's/^.*) //' /proc/$initialPid/stat | awk '{print `$20}'; readlink /proc/$initialPid/ns/mnt"
+        $identity = (Invoke-Su $identityCommand) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $identity -cnotmatch '\A[0-9]+\nmnt:\[[0-9]+\]\z') { return $false }
+        if (-not ((Test-PathMissing $afterMapped) -and (Test-PathMissing $afterRequest) -and (Test-PathMissing $afterPrivate))) { return $false }
+        Write-Host "  - config_hot_reload_update scenario=$Scenario"
         Write-DeviceConfig '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe":"Download/Test"}}}}'
-
-        for ($attempt = 1; $attempt -le 20; $attempt++) {
-            $currentPid = Get-AppPid
-            if ([string]::IsNullOrWhiteSpace($currentPid) -or $currentPid -ne $initialPid) {
-                $script:Failures.Add("scenario-$Scenario app pid changed during hot reload before=$initialPid after=$currentPid")
-                return $false
-            }
-
-            Invoke-Su "rm -f '$BackendRoot/Download/SrtProbe/$HotAfterFile' '$BackendRoot/Download/Test/$HotAfterFile' '$BackendPrivateRoot/Download/SrtProbe/$HotAfterFile' 2>/dev/null || true" | Out-Null
-            $attemptOk = (Invoke-WriteCase $Scenario "hot-update-mapped-$attempt" $afterRequest $Payload).Ok
-            $attemptOk = (Test-FileExists $afterMapped) -and $attemptOk
-            $attemptOk = (Test-PathMissing $afterRequest) -and $attemptOk
-            $attemptOk = (Test-PathMissing $afterPrivate) -and $attemptOk
-            if ($attemptOk) {
-                $currentPid = Get-AppPid
-                if ([string]::IsNullOrWhiteSpace($currentPid) -or $currentPid -ne $initialPid) {
-                    $script:Failures.Add("scenario-$Scenario app pid changed after hot reload applied before=$initialPid after=$currentPid")
-                    return $false
-                }
-                Write-Host "  - config_hot_reload_applied scenario=$Scenario pid=$initialPid attempt=$attempt"
-                return $true
-            }
-            Start-Sleep -Seconds 1
+        $receipt = (Invoke-Su "/data/adb/modules/storage.redirect.x/bin/srxctl reconcile-app '$AppId'") -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $receipt -cnotmatch '\Arunning app remount completed request=[0-9]+-[0-9]+\z') {
+            $script:Failures.Add("scenario-$Scenario package remount failed: $receipt")
+            return $false
         }
-
-        $script:Failures.Add("scenario-$Scenario config hot reload did not apply while app pid stayed $initialPid")
+        Write-Host $receipt
+        if ((Get-AppPid) -ne $initialPid -or ((Invoke-Su $identityCommand) -join "`n") -cne $identity) { return $false }
+        $first = Invoke-WriteCase $Scenario "hot-update-mapped-first" $afterRequest $Payload
+        if ($first.Ok -and (Test-FileExists $afterMapped) -and (Test-PathMissing $afterRequest) -and
+            (Test-PathMissing $afterPrivate) -and (Get-AppPid) -eq $initialPid -and
+            ((Invoke-Su $identityCommand) -join "`n") -ceq $identity) {
+            Write-Host "  - config_hot_reload_applied scenario=$Scenario pid=$initialPid first_write=1"
+            return $true
+        }
+        $script:Failures.Add("scenario-$Scenario first post-remount write or process identity failed")
         # 热重载后写入 ENOENT 的现场取证：必须区分"整块重定向失效"与"只有映射目标失效"。
         # 两种形态对策完全不同：整块失效说明存储视图根在应用视野里落回了公共存储
         # （沙箱里才有的路径自然不存在）；只有映射失效则说明根仍指向沙箱、只是新加的

@@ -12,8 +12,9 @@ pub(crate) use crate::fuse_host_control::spawn_host_control_loop;
 use crate::fuse_host_control::{close_host_control_fd, set_host_control_fd};
 use crate::platform::paths;
 use std::ffi::{CStr, CString};
+use std::io::Write;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// 宿主挂载点：放在模块私有目录下，不落在任何存储别名上，避免与应用命名空间发生传播耦合。
 const FUSE_HOST_MOUNT_POINT: &str = crate::platform::module_paths::FUSE_HOST_MOUNT_DIR;
@@ -157,7 +158,6 @@ pub struct HostSessionView {
 
 impl From<&FuseHost> for HostSessionView {
     fn from(host: &FuseHost) -> Self {
-        let policy_fingerprints = registered_policy_snapshot();
         Self {
             child_pid: host.child_pid,
             child_start_time_ticks: host.child_start_time_ticks,
@@ -165,7 +165,7 @@ impl From<&FuseHost> for HostSessionView {
             mount_source: host.mount_source.clone(),
             mount_id: host.mount_id,
             dev: host.dev.clone(),
-            policy_fingerprints,
+            policy_fingerprints: Default::default(),
         }
     }
 }
@@ -824,11 +824,7 @@ fn host_attach_child_main(
     let had_existing_layer = !existing_layers.is_empty();
     let backup = UniqueFd::new(if had_existing_layer {
         let fd = open_detached_mount(&c_target, true);
-        if fd < 0 || !make_mount_slave_only(&c_target) {
-            if fd >= 0 {
-                // SAFETY: fd 由本分支打开，尚未交给 UniqueFd。
-                unsafe { libc::close(fd) };
-            }
+        if fd < 0 {
             return -1;
         }
         fd
@@ -839,7 +835,10 @@ fn host_attach_child_main(
         && let Err(detached) =
             detach_all_layers_at_target(target_root, &c_target, user_id, &view.dev)
     {
-        if detached > 0 && storage_view_layers_replaceable(target_root, user_id, &view.dev) {
+        if detached > 0
+            && !restore_saved_view(target_root, user_id).unwrap_or(false)
+            && storage_view_layers_replaceable(target_root, user_id, &view.dev)
+        {
             let _ = move_detached_mount(backup.get(), &c_target);
         }
         return -1;
@@ -904,7 +903,7 @@ fn host_attach_child_main(
         0
     })();
     if result != 0 {
-        rollback_host_view(target_root, &c_target, &view.dev, backup.get());
+        rollback_host_view(target_root, &c_target, user_id, &view.dev, backup.get());
         return result;
     }
 
@@ -976,11 +975,7 @@ fn attach_host_view_to_storage_aliases(
             continue;
         };
         let backup = UniqueFd::new(open_detached_mount(&c_alias, true));
-        // 普通目录不是挂载点，传播设置会返回 EINVAL；只隔离已有挂载。
-        if backup.get() < 0
-            || !crate::mount_ledger::live_mounts_at(0, &alias_root).is_empty()
-                && !make_mount_private(&c_alias)
-        {
+        if backup.get() < 0 {
             complete = false;
             continue;
         }
@@ -996,7 +991,7 @@ fn attach_host_view_to_storage_aliases(
             && crate::mount_ledger::live_mounts_at(0, &alias_root).len() == 1
             && crate::mount_ledger::topmost_live_mount(0, &alias_root).is_some_and(|live| live.dev == view.dev);
         if !replaced {
-            rollback_host_view(&alias_root, &c_alias, &view.dev, backup.get());
+            rollback_host_view(&alias_root, &c_alias, user_id, &view.dev, backup.get());
             complete = false;
         }
     }
@@ -1056,20 +1051,26 @@ fn host_view_current(target: &str, dev: &str) -> bool {
 }
 
 /// 只撤回本轮会话的栈顶；同期出现未知层时不覆盖接管者。
-fn rollback_host_view(target: &str, c_target: &CStr, dev: &str, backup: i32) {
+fn rollback_host_view(target: &str, c_target: &CStr, user_id: i32, dev: &str, backup: i32) {
     if crate::mount_ledger::topmost_live_mount(0, target).is_some_and(|live| live.dev == dev) {
         // SAFETY: 仅摘当前 namespace 中已经核对超级块的栈顶。
         unsafe { libc::umount2(c_target.as_ptr(), libc::MNT_DETACH) };
     }
-    let restored = backup >= 0
-        && crate::mount_ledger::try_live_mounts_at(0, target).is_ok_and(|layers| layers.is_empty())
-        && move_detached_mount(backup, c_target).is_ok();
+    let restored = restore_saved_view(target, user_id).unwrap_or(false)
+        || backup >= 0
+            && crate::mount_ledger::try_live_mounts_at(0, target)
+                .is_ok_and(|layers| layers.is_empty())
+            && move_detached_mount(backup, c_target).is_ok();
     log::warn!(
         "fuse host attach rolled back target={} restored={}",
         target,
         restored
     );
 }
+
+#[cfg(test)]
+#[path = "../tests/native-unit/saved_view_receipt.rs"]
+mod saved_view_receipt_tests;
 
 /// 别名是否为指向主目标的符号链接（`/storage/self/primary` 之类）。
 ///
@@ -1122,6 +1123,427 @@ fn open_detached_mount(path: &CStr, recursive: bool) -> libc::c_int {
 /// 一次接入最多摘除的已授权挂载层数；接入成功后仍要求恰好一层。
 const MAX_VIEW_LAYERS: usize = 8;
 
+fn saved_view_path(target: &str, user_id: i32) -> String {
+    format!(
+        "{}/tmp/original_views/{user_id}-{}",
+        crate::platform::module_paths::MODULE_DIR,
+        target.trim_start_matches('/').replace('/', "_")
+    )
+}
+
+fn saved_view_receipt_path(target: &str, user_id: i32) -> Option<String> {
+    let ns = crate::mount_ledger::namespace_identity(0)?;
+    Some(format!(
+        "{}/tmp/original_view_receipts/{user_id}-{}-{}-{}",
+        crate::platform::module_paths::MODULE_DIR,
+        ns.dev,
+        ns.ino,
+        target.trim_start_matches('/').replace('/', "_")
+    ))
+}
+
+fn saved_view_receipt_contents(
+    target: &str,
+    user_id: i32,
+    namespace: crate::mount_ledger::NamespaceIdentity,
+    boot_id: &str,
+    mount: &crate::mount_ledger::LiveMount,
+) -> String {
+    format!(
+        "version=1\nboot_id={boot_id}\nnamespace={}:{}\nuser_id={user_id}\ntarget={target}\nmount_id={}\ndev={}\nroot={}\nfs_type={}\nsource={}\n",
+        namespace.dev,
+        namespace.ino,
+        mount.mount_id,
+        mount.dev,
+        mount.root,
+        mount.fs_type,
+        mount.source
+    )
+}
+
+fn saved_view_receipt_matches(
+    target: &str,
+    user_id: i32,
+    mount: &crate::mount_ledger::LiveMount,
+) -> bool {
+    let Some(namespace) = crate::mount_ledger::namespace_identity(0) else {
+        return false;
+    };
+    let Ok(boot_id) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") else {
+        return false;
+    };
+    let Some(path) = saved_view_receipt_path(target, user_id) else {
+        return false;
+    };
+    std::fs::read_to_string(path).is_ok_and(|contents| {
+        contents == saved_view_receipt_contents(target, user_id, namespace, boot_id.trim(), mount)
+    })
+}
+
+fn record_saved_view(
+    target: &str,
+    user_id: i32,
+    original: &crate::mount_ledger::LiveMount,
+) -> bool {
+    let Some(namespace) = crate::mount_ledger::namespace_identity(0) else {
+        return false;
+    };
+    let Ok(boot_id) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") else {
+        return false;
+    };
+    let saved = saved_view_path(target, user_id);
+    let Some(mount) = crate::mount_ledger::try_topmost_live_mount(0, &saved)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    if mount.mount_id != original.mount_id
+        || mount.dev != original.dev
+        || mount.root != original.root
+    {
+        return false;
+    }
+    let Some(path) = saved_view_receipt_path(target, user_id) else {
+        return false;
+    };
+    let Some(parent) = std::path::Path::new(&path).parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let contents = saved_view_receipt_contents(target, user_id, namespace, boot_id.trim(), &mount);
+    let temporary = format!("{path}.tmp.{}.{}", std::process::id(), mount.mount_id);
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+    else {
+        return false;
+    };
+    if file.write_all(contents.as_bytes()).is_err() || file.sync_all().is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return false;
+    }
+    drop(file);
+    if std::fs::rename(&temporary, &path).is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return false;
+    }
+    true
+}
+
+fn remove_saved_view_receipt(
+    target: &str,
+    user_id: i32,
+    mount: &crate::mount_ledger::LiveMount,
+) -> bool {
+    if !saved_view_receipt_matches(target, user_id, mount) {
+        return false;
+    }
+    let Some(path) = saved_view_receipt_path(target, user_id) else {
+        return false;
+    };
+    std::fs::remove_file(path).is_ok()
+}
+
+fn replaceable_parked_tree(table: &str, saved: &str, id: u64, target: &str, current: u64) -> bool {
+    use crate::platform::mountinfo;
+    let mut old = None;
+    let mut new = None;
+    let mut entries = Vec::new();
+    for line in table.lines() {
+        let Some(entry) = mountinfo::parse_entry(line) else {
+            return false;
+        };
+        let point = mountinfo::unescape_field(entry.target);
+        if point == saved || point == target {
+            let (expected, slot) = if point == saved {
+                (id, &mut old)
+            } else {
+                (current, &mut new)
+            };
+            if entry.mount_id != expected || slot.is_some() {
+                return false;
+            }
+            let Some((before, after)) = line.split_once(" - ") else {
+                return false;
+            };
+            let Some(flags) = before.split_whitespace().nth(5) else {
+                return false;
+            };
+            *slot = Some((flags, after));
+        }
+        entries.push(entry);
+    }
+    old.is_some()
+        && old == new
+        && !entries.iter().any(|entry| {
+            entry.mount_id != id && mountinfo::mount_is_descendant(&entries, entry.mount_id, id)
+        })
+}
+
+fn discard_stale_saved_view(
+    target: &str,
+    user_id: i32,
+    saved: &str,
+    mount: &crate::mount_ledger::LiveMount,
+) -> bool {
+    use crate::mount_ledger as ledger;
+    let Some(anchor) = ledger::system_storage_view_anchor(user_id) else {
+        log::warn!(
+            "stale saved system view refused target={} mount_id={} reason=system-anchor-missing",
+            target,
+            mount.mount_id
+        );
+        return false;
+    };
+    let saved_matches = ledger::try_topmost_live_mount(0, saved).is_ok_and(|current| {
+        current
+            .is_some_and(|current| current.mount_id == mount.mount_id && current.dev == mount.dev)
+    });
+    let Ok(Some(current)) = ledger::try_topmost_live_mount(0, target) else {
+        log::warn!(
+            "stale saved system view refused target={} mount_id={} reason=current-target-missing",
+            target,
+            mount.mount_id
+        );
+        return false;
+    };
+    let reason = if !saved_matches {
+        Some("saved-mount-identity")
+    } else if !ledger::is_system_storage_view(target, &current, user_id, Some(&anchor)) {
+        Some("current-view-identity")
+    } else if !saved_view_receipt_matches(target, user_id, mount) {
+        Some("receipt-mismatch")
+    } else if !std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|table| {
+        replaceable_parked_tree(&table, saved, mount.mount_id, target, current.mount_id)
+    }) {
+        Some("saved-mount-tree")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        log::warn!(
+            "stale saved system view refused target={} mount_id={} saved_dev={} current_id={} current_dev={} anchor_dev={} reason={}",
+            target,
+            mount.mount_id,
+            mount.dev,
+            current.mount_id,
+            current.dev,
+            anchor.dev,
+            reason
+        );
+        return false;
+    }
+    let Ok(c_saved) = CString::new(saved) else {
+        return false;
+    };
+    if !make_mount_slave_only(&c_saved) {
+        return false;
+    }
+    // SAFETY: c_saved 是本进程命名空间内已核对挂载身份和回执的私有路径；当前系统视图已就绪。
+    if unsafe { libc::umount2(c_saved.as_ptr(), libc::MNT_DETACH) } != 0 {
+        log::warn!(
+            "stale saved system view detach failed target={} mount_id={} errno={}",
+            target,
+            mount.mount_id,
+            crate::platform::errno::last()
+        );
+        return false;
+    }
+    match ledger::try_live_mounts_at(0, saved) {
+        Ok(remaining) if remaining.is_empty() => {}
+        Ok(_) => {
+            log::warn!(
+                "stale saved system view left layers target={} mount_id={}",
+                target,
+                mount.mount_id
+            );
+            return false;
+        }
+        Err(error) => {
+            log::warn!(
+                "stale saved system view verification failed target={} mount_id={} error={}",
+                target,
+                mount.mount_id,
+                error
+            );
+            return false;
+        }
+    }
+    if !remove_saved_view_receipt(target, user_id, mount) {
+        log::warn!(
+            "stale saved system view receipt removal failed target={} mount_id={}",
+            target,
+            mount.mount_id
+        );
+        return false;
+    }
+    log::info!(
+        "stale saved system view discarded target={} old_mount_id={} old_dev={} current_dev={}",
+        target,
+        mount.mount_id,
+        mount.dev,
+        anchor.dev
+    );
+    true
+}
+
+// 在原命名空间移动挂载，保留应用的子挂载、标志与主传播组。
+// 拒绝共享的目标父挂载，避免本次移动传播到其它命名空间。
+fn move_view_mount(source: &str, destination: &str, mount_id: u64) -> Result<(), ()> {
+    use crate::platform::mountinfo;
+    let table = std::fs::read_to_string("/proc/self/mountinfo").map_err(|_| ())?;
+    let entries: Vec<_> = table.lines().filter_map(mountinfo::parse_entry).collect();
+    let serving = mountinfo::visible_mount_at(&entries, destination).ok_or(())?;
+    if serving.target == destination
+        || table.lines().any(|line| {
+            mountinfo::has_propagation_tag(line, "shared:")
+                && mountinfo::parse_entry(line)
+                    .is_some_and(|entry| entry.mount_id == serving.mount_id)
+        })
+    {
+        return Err(());
+    }
+    let path = CString::new(source).map_err(|_| ())?;
+    let dest = CString::new(destination).map_err(|_| ())?;
+    // SAFETY: 路径在调用期间有效，返回的描述符由当前作用域持有。
+    let fd = UniqueFd::new(unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::O_CLOEXEC,
+        ) as i32
+    });
+    let info =
+        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.get())).map_err(|_| ())?;
+    if !info.lines().any(|line| {
+        line.strip_prefix("mnt_id:")
+            .and_then(|id| id.trim().parse().ok())
+            == Some(mount_id)
+    }) {
+        return Err(());
+    }
+    if !crate::mount_ledger::try_topmost_live_mount(0, source)
+        .is_ok_and(|live| live.is_some_and(|live| live.mount_id == mount_id))
+    {
+        return Err(());
+    }
+    move_detached_mount(fd.get(), &dest).map_err(|errno| {
+        log::warn!(
+            "system view move failed source={} destination={} mount_id={} errno={}",
+            source,
+            destination,
+            mount_id,
+            errno
+        );
+    })?;
+    crate::mount_ledger::topmost_live_mount(0, destination)
+        .filter(|live| live.mount_id == mount_id)
+        .map(|_| ())
+        .ok_or(())
+}
+
+fn park_system_view(target: &str, user_id: i32) -> Result<bool, ()> {
+    use crate::mount_ledger as ledger;
+    let live = ledger::try_topmost_live_mount(0, target)
+        .map_err(|_| ())?
+        .ok_or(())?;
+    let Some(anchor) = ledger::system_storage_view_anchor(user_id) else {
+        return Err(());
+    };
+    if !ledger::is_system_storage_view(target, &live, user_id, Some(&anchor)) {
+        return Ok(false);
+    }
+    let saved = saved_view_path(target, user_id);
+    if let Some(previous) = ledger::try_topmost_live_mount(0, &saved).map_err(|_| ())? {
+        if ledger::is_system_storage_view(target, &previous, user_id, Some(&anchor)) {
+            return Ok(false);
+        }
+        if !discard_stale_saved_view(target, user_id, &saved, &previous) {
+            return Err(());
+        }
+    }
+    std::fs::create_dir_all(&saved).map_err(|_| ())?;
+    move_view_mount(target, &saved, live.mount_id)?;
+    if !record_saved_view(target, user_id, &live) {
+        let restored = move_view_mount(&saved, target, live.mount_id).is_ok();
+        log::warn!(
+            "saved system view receipt publish failed target={} mount_id={} rolled_back={}",
+            target,
+            live.mount_id,
+            restored
+        );
+        return Err(());
+    }
+    Ok(true)
+}
+
+pub(crate) fn restore_saved_view(target: &str, user_id: i32) -> Result<bool, ()> {
+    use crate::mount_ledger as ledger;
+    let saved = saved_view_path(target, user_id);
+    let anchor = ledger::system_storage_view_anchor(user_id).ok_or(())?;
+    let Some(original) = ledger::try_topmost_live_mount(0, &saved).map_err(|_| ())? else {
+        let live = ledger::try_topmost_live_mount(0, target).map_err(|_| ())?;
+        return Ok(live
+            .is_some_and(|v| ledger::is_system_storage_view(target, &v, user_id, Some(&anchor))));
+    };
+    if !ledger::is_system_storage_view(target, &original, user_id, Some(&anchor)) {
+        if discard_stale_saved_view(target, user_id, &saved, &original) {
+            return Ok(true);
+        }
+        log::warn!(
+            "restore saved view refused target={} saved_id={} saved_dev={} anchor_dev={}",
+            target,
+            original.mount_id,
+            original.dev,
+            anchor.dev
+        );
+        return Err(());
+    }
+    // 接入后 Android 可能在目标上增加系统层。
+    // 原挂载已保存，可逐层核验并摘除后来覆盖的授权挂载。
+    let c_target = CString::new(target).map_err(|_| ())?;
+    detach_all_layers_at_target(
+        target,
+        &c_target,
+        user_id,
+        &current_host_dev().unwrap_or_default(),
+    )
+    .map_err(|_| ())?;
+    move_view_mount(&saved, target, original.mount_id)?;
+    if saved_view_receipt_path(target, user_id)
+        .is_some_and(|path| std::path::Path::new(&path).exists())
+        && !remove_saved_view_receipt(target, user_id, &original)
+    {
+        log::warn!(
+            "saved system view restored but receipt removal failed target={} mount_id={}",
+            target,
+            original.mount_id
+        );
+    }
+    Ok(true)
+}
+
+pub(crate) fn saved_view_targets(pid: i32, user_id: i32) -> std::io::Result<Vec<String>> {
+    let path = if pid == 0 {
+        "/proc/self/mountinfo".to_owned()
+    } else {
+        format!("/proc/{pid}/mountinfo")
+    };
+    let table = std::fs::read_to_string(path)?;
+    if !table.contains("/tmp/original_views/") {
+        return Ok(Vec::new());
+    }
+    let mut targets = host_storage_alias_roots("/storage/emulated", user_id);
+    targets.extend(paths::storage_alias_roots_for_user(user_id));
+    targets.retain(|target| table.contains(&format!(" {} ", saved_view_path(target, user_id))));
+    Ok(targets)
+}
+
 /// 逐层校验并摘除 `target` 上的模块或可信系统存储挂载。
 ///
 /// 成功返回摘除层数；超过 [`MAX_VIEW_LAYERS`] 或任一次 `umount` 失败返回
@@ -1149,6 +1571,13 @@ fn detach_all_layers_at_target(
         if detached >= MAX_VIEW_LAYERS
             || !storage_view_layers_replaceable(target_root, user_id, dev)
         {
+            return Err(detached);
+        }
+        if park_system_view(target_root, user_id).map_err(|_| detached)? {
+            detached += 1;
+            continue;
+        }
+        if !make_mount_slave_only(target) {
             return Err(detached);
         }
         // SAFETY: target 是 NUL 结尾的合法路径；MNT_DETACH 只摘本命名空间这一份拷贝。
@@ -1568,6 +1997,13 @@ pub fn spawn_fuse_host() -> Option<FuseHost> {
         return None;
     }
 
+    if !crate::platform::companion_socket::configure(control_sockets[1], 0) {
+        for fd in ready_sockets.into_iter().chain(control_sockets) {
+            // SAFETY: 四个描述符均由本次创建，尚未移交给子进程。
+            unsafe { libc::close(fd) };
+        }
+        return None;
+    }
     reset_host_stage();
     // 心跳共享页必须在 fork 之前建立：子进程继承同一份 MAP_SHARED 映射，心跳从此不需要
     // 落盘（见 `platform::host_beat`）。失败只降级为文件心跳，不影响挂载。
@@ -2141,9 +2577,6 @@ pub fn set_global(host: FuseHost) {
         unsafe { libc::close(old_pidfd) };
     }
     HOST_GENERATION.fetch_add(1, Ordering::AcqRel);
-    if let Ok(mut reg) = HOST_REGISTRY.lock() {
-        *reg = Some((host.child_pid, std::collections::BTreeMap::new()));
-    }
     let view = HostSessionView::from(&host);
     if let Ok(mut slot) = host_slot().write() {
         // 以当前宿主句柄替换旧快照，供两条挂载路径读取。
@@ -2153,7 +2586,9 @@ pub fn set_global(host: FuseHost) {
     // 新会话身份发布到快照文件：companion 进程没有本进程的内存状态，
     // 只能靠文件发现宿主会话。uid 策略指纹表从空开始，随后随登记递增。
     // quality-allow(chinese-language): 下方固定字段名属于跨进程快照协议。
-    publish_host_snapshot(&view);
+    if let Some(_guard) = snapshot_lock() {
+        publish_host_snapshot(&view);
+    }
     // 宿主会话建立即 FUSE 能力可用的最强证据：会话本身持有活的 FUSE 挂载并完成策略
     // 注册。MediaProvider 重启触发的宿主换代期间，各应用的接入失败会快速累积设备级
     // 失败计数与指数退避；不在新会话就绪时立即复位，换代窗口后启动的应用会继续按
@@ -2169,27 +2604,19 @@ pub fn set_global(host: FuseHost) {
     crate::fuse_host_control::register_daemon_namespace_passthrough();
 }
 
-/// daemon 侧登记台账：当前宿主会话 pid + 已登记 uid 集合。
-///
-/// 快照文件是唯一跨进程事实源，内存台账只是它的写入缓存；宿主会话重建时整体替换。
-static HOST_REGISTRY: Mutex<Option<(i32, std::collections::BTreeMap<u32, u64>)>> = Mutex::new(None);
-static HOST_SNAPSHOT_LOCK: Mutex<()> = Mutex::new(());
-
-fn registered_policy_snapshot() -> std::collections::BTreeMap<u32, u64> {
-    HOST_REGISTRY
-        .lock()
-        .map(|registry| {
-            registry
-                .as_ref()
-                .map(|(_, policies)| policies.clone())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default()
+/// 多进程通过稳定的父目录锁串行化发布与撤销。
+fn snapshot_lock() -> Option<std::fs::File> {
+    let path = std::path::Path::new(crate::platform::module_paths::FUSE_HOST_SNAPSHOT_FILE);
+    let file = std::fs::File::open(path.parent()?).ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 /// 原子重写宿主会话快照。companion 只读，必须看到自洽内容：先写临时文件再 rename。
 fn revoke_host_snapshot(reason: &str, child_pid: i32, child_start_time_ticks: u64) {
-    let _guard = HOST_SNAPSHOT_LOCK.lock().ok();
+    let Some(_guard) = snapshot_lock() else {
+        return;
+    };
     let path = std::path::Path::new(crate::platform::module_paths::FUSE_HOST_SNAPSHOT_FILE);
     let expected_pid = format!("pid={child_pid}");
     let expected_start = format!("start_ticks={child_start_time_ticks}");
@@ -2209,8 +2636,7 @@ fn revoke_host_snapshot(reason: &str, child_pid: i32, child_start_time_ticks: u6
     }
 }
 
-fn publish_host_snapshot(view: &HostSessionView) {
-    let _guard = HOST_SNAPSHOT_LOCK.lock().ok();
+fn publish_host_snapshot(view: &HostSessionView) -> bool {
     use std::io::Write;
     let path = std::path::Path::new(crate::platform::module_paths::FUSE_HOST_SNAPSHOT_FILE);
     let tmp = path.with_extension("snapshot.tmp");
@@ -2241,7 +2667,7 @@ fn publish_host_snapshot(view: &HostSessionView) {
     .is_some();
     if !write_ok {
         log::warn!("fuse host snapshot write failed path={}", path.display());
-        return;
+        return false;
     }
     if let Err(error) = std::fs::rename(&tmp, path) {
         log::warn!(
@@ -2249,30 +2675,33 @@ fn publish_host_snapshot(view: &HostSessionView) {
             path.display(),
             error
         );
-        return;
+        return false;
     }
     // 快照只描述**当前**这一代宿主；换代后旧层还挂在活着的应用命名空间里，只能靠
     // 持久 dev 历史才能继续认成本模块的层（否则 cleanup 判 foreign、死层永叠栈底）。
     crate::mount_ledger::remember_module_fuse_devs([view.dev.as_str()]);
+    true
 }
 
-/// 登记成功后更新该 UID 对应的策略指纹。
-pub(crate) fn record_registered_policy(uid: u32, policy_fingerprint: u64) {
-    let mut need_publish = false;
-    if let Ok(mut reg) = HOST_REGISTRY.lock()
-        && let Some((_, policies)) = reg.as_mut()
+/// 仅由宿主控制线程在安装策略后发布；旧会话不能改写新会话的快照。
+pub(crate) fn record_registered_policy(uid: u32, policy_fingerprint: u64) -> bool {
+    // 控制线程位于提供 FUSE 的命名空间，探测自己的挂载会进入尚未就绪的策略。
+    let Some(_guard) = snapshot_lock() else {
+        return false;
+    };
+    let Some(mut view) = read_snapshot_fields() else {
+        return false;
+    };
+    let pid = std::process::id() as i32;
+    if view.child_pid != pid
+        || crate::platform::process_start_time_ticks(pid) != Some(view.child_start_time_ticks)
     {
-        need_publish = policies.get(&uid) != Some(&policy_fingerprint);
-        policies.insert(uid, policy_fingerprint);
+        return false;
     }
-    if need_publish && let Some(host) = get_fuse_host() {
-        publish_host_snapshot(&HostSessionView::from(host.as_ref()));
-        log::info!(
-            "fuse host snapshot updated uid={} policy_fingerprint={:x}",
-            uid,
-            policy_fingerprint
-        );
+    if view.policy_fingerprints.insert(uid, policy_fingerprint) == Some(policy_fingerprint) {
+        return true;
     }
+    publish_host_snapshot(&view)
 }
 
 /// 读取并校验宿主会话快照（companion 侧发现入口）。
@@ -2280,6 +2709,35 @@ pub(crate) fn record_registered_policy(uid: u32, policy_fingerprint: u64) {
 /// 快照缺失、来自其它开机（boot_id 不符）或宿主进程已死时返回 `None`——
 /// 三种情形调用方处理一致：继续 scoped 规划。
 pub fn read_host_session_view() -> Option<HostSessionView> {
+    let view = read_snapshot_fields()?;
+    let child_pid = view.child_pid;
+    let child_start_time_ticks = view.child_start_time_ticks;
+    if !crate::platform::is_process_instance_alive(child_pid, child_start_time_ticks) {
+        revoke_host_snapshot("process_dead", child_pid, child_start_time_ticks);
+        return None;
+    }
+    if view.dev.is_empty() {
+        // 旧版本快照没有超级块身份：没有它就无法把本模块 FUSE 与系统 FUSE 分开，
+        // 一律按不可用处理，让调用方回退 scoped，等 daemon 重建并重新发布。
+        revoke_host_snapshot("identity_absent", child_pid, child_start_time_ticks);
+        return None;
+    }
+    // 宿主进程可能仍存活，但 MediaProvider 重启后其 FUSE endpoint 已经失效；仅凭
+    // pid/start_ticks 会把旧快照继续交给 companion，最终在 move_mount 处得到 ENOTCONN。
+    // 私有宿主挂载点是最便宜且不依赖应用 namespace 的健康探针，失效时先撤销快照，
+    // 让新接入回退 scoped，等 daemon 重建并重新发布新代际后再接入共享宿主。
+    if let Err(error) = std::fs::metadata(&view.mount_point) {
+        let errno = error.raw_os_error();
+        if errno == Some(libc::ENOTCONN) || errno == Some(libc::EIO) || errno == Some(libc::ENOENT)
+        {
+            revoke_host_snapshot("endpoint_unreachable", child_pid, child_start_time_ticks);
+            return None;
+        }
+    }
+    Some(view)
+}
+
+fn read_snapshot_fields() -> Option<HostSessionView> {
     let content =
         std::fs::read_to_string(crate::platform::module_paths::FUSE_HOST_SNAPSHOT_FILE).ok()?;
     let mut boot_id = String::new();
@@ -2314,28 +2772,6 @@ pub fn read_host_session_view() -> Option<HostSessionView> {
         .unwrap_or_default();
     if boot_id.is_empty() || boot_id != current_boot_id {
         return None;
-    }
-    if !crate::platform::is_process_instance_alive(child_pid, child_start_time_ticks) {
-        revoke_host_snapshot("process_dead", child_pid, child_start_time_ticks);
-        return None;
-    }
-    if dev.is_empty() {
-        // 旧版本快照没有超级块身份：没有它就无法把本模块 FUSE 与系统 FUSE 分开，
-        // 一律按不可用处理，让调用方回退 scoped，等 daemon 重建并重新发布。
-        revoke_host_snapshot("identity_absent", child_pid, child_start_time_ticks);
-        return None;
-    }
-    // 宿主进程可能仍存活，但 MediaProvider 重启后其 FUSE endpoint 已经失效；仅凭
-    // pid/start_ticks 会把旧快照继续交给 companion，最终在 move_mount 处得到 ENOTCONN。
-    // 私有宿主挂载点是最便宜且不依赖应用 namespace 的健康探针，失效时先撤销快照，
-    // 让新接入回退 scoped，等 daemon 重建并重新发布新代际后再接入共享宿主。
-    if let Err(error) = std::fs::metadata(&mount_point) {
-        let errno = error.raw_os_error();
-        if errno == Some(libc::ENOTCONN) || errno == Some(libc::EIO) || errno == Some(libc::ENOENT)
-        {
-            revoke_host_snapshot("endpoint_unreachable", child_pid, child_start_time_ticks);
-            return None;
-        }
     }
     Some(HostSessionView {
         child_pid,

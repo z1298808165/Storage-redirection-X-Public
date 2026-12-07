@@ -86,6 +86,42 @@ pub fn execute_companion_mount_request(request: &CompanionMountRequest) -> bool 
     if !is_ready {
         log::warn!("wait proc not ready pid={}", request.pid);
     }
+    let Some(start_time_ticks) = platform::process_start_time_ticks(request.pid) else {
+        log::warn!(
+            "companion mount transaction skipped: process start time unavailable pid={} pkg={}",
+            request.pid,
+            request.package_name
+        );
+        return false;
+    };
+    let deadline = wait_started_ms + i64::from(mount_timing::COMPANION_PROCESS_READY_TIMEOUT_MS);
+    let _transaction = loop {
+        if let Some(guard) = crate::fuse_session::try_mount_transaction(request.pid) {
+            break guard;
+        }
+        if platform::process_start_time_ticks(request.pid) != Some(start_time_ticks)
+            || monotonic_ms() >= deadline
+        {
+            log::info!(
+                "companion mount transaction unavailable pid={} pkg={}",
+                request.pid,
+                request.package_name
+            );
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    if !platform::is_process_instance_alive(request.pid, start_time_ticks)
+        || platform::proc_identity::read_proc_uid(request.pid) != Some(request.uid)
+    {
+        log::warn!(
+            "companion mount transaction identity changed pid={} uid={} start_time={}",
+            request.pid,
+            request.uid,
+            start_time_ticks
+        );
+        return false;
+    }
     // Auto 应用的宿主策略登记只能由 daemon 执行；发一条 register-policy 控制命令
     // 让 daemon 下一轮主循环（≤1s）定点预登记，替代最坏 3s+ 的周期 reconcile 等待。
     if matches!(
@@ -1191,6 +1227,10 @@ fn reap_child(child: i32, nonblocking: bool) {
 #[cfg(test)]
 #[path = "../../tests/native-unit/companion_reaping.rs"]
 mod reaping_tests;
+
+#[cfg(test)]
+#[path = "../../tests/native-unit/companion_transaction.rs"]
+mod transaction_tests;
 
 fn log_recv_failure(child: i32, n: isize, expected: isize, phase: &str) {
     if n < 0 {

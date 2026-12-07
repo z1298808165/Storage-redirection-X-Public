@@ -498,16 +498,12 @@ class ScenarioConsistencyTest(unittest.TestCase):
             "wait_for_host_session_view(request.uid, request.policy_fingerprint)", companion
         )
         self.assertIn("policies={}", host)
-        self.assertIn("registered_policy_snapshot", host)
         self.assertIn("BTreeMap<u32, u64>", host)
         record = section(host, "pub(crate) fn record_registered_policy(", "pub fn read_host_session_view(")
-        self.assertIn("policies.insert(uid, policy_fingerprint)", record)
-        self.assertNotIn("policies.clear()", record)
-        self.assertIn("policy_fingerprints.insert(uid.parse().ok()?, fingerprint.parse().ok()?)", host)
-        reset_registry = host.index("*reg = Some((host.child_pid, std::collections::BTreeMap::new()))")
-        snapshot_view = host.index("let view = HostSessionView::from(&host)")
-        self.assertLess(reset_registry, snapshot_view)
-        self.assertIn("record_registered_policy(config.uid as u32, policy_fingerprint)", host_control)
+        self.assertIn("view.child_pid != pid", record)
+        self.assertIn("view.policy_fingerprints.insert(uid, policy_fingerprint)", record)
+        self.assertIn("publish_host_snapshot(&view)", record)
+        self.assertIn("crate::fuse_host::record_registered_policy(uid as u32, content_fp)", host_control)
         self.assertIn("request_policy_fingerprint(&request)", read("src/daemon.rs"))
 
     def test_mapping_only_storage_root_is_real_only_without_mapping_rules(self) -> None:
@@ -1864,7 +1860,8 @@ class ScenarioConsistencyTest(unittest.TestCase):
             host, "fn attach_host_view_to_storage_aliases(", "fn open_detached_mount("
         )
         # 别名先隔离传播再替换，失败必须回滚，不能只记录主入口成功。
-        self.assertLess(aliases.index("make_mount_private(&c_alias)"), aliases.index("libc::MS_BIND"))
+        self.assertLess(aliases.index("detach_all_layers_at_target("), aliases.index("libc::MS_BIND"))
+        self.assertLess(aliases.index("libc::MS_BIND"), aliases.index("make_mount_private(&c_alias)"))
         self.assertIn("rollback_host_view(", aliases)
         self.assertIn("storage_view_layers_replaceable(", aliases)
         host_ns_at = attach.index("setns(host_ns.get(), libc::CLONE_NEWNS)")
@@ -1889,9 +1886,9 @@ class ScenarioConsistencyTest(unittest.TestCase):
         # 等待受 ack 预算约束（全额用于应答等待：登记不再做任何挂载/视图绑定准备，
         # 因此没有需要先从预算里扣除的前置耗时），不无界阻塞。
         self.assertIn("fn await_policy_ack(", host)
-        self.assertIn("await_policy_ack(fd, config.uid, ack_budget_ms)", host)
-        ack = section(host, "fn await_policy_ack(", "/// 把某个应用的策略登记到共享宿主会话")
-        self.assertIn("if ack_uid != uid {", ack)
+        self.assertIn("await_policy_ack(&receiver, &expected, deadline)", host)
+        self.assertIn("companion_socket::try_send(fd, &payload, Some(reply.as_raw_fd()))", host)
+
 
         # 开机竞态处理必须是"等待"而不是"事后迁移"：迁移要在应用命名空间里先卸旧
         # scoped 层、再挂新层，中间应用对该路径的访问会穿透到真实存储（fail-open 窗口）。
@@ -2814,15 +2811,48 @@ class ScenarioConsistencyTest(unittest.TestCase):
         daemon = read("src/daemon.rs")
         log_daemon = read("src/log_daemon.rs")
         self.assertIn("request_running_app_remount", srxctl)
-        self.assertIn('control "reconcile-running:$request_id"', srxctl)
+        self.assertIn('control_request="reconcile-running:$request_id"', srxctl)
+        self.assertIn('"$daemon_bin" control "$control_request"', srxctl)
         self.assertIn("running_app_remount_completed_count", srxctl)
         self.assertIn("running app remount timed out request=", srxctl)
+        self.assertIn("reconcile-app)", srxctl)
+        self.assertIn("running app remount rejected request=", srxctl)
         self.assertIn('if ! request_running_app_remount "$require_running_remount"; then', srxctl)
         self.assertIn("take_reconcile_request", daemon)
         self.assertIn("control_reconcile", daemon)
         self.assertIn("running app remount completed request=", daemon)
         self.assertIn('const CONTROL_RECONCILE_RUNNING: &str = "reconcile-running"', log_daemon)
         self.assertIn("RECONCILE_REQUEST", log_daemon)
+
+    def test_single_app_hot_reload_uses_targeted_reconcile_and_first_write(self) -> None:
+        bash = read(".github/tests/run-storage-redirect-scenarios.sh")
+        powershell = read(".github/tests/run-storage-redirect-scenarios.ps1")
+        bash_case = section(bash, "run_config_hot_reload_scenario() {", "run_backend_endpoint_recovery_scenario() {")
+        ps_case = section(powershell, "function Invoke-ConfigHotReloadScenario", "function Invoke-BackendEndpointRecoveryScenario")
+        for source in (bash_case, ps_case):
+            self.assertIn("reconcile-app", source)
+            self.assertIn("hot-update-mapped-first", source)
+            self.assertNotIn("remount-running", source)
+            self.assertNotRegex(source, r"attempt\s*-le\s*20|seq 1 20")
+        self.assertIn("remount-running", section(
+            read(".github/tests/run-storage-redirect-scenarios.sh"),
+            "run_quick_media_provider_restart_recovery_scenario()",
+            "check_health()",
+        ))
+
+    def test_editor_reconcile_reloads_disk_config_before_targeted_remount(self) -> None:
+        daemon = read("src/daemon.rs")
+        repository = read("app/src/main/java/org/srx/manager/data/SrxRepository.kt")
+        view_model = read("app/src/main/java/org/srx/manager/ui/SrxViewModel.kt")
+        srxctl = read("assets/zygisk_module/bin/srxctl")
+        self.assertIn('control_request="reconcile-app:$request_id:$target_packages"', srxctl)
+        self.assertIn('"$daemon_bin" control "$control_request"', srxctl)
+        self.assertIn('config.reload_force()', daemon)
+        self.assertIn('Some(request) => request.packages.as_deref()', daemon)
+        self.assertIn('reconcileRunningApps(setOf(app.packageName))', view_model)
+        self.assertIn('reconcileRunningApps(targets)', view_model)
+        self.assertIn('reconcileRunningApps(setOf(packageName))', view_model)
+        self.assertNotIn('reconcileRunningApps(setOf(pkg))', repository)
 
     def test_module_boot_recovers_missing_media_provider_hook_once(self) -> None:
         install = read(".github/tests/install-storage-redirect-module.sh")
@@ -4099,16 +4129,9 @@ adb_su_timeout() {
         # 应答等待不能因为「剩余预算不足一整轮超时」就直接判失败：预接入的预算算法
         # 在剩余 4–6 秒时正好落进这个分支，让本该由宿主服务的视图降级成 bind。
         control = read_fuse_host_module()
-        ack = section(
-            control,
-            "fn await_policy_ack(",
-            "/// 把某个应用的策略登记到共享宿主会话",
-        )
-        self.assertIn(
-            "set_socket_recv_timeout_ms(fd, remaining_ms.min(HOST_POLICY_ACK_TIMEOUT_MS));",
-            ack,
-        )
-        self.assertNotIn("if remaining_ms < HOST_POLICY_ACK_TIMEOUT_MS {", ack)
+        self.assertIn("deadline.saturating_duration_since(Instant::now())", control)
+        self.assertIn("socket.set_read_timeout(Some(remaining))", control)
+
 
 if __name__ == "__main__":
     unittest.main()

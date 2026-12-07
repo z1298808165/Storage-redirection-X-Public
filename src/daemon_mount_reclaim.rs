@@ -153,7 +153,11 @@ pub fn cleanup_all_mount_states() -> bool {
             .map(|start| crate::platform::is_process_instance_alive(pid, start))
             .unwrap_or_else(|| std::fs::metadata(format!("/proc/{pid}")).is_ok());
         if app_alive {
-            if !execute_mount_request(&request) {
+            let start = app_start_time.or_else(|| {
+                let start = crate::platform::process_start_time_ticks(pid)?;
+                legacy_state_owner_is_alive(pid, package_name, Some(uid)).then_some(start)
+            });
+            if !execute_mount_request(&request, start, false) {
                 all_ok = false;
             }
         } else {
@@ -224,6 +228,9 @@ fn migrate_stale_shared_host_metadata(
     request: &MountRequest,
     current_identity: (i32, u64),
 ) -> bool {
+    let Some(_transaction) = crate::fuse_session::try_mount_transaction(request.pid) else {
+        return false;
+    };
     // 当前会话身份改按超级块判定：挂载源已原生化，源文本不再带会话标识。
     let current_dev = crate::fuse_host::current_host_dev();
     let user_id = crate::platform::user_id_from_uid(request.uid);

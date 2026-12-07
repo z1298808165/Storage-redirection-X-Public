@@ -43,6 +43,7 @@ internal class ConfigSnapshotRestorer(
       val result = fileStore.restoreConfigStage(stage)
       if (result) {
         try {
+          check(moduleController.reconcileRunningApps()) { "配置已还原，但运行中的应用未确认新配置" }
           invalidateConfiguredAppsCache()
           normalizedData.ui?.let { PreferencesRepository(context).restoreBackupUiPreferences(it) }
           check(moduleController.ensureLogCollectors()) { "日志采集器未就绪" }

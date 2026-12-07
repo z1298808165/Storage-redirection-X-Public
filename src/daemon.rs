@@ -789,7 +789,7 @@ pub fn main_entry() -> i32 {
             pre_register_all_configured_apps(config, config.config_version());
         }
         let before = config.config_version();
-        let (did_reload, changed_packages, full_change) =
+        let (mut did_reload, changed_packages, full_change) =
             reload_config_for_daemon(config, &mut last_fingerprint_check_ms);
         // 自有私有目录恢复的重试排期。冷启动首轮挂载可能跑在应用视图覆盖层就位之前，
         // 那一轮恢复会被跳过；周期 reconcile 只处理 missing 挂载，不会回头重挂已挂好的
@@ -808,6 +808,21 @@ pub fn main_entry() -> i32 {
                 None => own_private_retry,
             });
         }
+        let control_reconcile = crate::log_daemon::take_reconcile_request();
+        let mut control_reload_failed = false;
+        let mut reconcile_full_change = full_change;
+        if let Some(request) = &control_reconcile {
+            let reloaded = config.reload_force();
+            did_reload |= reloaded;
+            control_reload_failed = !reloaded;
+            if let Some(requested) = &request.packages {
+                pending_full_reconcile |= full_change
+                    || changed_packages.as_ref().is_some_and(|changed| {
+                        changed.iter().any(|package| !requested.contains(package))
+                    });
+                reconcile_full_change = false;
+            }
+        }
         let current = config.config_version();
         // 「监视采集方式」切换：配置变化时把 eBPF 会话同步到请求的后端。
         // 启动路径放后台线程（探针加载秒级）；停止路径同样秒级，完成后置位的
@@ -825,7 +840,6 @@ pub fn main_entry() -> i32 {
                 _ => {}
             }
         }
-        let control_reconcile = crate::log_daemon::take_reconcile_request();
         let policy_register = crate::log_daemon::take_policy_register_request();
         let periodic_reconcile = should_periodic_reconcile(&mut last_periodic_reconcile_ms);
         let host_generation = crate::fuse_host::generation();
@@ -833,15 +847,27 @@ pub fn main_entry() -> i32 {
         if host_changed {
             last_host_generation = host_generation;
         }
-        let should_reconcile = host_changed
-            || round < INITIAL_RECONCILE_ROUNDS
-            || did_reload
-            || current != last_version
-            || current != before
-            || control_reconcile.is_some()
-            || own_private_retry_due
-            || pending_full_reconcile
-            || periodic_reconcile;
+        let should_reconcile = !control_reload_failed
+            && (host_changed
+                || round < INITIAL_RECONCILE_ROUNDS
+                || did_reload
+                || current != last_version
+                || current != before
+                || control_reconcile.is_some()
+                || own_private_retry_due
+                || pending_full_reconcile
+                || periodic_reconcile);
+        if control_reload_failed && let Some(request) = &control_reconcile {
+            let request_id = &request.id;
+            crate::logging::write_log(
+                crate::logging::Level::Warn,
+                crate::logging::STATUS_LOG_TAG,
+                &format!(
+                    "running app remount rejected request={} reason=config-reload",
+                    request_id
+                ),
+            );
+        }
         if let Some(file_monitor) = fallback_file_monitor.as_mut() {
             file_monitor.reconfigure(config, false);
         }
@@ -850,7 +876,7 @@ pub fn main_entry() -> i32 {
             // 旧路径在这里同步等待最多 2 秒，正是 MT 开关后规则迟迟不生效的主要来源。
             policy::refresh_shared_uid_cache();
             let mode = if control_reconcile.is_some() {
-                pending_full_reconcile = false;
+                pending_full_reconcile |= host_changed;
                 ReconcileMode::Forced
             } else if host_changed {
                 pending_full_reconcile = true;
@@ -879,25 +905,36 @@ pub fn main_entry() -> i32 {
             // 触发的场景会把周期头反复清零，绕回判定永不成立，续跑退化为永续轮询
             // （真机实测：含 full_change 时 11 分钟零次 cycle drained）。
             let fresh_batch = host_changed;
-            let (mounts_changed, reconcile_incomplete) = reconcile_running_apps(
+            let packages = match &control_reconcile {
+                Some(request) => request.packages.as_deref(),
+                None => changed_packages.as_deref(),
+            };
+            let (mounts_changed, reconcile_incomplete, failed) = reconcile_running_apps(
                 current,
                 mode,
-                changed_packages.as_deref(),
-                full_change,
+                packages,
+                reconcile_full_change,
                 fresh_batch,
                 &mut reconcile_cursor,
+                control_reconcile
+                    .as_ref()
+                    .map(|request| request.id.as_str()),
             );
             if reconcile_incomplete {
                 // 仅全量路径可以安全在下一轮继续；apps/<package>.json 增量路径已限制为
                 // 目标包，不把未完成批次升级成全量重挂。
                 pending_full_reconcile = true;
             }
-            if let Some(request) = control_reconcile.as_deref() {
-                if reconcile_incomplete {
-                    log::info!(
-                        "running app remount batch deferred request={} applied={}",
-                        request,
-                        mounts_changed
+            if let Some(request) = &control_reconcile {
+                let request_id = &request.id;
+                if failed || reconcile_incomplete {
+                    crate::logging::write_log(
+                        crate::logging::Level::Warn,
+                        crate::logging::STATUS_LOG_TAG,
+                        &format!(
+                            "running app remount rejected request={} reason=mount",
+                            request_id
+                        ),
                     );
                 } else {
                     // 完成行是 srxctl 等待循环的唯一判据（running.log 计数比对），
@@ -907,7 +944,7 @@ pub fn main_entry() -> i32 {
                         crate::logging::STATUS_LOG_TAG,
                         &format!(
                             "running app remount completed request={} applied={}",
-                            request, mounts_changed
+                            request_id, mounts_changed
                         ),
                     );
                 }
@@ -1328,7 +1365,8 @@ fn reconcile_running_apps(
     full_change: bool,
     fresh_batch: bool,
     cursor: &mut ReconcileCursor,
-) -> (bool, bool) {
+    request_id: Option<&str>,
+) -> (bool, bool, bool) {
     // 共享宿主死亡时先尝试恢复；失败则让各挂载请求继续走 scoped FUSE 回退。
     // 该动作只在 reconcile 入口执行一次，避免每个应用计划重复 fork 宿主。
     let _host_ready = crate::fuse_host::ensure_global();
@@ -1347,6 +1385,7 @@ fn reconcile_running_apps(
     let mut deferred = 0usize;
     let mut batch_requests = 0usize;
     let mut incomplete_from_batch = false;
+    let mut failed = false;
     let mut plans = Vec::new();
     let mut media_processes = Vec::new();
     let mut media_like_names: Vec<String> = Vec::new();
@@ -1386,7 +1425,11 @@ fn reconcile_running_apps(
         let config_snapshot = SettingsHub::instance().get_daemon_reconcile_config_snapshot();
         let Ok(processes) = list_app_processes() else {
             // 查询失败不代表没有运行中的应用；保留待办，不能空耗本轮恢复周期。
-            return (false, true);
+            log::warn!(
+                "daemon reconcile enumeration failed request={}",
+                request_id.unwrap_or("background")
+            );
+            return (false, true, true);
         };
         for proc in processes {
             // /proc 目录项本身按 pid 唯一，pid 足以去重，无需再拼接包名分配字符串。
@@ -1522,13 +1565,16 @@ fn reconcile_running_apps(
         // 更新为新配置，若先走幂等跳过，会把“策略尚未登记”误判成 current，宿主仍持有旧
         // UID 策略，随后应用访问映射路径只得到 ENOENT。fast update 成功后无需重挂；失败
         // 才继续下面的幂等判定与完整恢复路径。
-        if incremental_change && crate::daemon_mount::try_fast_update_shared_host(&plan.request) {
+        let update = if incremental_change {
+            crate::daemon_mount::try_fast_update_shared_host(&plan.request, plan.start_time_ticks)
+        } else {
+            crate::daemon_mount::HostUpdate::NotApplicable
+        };
+        if update == crate::daemon_mount::HostUpdate::Applied {
             applied += 1;
             continue;
         }
-        // 幂等跳过必须排在完整挂载分支之前：配置未变且挂载健康时，任何模式下的重挂都只会
-        // 叠加挂载层。`Forced`（显式请求）例外——诊断与测试流要的就是无条件重挂。
-        if mode != ReconcileMode::Forced && plan.should_skip_as_current() {
+        if should_skip_as_current(mode, incremental_change, plan.is_mount_current, update) {
             skipped += 1;
             continue;
         }
@@ -1588,6 +1634,17 @@ fn reconcile_running_apps(
             if uses_batch_cursor {
                 cursor.cycle_refused.insert(plan.identity());
             }
+            failed = true;
+            if let Some(id) = request_id {
+                log::warn!(
+                    "remount failure request={} pkg={} pid={} op={:?} reason={}",
+                    id,
+                    plan.request.package_name,
+                    plan.request.pid,
+                    plan.request.operation,
+                    snapshot.last_action.as_str()
+                );
+            }
             log::warn!(
                 "daemon reconcile skip inject {}",
                 crate::fuse_supervisor::render_namespace(&snapshot)
@@ -1599,7 +1656,7 @@ fn reconcile_running_apps(
         let had_mount_state = plan.has_mount_state;
         match operation {
             MountOperation::Reload => {
-                if execute_mount_request(&plan.request) {
+                if execute_mount_request(&plan.request, plan.start_time_ticks, uses_batch_cursor) {
                     if !had_mount_state && has_mount_state(&plan.request) {
                         crate::runtime_stats::record_runtime_activation();
                     }
@@ -1608,24 +1665,55 @@ fn reconcile_running_apps(
                     // `is_mount_current` 若不更新就会保留枚举时的旧值，让同一计划在
                     // 本周期内被反复卸载重建（真机实测单 pid 代际每 2~3 秒 +1）。
                     plans[index].mark_settled(operation);
-                } else if uses_batch_cursor {
+                } else {
+                    failed = true;
+                    if let Some(id) = request_id {
+                        log::warn!(
+                            "remount failure request={} pkg={} pid={} op=Reload reason=execution",
+                            id,
+                            plan.request.package_name,
+                            plan.request.pid
+                        );
+                    }
                     // 执行失败的计划登记进周期拒绝集合：永久性失败（如 OEM 内核
                     // 拒绝沙盒目录 mkdir，真机实测一台设备 10+ 应用全部失败）若
                     // 保持 reconcile_incomplete，200ms 续跑会无限重试同一计划，
                     // 持续 24~28% 单核并让每轮 /proc 扫描的分配滞留在 scudo 里
                     // （用户设备 RSS 200MB+）。周期收口后清空拒绝集合，由下一次
                     // 真实触发（30 秒周期兜底等）再给一次尝试。
-                    cursor.cycle_refused.insert(plan.identity());
+                    if uses_batch_cursor {
+                        cursor.cycle_refused.insert(plan.identity());
+                    }
                 }
             }
             MountOperation::Disable => {
-                if had_mount_state {
-                    if execute_mount_request(&plan.request) {
+                if had_mount_state
+                    || crate::mount_ledger::load(&plan.request.package_name, plan.request.pid)
+                        .is_some()
+                    || (mode == ReconcileMode::Forced || incremental_change || full_change)
+                        && !crate::fuse_host::saved_view_targets(
+                            plan.request.pid,
+                            platform::user_id_from_uid(plan.request.uid),
+                        )
+                        .is_ok_and(|targets| targets.is_empty())
+                {
+                    if execute_mount_request(&plan.request, plan.start_time_ticks, false) {
                         disabled += 1;
                         // 卸载成功后挂载状态已消失，同步清掉，避免续跑轮重复卸载。
                         plans[index].mark_settled(operation);
-                    } else if uses_batch_cursor {
-                        cursor.cycle_refused.insert(plan.identity());
+                    } else {
+                        failed = true;
+                        if let Some(id) = request_id {
+                            log::warn!(
+                                "remount failure request={} pkg={} pid={} op=Disable reason=execution",
+                                id,
+                                plan.request.package_name,
+                                plan.request.pid
+                            );
+                        }
+                        if uses_batch_cursor {
+                            cursor.cycle_refused.insert(plan.identity());
+                        }
                     }
                 } else {
                     skipped += 1;
@@ -1706,13 +1794,26 @@ fn reconcile_running_apps(
             log::info!("daemon supervisor {}", summary.render());
         }
     }
-    (applied > 0 || disabled > 0, incomplete_from_batch)
+    (applied > 0 || disabled > 0, incomplete_from_batch, failed)
+}
+
+/// 全局强制请求和未确认的策略更新都必须重新核验，只有其余健康计划可跳过。
+fn should_skip_as_current(
+    mode: ReconcileMode,
+    incremental: bool,
+    current: bool,
+    update: crate::daemon_mount::HostUpdate,
+) -> bool {
+    current
+        && update == crate::daemon_mount::HostUpdate::NotApplicable
+        && (mode != ReconcileMode::Forced || incremental)
 }
 
 struct ReconcilePlan {
     request: MountRequest,
     start_time_ticks: Option<u64>,
     has_mount_state: bool,
+    promote_fallback: bool,
     /// 状态健康且记录的配置指纹与当前配置一致：本轮配置已经落地。
     is_mount_current: bool,
 }
@@ -1737,12 +1838,18 @@ impl ReconcilePlan {
         let is_noop = !has_mount_state
             && !crate::fuse_redirect::config::mount_request_has_policy_rules(&request)
             && crate::mount_ledger::load(&request.package_name, request.pid).is_none();
-        let is_mount_current = is_noop || crate::daemon_mount::has_current_mount_state(&request);
+        // 临时 bind 降级后，宿主策略可能晚于进程启动就绪；在周期检查时重新验证接入条件。
+        let promote = check_mount_targets
+            && has_mount_state
+            && crate::daemon_mount::shared_host_ready_for_fallback(&request);
+        let is_mount_current =
+            is_noop || (!promote && crate::daemon_mount::has_current_mount_state(&request));
         let start_time_ticks = crate::platform::process_start_time_ticks(request.pid);
         Self {
             request,
             start_time_ticks,
             has_mount_state,
+            promote_fallback: promote,
             is_mount_current,
         }
     }
@@ -1761,7 +1868,8 @@ impl ReconcilePlan {
     }
 
     fn should_run_in_missing_only(&self) -> bool {
-        self.request.operation == MountOperation::Reload && !self.has_mount_state
+        self.request.operation == MountOperation::Reload
+            && (!self.has_mount_state || self.promote_fallback)
     }
 
     /// 计划已被本轮执行落地：续跑轮复用同一批计划对象，必须就地更新判定字段，
@@ -1771,24 +1879,13 @@ impl ReconcilePlan {
             MountOperation::Reload => {
                 self.is_mount_current = true;
                 self.has_mount_state = true;
+                self.promote_fallback = false;
             }
             MountOperation::Disable => {
                 self.is_mount_current = false;
                 self.has_mount_state = false;
             }
         }
-    }
-
-    /// 幂等跳过：该应用的挂载已按当前配置建立，重挂只会叠加挂载层。
-    ///
-    /// `Full` 轮次过去没有这条判据，对每个运行中的应用无条件重挂。开机时应用自身 specialize
-    /// 挂一次、Prewarm 挂一次、随后两轮 Full 再各挂一次，同一个进程的命名空间里因此叠出
-    /// 2~3 层模块挂载；叠加层的 `root` 解析基准不同，应用读到的目录内容随层数变化。这是
-    /// 「目录内容时而正确时而错误」与「挂载层数无上限增长」的共同根因。
-    ///
-    /// 只在配置指纹变化、挂载目标消失或 FUSE 子进程死亡时才重挂——那正是需要重挂的情形。
-    fn should_skip_as_current(&self) -> bool {
-        self.is_mount_current
     }
 
     fn priority(&self) -> u8 {

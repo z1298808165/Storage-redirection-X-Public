@@ -16,7 +16,13 @@ class DaemonProcessScanTest(unittest.TestCase):
         source = (ROOT / "src/daemon.rs").read_text(encoding="utf8")
         code = r'''
 #![allow(dead_code, unused_variables)]
-use std::{fs as std_fs, io};
+use std::io;
+mod std_fs {
+    pub fn read_dir(path: &str) -> std::io::Result<std::fs::ReadDir> {
+        assert_eq!(path, "/proc");
+        std::fs::read_dir("proc")
+    }
+}
 extern crate self as log;
 #[macro_export] macro_rules! warn { ($($args:tt)*) => {{}}; }
 static QUERY_FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -45,6 +51,8 @@ fn read_process_package(_: i32) -> Option<String> { None }
 fn main() {
     assert_eq!(list_app_processes().err().unwrap().raw_os_error(), Some(11));
     QUERY_FAILS.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(list_app_processes().err().unwrap().kind(), io::ErrorKind::NotFound);
+    std::fs::create_dir("proc").unwrap();
     assert!(list_app_processes().unwrap().is_empty());
 }
 '''
@@ -55,12 +63,12 @@ fn main() {
             binary = Path(directory, "scan")
             rust.write_text(code, encoding="utf8")
             for command in ([rustc, "--edition=2024", str(rust), "-o", str(binary)], [str(binary)]):
-                result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                result = subprocess.run(command, cwd=directory, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
         reconcile = extract_fn(source, "reconcile_running_apps")
         failure = reconcile.split("let Ok(processes) = list_app_processes() else {", 1)[1].split("};", 1)[0]
-        self.assertIn("return (false, true);", failure)
+        self.assertIn("return (false, true, true);", failure)
 
 
 if __name__ == "__main__":

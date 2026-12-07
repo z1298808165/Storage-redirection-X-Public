@@ -39,6 +39,15 @@ pub fn configure(fd: RawFd, timeout_seconds: i64) -> bool {
 
 /// 每次消息显式携带发送时的内核凭据，避免把代理创建 socketpair 时的身份当作调用者。
 pub fn send(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>) -> bool {
+    send_with_flags(fd, payload, passed_fd, 0)
+}
+
+/// 共享宿主控制队列饱和时立即返回给调用方，避免发送阶段耗尽挂载预算。
+pub fn try_send(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>) -> bool {
+    send_with_flags(fd, payload, passed_fd, libc::MSG_DONTWAIT)
+}
+
+fn send_with_flags(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>, flags: i32) -> bool {
     if payload.is_empty() {
         return false;
     }
@@ -79,7 +88,7 @@ pub fn send(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>) -> bool {
                 .write_unaligned(passed_fd);
         }
         loop {
-            let sent = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL);
+            let sent = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | flags);
             if sent < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
@@ -93,7 +102,7 @@ pub fn send(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>) -> bool {
                     fd,
                     payload[offset..].as_ptr().cast(),
                     payload.len() - offset,
-                    libc::MSG_NOSIGNAL,
+                    libc::MSG_NOSIGNAL | flags,
                 );
                 if sent < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;

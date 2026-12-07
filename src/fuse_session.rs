@@ -23,6 +23,13 @@ pub(crate) fn mount_state_temp_path(state_path: &str) -> String {
     format!("{state_path}.tmp.{}.{}", std::process::id(), sequence)
 }
 
+/// 锁定进程实例的 proc 目录；daemon 和 companion 均在修改视图之前独立取得同一把锁。
+pub(crate) fn try_mount_transaction(pid: i32) -> Option<std::fs::File> {
+    let proc = std::fs::File::open(format!("/proc/{pid}")).ok()?;
+    proc.try_lock().ok()?;
+    Some(proc)
+}
+
 /// 一次 scoped FUSE 挂载的会话记录。
 #[derive(Clone)]
 pub(crate) struct FuseMountState {

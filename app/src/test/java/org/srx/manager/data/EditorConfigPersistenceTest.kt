@@ -57,7 +57,7 @@ class EditorConfigPersistenceTest {
     val profile = config.users.getValue("10")
     assertEquals(mapOf("Download/A" to "Download/B"), profile.pathMappings)
     val updated = config.copy(users = config.users + ("10" to profile.copy(enabled = false)))
-    assertTrue(repo.writeAppConfig(pkg, updated))
+    assertEquals(updated, repo.saveEditorProfile(pkg, "10", updated.users.getValue("10")))
     assertEquals(updated, repo.readEditorConfig(row()))
     assertEquals(listOf("Download/owner"), updated.users.getValue("0").readOnlyPaths)
     assertTrue(file.readText().contains("future_option"))
@@ -80,5 +80,18 @@ class EditorConfigPersistenceTest {
     assertTrue(file.mkdir())
     assertThrows(IOException::class.java) { runBlocking { repo.readEditorConfig(row()) } }
     Unit
+  }
+
+  @Test
+  fun editorSavesPreserveOtherUsersAndUnknownFields() = runBlocking {
+    val repo = repository()
+    val file = File(temp.root, "module/config/apps/$pkg.json")
+    file.writeText(original)
+    val second = repo.readEditorConfig(row()).users.getValue("10")
+    repo.saveEditorProfile(pkg, "0", UserProfile(enabled = true))
+    val merged = repo.saveEditorProfile(pkg, "10", second.copy(enabled = false))
+    assertTrue(merged.users.getValue("0").enabled)
+    assertFalse(merged.users.getValue("10").enabled)
+    assertTrue(file.readText().contains("future_option"))
   }
 }

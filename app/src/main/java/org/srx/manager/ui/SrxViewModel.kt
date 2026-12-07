@@ -464,7 +464,7 @@ class SrxViewModel(
         viewModelScope.launch {
           val config =
               loadOrReport("读取应用配置", "读取应用配置失败") {
-                configWrites.await(app.packageName)
+                configWrites.await("${app.packageName}:${app.userId}")
                 repository.readEditorConfig(app)
               } ?: return@launch
           if (
@@ -491,7 +491,8 @@ class SrxViewModel(
     val profile = current.users[user] ?: disabledDefaultProfile
     val updated = current.copy(users = current.users + (user to transform(profile)))
     _state.value = state.copy(currentConfig = updated)
-    if (state.dashboard.globalConfig.appConfigAutoSave) scheduleConfigSave(app.packageName, updated)
+    if (state.dashboard.globalConfig.appConfigAutoSave)
+        scheduleConfigSave(app.packageName, user, updated)
   }
 
   fun addAllowedPath(value: String) =
@@ -609,19 +610,23 @@ class SrxViewModel(
     viewModelScope.launch {
       if (!silent) updateBusy(BusyStateChange.Started())
       val result =
-          loadOrReport("保存应用配置", "保存配置失败") {
-            configWrites.replace(app.packageName) {
-              repository.writeAppConfig(app.packageName, config)
+          loadOrReport("保存并应用应用配置", "配置保存或应用失败") {
+            configWrites.replace("${app.packageName}:${app.userId}") {
+              val saved =
+                  repository.saveEditorProfile(
+                      app.packageName,
+                      app.userId,
+                      config.users.getValue(app.userId),
+                  )
+              check(repository.reconcileRunningApps(setOf(app.packageName))) {
+                "磁盘配置已保存，但运行中的应用尚未确认新配置"
+              }
+              saved
             }
           }
       if (!silent) updateBusy(BusyStateChange.Finished)
-      val ok = result ?: return@launch
-      if (ok) {
-        applyConfigToState(app.packageName, config)
-        if (!silent) showMessage("配置已保存")
-      } else {
-        showMessage("保存配置失败")
-      }
+      applyConfigToState(app.packageName, result ?: return@launch)
+      if (!silent) showMessage("配置已保存")
     }
   }
 
@@ -632,13 +637,18 @@ class SrxViewModel(
       updateBusy(BusyStateChange.Started())
       val result =
           loadOrReport("删除应用配置", "删除失败") {
-            configWrites.replace(app.packageName) { repository.deleteAppConfig(app.packageName) }
+            configWrites.replacePackages(setOf(app.packageName)) {
+              repository.deleteAppConfig(app.packageName)
+            }
           }
       updateBusy(BusyStateChange.Finished)
       val ok = result ?: return@launch
       if (ok) {
         applyConfigToState(app.packageName, null)
-        showMessage("配置已删除")
+        showMessage(
+            if (repository.reconcileRunningApps(setOf(app.packageName))) "配置已删除"
+            else "配置已删除，但运行中的应用尚未确认新配置",
+        )
         closeAppConfig()
       } else {
         showMessage("删除失败")
@@ -769,16 +779,22 @@ class SrxViewModel(
     if (targets.isEmpty()) return
     viewModelScope.launch {
       updateBusy(BusyStateChange.Started("正在应用模板到 ${targets.size} 个应用"))
-      val ok = repository.applyTemplateToApps(templateId, targets)
+      val stored =
+          configWrites.replacePackages(targets.toSet()) {
+            repository.applyTemplateToApps(templateId, targets)
+          }
+      val reconciled = stored && repository.reconcileRunningApps(targets)
       val templates = repository.readTemplates()
       val appliedTemplate = templates.firstOrNull { it.id == templateId }
       val templateConfig = appliedTemplate?.config
-      if (ok && templateConfig != null) {
+      if (stored && templateConfig != null) {
         targets.forEach { packageName -> applyConfigToState(packageName, templateConfig) }
         if (_state.value.currentApp?.packageName in targets) {
           _state.value = _state.value.copy(currentConfig = templateConfig)
         }
-        showMessage("模板已应用到 ${targets.size} 个应用")
+        showMessage(
+            if (reconciled) "模板已应用到 ${targets.size} 个应用" else "模板已保存，但运行中的应用尚未确认新配置",
+        )
       } else {
         refreshApps(force = true)
         showMessage("应用模板失败")
@@ -1173,18 +1189,20 @@ class SrxViewModel(
 
   private fun scheduleConfigSave(
       packageName: String,
+      user: String,
       config: AppConfig,
   ) {
     if (!isSafePackageName(packageName)) return
-    configWrites.schedule(packageName) {
+    configWrites.schedule("$packageName:$user") {
       val result =
-          loadOrReport("自动保存应用配置", "自动保存失败") { repository.writeAppConfig(packageName, config) }
-      val ok = result ?: return@schedule
-      if (ok) {
-        applyConfigToState(packageName, config)
-      } else {
-        showMessage("自动保存失败")
-      }
+          loadOrReport("自动保存并应用应用配置", "配置保存或应用失败") {
+            repository.saveEditorProfile(packageName, user, config.users.getValue(user)).also {
+              check(repository.reconcileRunningApps(setOf(packageName))) {
+                "磁盘配置已保存，但运行中的应用尚未确认新配置"
+              }
+            }
+          }
+      applyConfigToState(packageName, result ?: return@schedule)
     }
   }
 

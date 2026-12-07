@@ -10,61 +10,28 @@
 //! namespace 用 `MS_BIND` 引用」。B2-a 搭起宿主会话骨架，B2-b 实现应用侧接入逻辑，
 //! 阶段 1 的按 uid 策略注册通过会话内的控制通道补齐。
 
-use crate::fuse_host::record_registered_policy;
+use crate::platform::companion_socket;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
 
 /// 单条策略载荷上限（一次 `send` 不超过它）。
 const HOST_CONTROL_PAYLOAD_LIMIT: usize = 32 * 1024;
 /// 控制线程栈大小：要容纳与载荷等长的栈缓冲，避免在 fork 之后为读缓冲分配堆内存。
 const HOST_CONTROL_STACK_SIZE: usize = 256 * 1024;
-/// 策略登记应答的等待上限（毫秒）。
-///
-/// 登记是接入的前置条件，必须先确认宿主会话真的建好了该 uid 的策略，否则应用会拿到
-/// 「未登记即拒绝」的空视图。同一条控制通道被所有应用的挂载 worker 共用，应答因此带
-/// uid 标记，读到别人的应答就继续等自己那条。
-const HOST_POLICY_ACK_TIMEOUT_MS: i64 = 2_000;
-/// 一次登记最多容忍几条不属于自己的应答，避免通道异常时无限空转。
-const HOST_POLICY_ACK_SKIP_LIMIT: usize = 8;
-/// 等待应答的总预算上限（毫秒），等于「单轮超时 × 可容忍条数」的最坏值。
-///
-/// 控制通道是 daemon 与所有挂载 worker 共用的同一条 socket：并发登记时先到的应答可能
-/// 属于别的调用方，本方只能继续等自己那条。没有预算约束时，最坏情况会阻塞
-/// `HOST_POLICY_ACK_TIMEOUT_MS × HOST_POLICY_ACK_SKIP_LIMIT`，而挂载 worker 的父进程只等
-/// 5 秒（外加每个挂载根 4 秒）——子进程会在等应答时被父进程超时判定卡死并 SIGKILL，
-/// 这一轮挂载彻底失败，只能靠后续 reconcile 重挂。调用方必须按自己还能等多久给预算。
-pub(crate) const HOST_POLICY_ACK_BUDGET_MAX_MS: i64 =
-    HOST_POLICY_ACK_TIMEOUT_MS * HOST_POLICY_ACK_SKIP_LIMIT as i64;
+/// 登记等待预算仍由父进程的截止时间限制。
+pub(crate) const HOST_POLICY_ACK_BUDGET_MAX_MS: i64 = 16_000;
 
 /// 宿主会话控制端 fd（daemon 侧）；`-1` 表示当前没有可用宿主会话。
 static HOST_CONTROL_FD: AtomicI32 = AtomicI32::new(-1);
 
 /// 保存宿主会话控制端 fd，并关闭被替换掉的旧 fd（宿主重建时避免 fd 泄漏）。
 pub(crate) fn set_host_control_fd(fd: libc::c_int) {
-    // 登记要等待应答，因此接收超时必须先设好：挂载 worker 是 fork 出来的，超时设置会随
-    // fd 一起继承，等真正登记时再设置就晚了。
-    set_socket_recv_timeout_ms(fd, HOST_POLICY_ACK_TIMEOUT_MS);
     let previous = HOST_CONTROL_FD.swap(fd, Ordering::Relaxed);
     if previous >= 0 && previous != fd {
         // SAFETY: previous 是本模块此前保存的控制端 fd，本次替换负责关闭它。
         unsafe { libc::close(previous) };
-    }
-}
-
-/// 设置 socket 接收超时，避免等待应答时无限阻塞。
-fn set_socket_recv_timeout_ms(fd: libc::c_int, timeout_ms: i64) {
-    let timeout = libc::timeval {
-        tv_sec: timeout_ms / 1000,
-        tv_usec: ((timeout_ms % 1000) * 1000) as libc::suseconds_t,
-    };
-    // SAFETY: timeout 是合法 timeval，fd 是本模块持有的 socket。
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            &timeout as *const libc::timeval as *const libc::c_void,
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-        );
     }
 }
 
@@ -77,101 +44,28 @@ pub(crate) fn close_host_control_fd() {
     }
 }
 
-/// 策略登记应答：`(uid, 表大小)`，表大小为 0 表示宿主会话拒绝了这份策略。
-///
-/// 应答必须带 uid：控制通道被所有应用的挂载 worker 共用（worker 是 daemon 的 fork，
-/// 继承同一个 fd），并发登记时先到的应答未必属于本次调用。只按「收到一包就当成功」
-/// 判断，会让某个应用在策略尚未登记的情况下接入共享会话。
-fn decode_policy_ack(buffer: &[u8]) -> Option<(i32, i32)> {
-    if buffer.len() < 8 {
-        return None;
-    }
-    let uid = i32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
-    let size = i32::from_ne_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]);
-    Some((uid, size))
+/// 独立回包端点只交给本次调用；宿主返回实际安装的策略，而非表项数。
+fn policy_ack(uid: i32, namespace_only: bool, fingerprint: u64, installed: bool) -> [u8; 14] {
+    let mut ack = [0; 14];
+    ack[..4].copy_from_slice(&uid.to_ne_bytes());
+    ack[4] = u8::from(namespace_only);
+    ack[5..13].copy_from_slice(&fingerprint.to_ne_bytes());
+    ack[13] = u8::from(installed);
+    ack
 }
 
-/// 等待宿主会话对本次登记的应答，总耗时不超过 `budget_ms`。
-///
-/// `budget_ms` 由调用方按「自己还能等多久」给出：挂载 worker 用父进程等待预算的剩余量，
-/// 常驻 daemon 用 [`HOST_POLICY_ACK_BUDGET_MAX_MS`]。预算不足一整轮时**不再直接放弃**，
-/// 而是把本轮接收超时收敛到剩余时间：宿主侧是同一会话里的阻塞 `recv` + 立刻回包，
-/// 正常应答是毫秒级，历史实现却要求「剩余 ≥ 一轮超时」才肯尝试，于是「预算紧一点、
-/// 但完全来得及」的轮次被判成登记失败并整轮回退 namespace bind。
-/// 真机实证（2026-11-09，Android 14 CI 腿）：热重载在清理旧层之后才开始接入，剩余预算
-/// 落在 4–6 秒区间时必然命中该分支，`policy_registration_failed` 会让本该由宿主服务的
-/// 视图降级成 bind，应用随即看到「根 FUSE + Android/data 系统视图 bind」的混合视图。
-/// 预算真的耗尽（剩余 ≤ 0）时才放弃，保证父进程仍能拿到确定结果。
-fn await_policy_ack(fd: libc::c_int, uid: i32, budget_ms: i64) -> bool {
-    let mut buffer = [0u8; 8];
-    let deadline_ms = crate::platform::paths::monotonic_ms().saturating_add(budget_ms.max(0));
-    for _ in 0..HOST_POLICY_ACK_SKIP_LIMIT {
-        let remaining_ms = deadline_ms.saturating_sub(crate::platform::paths::monotonic_ms());
-        if remaining_ms <= 0 {
-            log::warn!(
-                "fuse host policy ack budget exhausted uid={} budget_ms={} remaining_ms={}",
-                uid,
-                budget_ms,
-                remaining_ms
-            );
-            return false;
-        }
-        // 本轮最多等一轮完整超时，预算不够就按剩余时间收，避免「来不及整轮」等于「不试」。
-        set_socket_recv_timeout_ms(fd, remaining_ms.min(HOST_POLICY_ACK_TIMEOUT_MS));
-        // SAFETY: fd 是本模块持有的控制端 socket，buffer 是本地可写数组。
-        let read = unsafe {
-            libc::recv(
-                fd,
-                buffer.as_mut_ptr() as *mut libc::c_void,
-                buffer.len(),
-                0,
-            )
-        };
-        // 下一轮（含继续等自己的应答、跳过他人应答）恢复正常超时，避免被上一轮的
-        // 收敛值长期粘住。
-        set_socket_recv_timeout_ms(fd, HOST_POLICY_ACK_TIMEOUT_MS);
-        if read < 0 {
-            let errno = crate::platform::errno::last();
-            log::warn!(
-                "fuse host policy ack unavailable uid={} errno={} {}",
-                uid,
-                errno,
-                crate::platform::errno::text(errno)
-            );
-            return false;
-        }
-        let Some((ack_uid, table_size)) = decode_policy_ack(&buffer[..read as usize]) else {
-            continue;
-        };
-        if ack_uid != uid {
-            // 属于并发登记的另一次调用：不能代它消费，继续等自己那条。数据报已被本次
-            // recv 取走，对方只能再等一轮；留下告警让这种串扰在日志里可观测。
-            log::warn!(
-                "fuse host policy ack for other uid={} expected={} remaining_ms={}",
-                ack_uid,
-                uid,
-                deadline_ms.saturating_sub(crate::platform::paths::monotonic_ms())
-            );
-            continue;
-        }
-        if table_size <= 0 {
-            log::warn!("fuse host policy ack rejected uid={}", uid);
-            return false;
-        }
-        return true;
+fn await_policy_ack(socket: &UnixDatagram, expected: &[u8; 14], deadline: Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || socket.set_read_timeout(Some(remaining)).is_err() {
+        return false;
     }
-    log::warn!("fuse host policy ack not received uid={}", uid);
-    false
+    // 多留一字节，过长的数据报即使被截断也无法误判为完整应答。
+    let mut buffer = [0; 15];
+    socket
+        .recv(&mut buffer)
+        .is_ok_and(|n| &buffer[..n] == expected)
 }
 
-/// 把某个应用的策略登记到共享宿主会话（按其 uid 生效）。
-///
-/// 这是阶段 1「按 uid 策略注册」的 daemon 侧入口：策略在 daemon 侧构造（与 scoped 会话同一份
-/// `fuse_config_from_request`），序列化后经控制通道送到持有会话的子进程再建策略。
-///
-/// 返回 `true` 表示**宿主会话已确认建好该 uid 的策略**（收到应答），而不是"数据已发出"：
-/// 接入会让应用的存储根直接由宿主会话承载，策略没登记上去就是整片 ENOENT，因此这里必须
-/// 拿应答而不是拿 `send` 的返回值。返回 `false` 时调用方保持 scoped 路径不变。
 /// 通知宿主子进程摘除传播副本（attach 成功、传播已发生之后调用）。
 ///
 /// fire-and-forget：副本摘除只是挂载表卫生（数据面已由 f2fs 直连锚点解耦），
@@ -255,28 +149,20 @@ fn send_policy_config(
         );
         return false;
     }
-    // SAFETY: fd 是本模块保存的控制端 socket，payload 在调用期间保持存活。
-    let sent = unsafe {
-        libc::send(
-            fd,
-            payload.as_ptr() as *const libc::c_void,
-            payload.len(),
-            0,
-        )
-    };
-    if sent != payload.len() as isize {
-        let errno = crate::platform::errno::last();
-        log::warn!(
-            "fuse host policy send failed uid={} sent={} bytes={} errno={} {}",
-            config.uid,
-            sent,
-            payload.len(),
-            errno,
-            crate::platform::errno::text(errno)
-        );
+    if ack_budget_ms <= 0 {
         return false;
     }
-    await_policy_ack(fd, config.uid, ack_budget_ms)
+    let deadline = Instant::now() + Duration::from_millis(ack_budget_ms as u64);
+    let Ok((receiver, reply)) = UnixDatagram::pair() else {
+        return false;
+    };
+    let fingerprint = crate::fuse_redirect::config::fuse_config_policy_fingerprint(config);
+    let expected = policy_ack(config.uid, config.namespace_policy_only, fingerprint, true);
+    if !companion_socket::try_send(fd, &payload, Some(reply.as_raw_fd())) {
+        return false;
+    }
+    drop(reply);
+    await_policy_ack(&receiver, &expected, deadline)
 }
 
 pub fn register_app_policy(
@@ -284,13 +170,8 @@ pub fn register_app_policy(
     policy_fingerprint: u64,
     ack_budget_ms: i64,
 ) -> bool {
-    if !send_policy_config(config, ack_budget_ms) {
-        return false;
-    }
-    // 登记结果必须同步进快照：companion 据此判断"我的 uid 已登记"才敢接入，
-    // 否则未登记 uid 的请求会被宿主 fail-closed 拒绝（整片 ENOENT）。
-    record_registered_policy(config.uid as u32, policy_fingerprint);
-    true
+    policy_fingerprint == crate::fuse_redirect::config::fuse_config_policy_fingerprint(config)
+        && send_policy_config(config, ack_budget_ms)
 }
 
 /// 只登记应用 mount namespace 维度的策略，不写按 uid 表。
@@ -380,19 +261,12 @@ pub(crate) fn spawn_host_control_loop(
         .spawn(move || {
             let mut buffer = [0u8; HOST_CONTROL_PAYLOAD_LIMIT];
             loop {
-                // SAFETY: control_sock 是本次会话的控制端 fd，buffer 是本地可写数组。
-                let read = unsafe {
-                    libc::recv(
-                        control_sock,
-                        buffer.as_mut_ptr() as *mut libc::c_void,
-                        buffer.len(),
-                        0,
-                    )
+                let (len, _, reply) = match companion_socket::receive(control_sock, &mut buffer) {
+                    Ok(packet) => packet,
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
+                    Err(_) => break,
                 };
-                if read <= 0 {
-                    break;
-                }
-                let payload = &buffer[..read as usize];
+                let payload = &buffer[..len];
                 // 'U' 前缀是 daemon 的传播副本摘除指令（attach 成功后触发，fire-
                 // and-forget）；'{' 开头是既有的策略登记 JSON。宿主与 daemon 同包
                 // 部署，无跨版本兼容负担。
@@ -409,6 +283,7 @@ pub(crate) fn spawn_host_control_loop(
                     log::warn!("fuse host verbose updated enabled={}", enabled);
                     continue;
                 }
+                let Some(reply) = reply else { continue; };
                 match serde_json::from_slice::<crate::fuse_redirect::FuseRedirectConfig>(payload) {
                     Ok(config) => {
                         let uid = config.uid;
@@ -439,28 +314,12 @@ pub(crate) fn spawn_host_control_loop(
                                 package_name
                             );
                         }
-                        // 应答必须发出去，否则调用方会一直等到超时再退回 scoped 路径；
-                        // 表大小为 0 也是一种明确答复（拒绝），不能省略。
-                        let mut ack = [0u8; 8];
-                        ack[..4].copy_from_slice(&uid.to_ne_bytes());
-                        ack[4..].copy_from_slice(&(size as i32).to_ne_bytes());
-                        // SAFETY: control_sock 是本次会话的控制端 fd，ack 是本地数组。
-                        let sent = unsafe {
-                            libc::send(
-                                control_sock,
-                                ack.as_ptr() as *const libc::c_void,
-                                ack.len(),
-                                0,
-                            )
-                        };
-                        if sent != ack.len() as isize {
-                            let errno = crate::platform::errno::last();
-                            log::warn!(
-                                "fuse host policy ack send failed uid={} errno={} {}",
-                                uid,
-                                errno,
-                                crate::platform::errno::text(errno)
-                            );
+                        let installed = size > 0 && (namespace_only ||
+                            crate::fuse_host::record_registered_policy(uid as u32, content_fp));
+                        let ack = policy_ack(uid, namespace_only, content_fp, installed);
+                        let reply = UnixDatagram::from(reply);
+                        if reply.send(&ack).ok() != Some(ack.len()) {
+                            log::warn!("fuse host policy ack send failed uid={}", uid);
                         }
                     }
                     Err(error) => log::warn!("fuse host policy decode failed err={}", error),
@@ -474,3 +333,7 @@ pub(crate) fn spawn_host_control_loop(
         unsafe { libc::close(control_sock) };
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/native-unit/policy_ack.rs"]
+mod ack_tests;
