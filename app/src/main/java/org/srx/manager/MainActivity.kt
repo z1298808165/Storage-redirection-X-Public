@@ -601,7 +601,7 @@ private fun SrxManagerApp(
       viewModel.checkForUpdates(manual = false)
     }
   }
-  LaunchedEffect(page) {
+  LaunchedEffect(page, navBackStack.lastOrNull()) {
     if (navBackStack.lastOrNull() == SrxRoute.Main) {
       when (page) {
         Page.Dashboard -> viewModel.refreshDashboard()
@@ -609,7 +609,8 @@ private fun SrxManagerApp(
           // Pager 预组合相邻页（beyondViewportPageCount=1），LogsScreen 在滑走后
           // 仍常驻组合树，其内部 LaunchedEffect(Unit) 只在首次组合时滚顶，滑回
           // 时不会再执行——这里在页面切换时机补滚顶。停留期间的自动刷新不经过
-          // 本块，不抢阅读位置。
+          // 本块，不抢阅读位置。以 backStack 栈顶为 key：从二级页返回时 page
+          // 不变，只有栈顶变化能重新触发，否则列表带着旧位置回来却不再滚顶。
           logsListState.scrollToItem(0)
           viewModel.refreshLogs()
         }
