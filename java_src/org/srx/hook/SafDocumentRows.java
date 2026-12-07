@@ -12,11 +12,40 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 /** ExternalStorageProvider 文件行的 document ID 与按列需求选择的元数据适配。 */
 final class SafDocumentRows {
   static final String PROVIDER = "com.android.externalstorage.ExternalStorageProvider";
   static final String BASE = "com.android.internal.content.FileSystemProvider";
+
+  static Boolean primaryRestrictionOverride(String rootId, String canonicalPath, File root) {
+    if (!"primary".equalsIgnoreCase(rootId)) return null;
+    try {
+      return isRestrictedCanonicalPath(root, canonicalPath);
+    } catch (java.io.IOException | SecurityException | java.nio.file.InvalidPathException e) {
+      return true;
+    }
+  }
+
+  private static boolean isRestrictedCanonicalPath(File root, String canonicalPath)
+      throws java.io.IOException {
+    Path volume = root.toPath().toRealPath();
+    if (new File(canonicalPath).isAbsolute()) return true;
+    Path target = volume.resolve(canonicalPath).toRealPath();
+    if (!target.startsWith(volume)) return true;
+    Path android = volume.resolve("Android");
+    for (String name : new String[] {"data", "obb", "sandbox"}) {
+      Path restricted = android.resolve(name);
+      if (Files.notExists(restricted)) continue;
+      for (Path ancestor = target; ; ancestor = ancestor.getParent()) {
+        if (Files.isSameFile(restricted, ancestor)) return true;
+        if (ancestor.equals(volume)) break;
+      }
+    }
+    return false;
+  }
 
   static Method instanceMethod(Class<?> owner, String name, Class<?> result, Class<?>... parameters)
       throws NoSuchMethodException {

@@ -81,33 +81,16 @@ class ArchivePublicationTest {
 
   @Test
   fun cancelledExportPreservesOriginal() = runBlocking {
-    val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
     val resolver = context.contentResolver
-    val parent =
-        DocumentsContract.buildDocumentUri(
-            "com.android.externalstorage.documents",
-            "primary:Documents",
-        )
-    automation.adoptShellPermissionIdentity("android.permission.MANAGE_DOCUMENTS")
-    try {
-      val dir =
+    org.srx.manager.withGrantedDirectory { tree, dir ->
+      val dirId = DocumentsContract.getDocumentId(dir)
+      val name = "archive.tar.gz"
+      val original =
           requireNotNull(
-              DocumentsContract.createDocument(
-                  resolver,
-                  parent,
-                  DocumentsContract.Document.MIME_TYPE_DIR,
-                  "SrxExport-${UUID.randomUUID()}",
-              )
+              DocumentsContract.createDocument(resolver, dir, "application/octet-stream", name)
           )
+      val bytes = "keep original".toByteArray()
       try {
-        val dirId = DocumentsContract.getDocumentId(dir)
-        val tree = DocumentsContract.buildTreeDocumentUri(dir.authority, dirId)
-        val name = "archive.tar.gz"
-        val original =
-            requireNotNull(
-                DocumentsContract.createDocument(resolver, dir, "application/octet-stream", name)
-            )
-        val bytes = "keep original".toByteArray()
         resolver.openOutputStream(original, "wt")!!.use { it.write(bytes) }
         var copyStarted = false
         var monitorReached = false
@@ -145,15 +128,9 @@ class ArchivePublicationTest {
         }
         job.join()
         assertTrue(job.isCancelled && copyStarted && monitorReached && archiveRemoved)
-        val children = DocumentsContract.buildChildDocumentsUri(dir.authority, dirId)
-        resolver
-            .query(
-                children,
-                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
-                null,
-                null,
-                null,
-            )!!
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirId)
+        org.srx.manager
+            .loadedRows(children, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID))
             .use {
               assertEquals(1, it.count)
               assertTrue(it.moveToFirst())
@@ -161,10 +138,8 @@ class ArchivePublicationTest {
             }
         assertArrayEquals(bytes, resolver.openInputStream(original)!!.use { it.readBytes() })
       } finally {
-        assertTrue(DocumentsContract.deleteDocument(resolver, dir))
+        assertTrue(DocumentsContract.deleteDocument(resolver, original))
       }
-    } finally {
-      automation.dropShellPermissionIdentity()
     }
   }
 

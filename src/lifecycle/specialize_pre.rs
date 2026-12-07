@@ -279,6 +279,15 @@ impl RuntimeFlow {
         let saf_rows = self.package_name == policy::EXTERNAL_STORAGE_PROVIDER
             && process.nice_name == policy::EXTERNAL_STORAGE_PROVIDER
             && java_hook::init_external_storage(self.env);
+        if self.package_name == policy::EXTERNAL_STORAGE_PROVIDER {
+            log::warn!(
+                "saf provider setup pkg={} nice={} uid={} hook_installed={}",
+                self.package_name,
+                process.nice_name,
+                self.app_uid,
+                saf_rows
+            );
+        }
         self.should_keep_module_loaded |= saf_rows;
         let has_effective_config =
             has_effective_app_config_for_uid(&self.package_name, self.app_uid);

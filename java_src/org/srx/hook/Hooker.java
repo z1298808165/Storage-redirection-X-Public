@@ -972,13 +972,17 @@ public class Hooker {
   }
 
   public static boolean installExternalStorageHook() throws ReflectiveOperationException {
-    return installInternalMethod(
-        android.content.ContentProvider.class.getDeclaredMethod(
-            "attachInfo", android.content.Context.class, android.content.pm.ProviderInfo.class),
-        "safAttachCallback");
+    boolean installed =
+        installInternalMethod(
+            android.content.ContentProvider.class.getDeclaredMethod(
+                "attachInfo", android.content.Context.class, android.content.pm.ProviderInfo.class),
+            "safAttachCallback");
+    android.util.Log.w("SRX", "external storage attach hook installed=" + installed);
+    return installed;
   }
 
   private static volatile Class<?> safRowProvider;
+  private static volatile Class<?> safRestrictionProvider;
   private static volatile SafDocumentRows.IdResolver safIds;
 
   public Object safAttachCallback(Object[] args) throws Throwable {
@@ -992,7 +996,18 @@ public class Hooker {
   }
 
   private static synchronized void installSafRows(Class<?> provider) {
-    if (safRowProvider == provider && safIds != null) return;
+    if (safRowProvider == provider && safIds != null && safRestrictionProvider == provider) return;
+    if (safRestrictionProvider != provider) {
+      try {
+        Method restricted =
+            SafDocumentRows.instanceMethod(
+                provider, "isRestrictedPath", boolean.class, String.class, String.class);
+        if (installInternalMethod(restricted, "safRestrictedPathCallback"))
+          safRestrictionProvider = provider;
+      } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+        logWarn("SAF restricted path hook unavailable", e);
+      }
+    }
     if (safIds == null) {
       try {
         SafDocumentRows.IdResolver resolver =
@@ -1032,8 +1047,39 @@ public class Hooker {
     }
     android.util.Log.i(
         "SRX",
-        "SAF document hooks ids=" + (safIds != null) + " rows=" + (safRowProvider == provider));
+        "SAF document hooks ids="
+            + (safIds != null)
+            + " rows="
+            + (safRowProvider == provider)
+            + " restrictions="
+            + (safRestrictionProvider == provider));
   }
+
+  public Object safRestrictedPathCallback(Object[] args) throws Throwable {
+    Object[] slots = hookSlots(args);
+    if (slots.length == 3 && slots[1] instanceof String && slots[2] instanceof String) {
+      int userId = android.os.Process.myUid() / ANDROID_USER_ID_OFFSET;
+      File root = new File("/storage/emulated/" + userId);
+      Boolean override =
+          SafDocumentRows.primaryRestrictionOverride((String) slots[1], (String) slots[2], root);
+      if (override != null) {
+        if (safRestrictionFallbackLogs++ < 8) {
+          android.util.Log.w(
+              "SRX",
+              "SAF primary restriction root_id="
+                  + slots[1]
+                  + " path="
+                  + slots[2]
+                  + " restricted="
+                  + override);
+        }
+        return override;
+      }
+    }
+    return callBackup(args);
+  }
+
+  private static int safRestrictionFallbackLogs;
 
   private static Object[] hookSlots(Object[] args) {
     return args.length == 1 && args[0] instanceof Object[] ? (Object[]) args[0] : args;

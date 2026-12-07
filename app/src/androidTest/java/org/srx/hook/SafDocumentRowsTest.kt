@@ -277,69 +277,66 @@ class SafDocumentRowsTest {
   fun providerPublishesMatchingRows() {
     val inst = InstrumentationRegistry.getInstrumentation()
     val resolver = inst.targetContext.contentResolver
-    val authority = "com.android.externalstorage.documents"
-    val documents = DocumentsContract.buildDocumentUri(authority, "primary:Documents")
-    inst.uiAutomation.adoptShellPermissionIdentity("android.permission.MANAGE_DOCUMENTS")
-    try {
-      val dir =
-          checkNotNull(
-              DocumentsContract.createDocument(
-                  resolver,
-                  documents,
-                  Document.MIME_TYPE_DIR,
-                  "SrxRows-${UUID.randomUUID()}",
+    kotlinx.coroutines.runBlocking {
+      org.srx.manager.withGrantedDirectory { tree, documents ->
+        val dir =
+            checkNotNull(
+                DocumentsContract.createDocument(
+                    resolver,
+                    documents,
+                    Document.MIME_TYPE_DIR,
+                    "SrxRows-${UUID.randomUUID()}",
+                )
+            )
+        try {
+          val file =
+              checkNotNull(DocumentsContract.createDocument(resolver, dir, "text/plain", "a.txt"))
+          resolver.openOutputStream(file, "wt")!!.use { it.write(byteArrayOf(1, 2, 3)) }
+          val children =
+              DocumentsContract.buildChildDocumentsUriUsingTree(
+                  tree,
+                  DocumentsContract.getDocumentId(dir),
               )
+          val full =
+              arrayOf(
+                  Document.COLUMN_DOCUMENT_ID,
+                  Document.COLUMN_DISPLAY_NAME,
+                  Document.COLUMN_MIME_TYPE,
+                  Document.COLUMN_FLAGS,
+                  Document.COLUMN_SIZE,
+                  Document.COLUMN_LAST_MODIFIED,
+              )
+          fun row(uri: android.net.Uri, columns: Array<String>): List<String?> =
+              org.srx.manager.loadedRows(uri, columns).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                val values = columns.indices.map { cursor.getString(it) }
+                assertFalse(cursor.moveToNext())
+                values
+              }
+          val reference = row(file, full)
+          assertEquals(
+              listOf(DocumentsContract.getDocumentId(file), "a.txt", "text/plain"),
+              reference.take(3),
           )
-      try {
-        val file =
-            checkNotNull(DocumentsContract.createDocument(resolver, dir, "text/plain", "a.txt"))
-        resolver.openOutputStream(file, "wt")!!.use { it.write(byteArrayOf(1, 2, 3)) }
-        val children =
-            DocumentsContract.buildChildDocumentsUri(
-                authority,
-                DocumentsContract.getDocumentId(dir),
-            )
-        val full =
-            arrayOf(
-                Document.COLUMN_DOCUMENT_ID,
-                Document.COLUMN_DISPLAY_NAME,
-                Document.COLUMN_MIME_TYPE,
-                Document.COLUMN_FLAGS,
-                Document.COLUMN_SIZE,
-                Document.COLUMN_LAST_MODIFIED,
-            )
-        fun row(uri: android.net.Uri, columns: Array<String>): List<String?> =
-            resolver.query(uri, columns, null, null, null)!!.use { cursor ->
-              assertTrue(cursor.moveToFirst())
-              val values = columns.indices.map { cursor.getString(it) }
-              assertFalse(cursor.moveToNext())
-              values
-            }
-        val reference = row(file, full)
-        assertEquals(
-            listOf(DocumentsContract.getDocumentId(file), "a.txt", "text/plain"),
-            reference.take(3),
-        )
-        assertTrue(reference[3]!!.toInt() and Document.FLAG_SUPPORTS_WRITE != 0)
-        assertEquals("3", reference[4])
-        assertTrue(reference[5]!!.toLong() > 31536000000L)
-        assertEquals(reference, row(children, full))
-        for (cols in
-            listOf(
-                arrayOf(full[0], full[1]),
-                arrayOf(full[5], full[4]),
-                arrayOf(full[2], full[2], full[0]),
-            )) {
-          val expected = cols.map { reference[full.indexOf(it)] }
-          assertEquals(expected, row(children, cols))
-          assertEquals(expected, row(file, cols))
+          assertTrue(reference[3]!!.toInt() and Document.FLAG_SUPPORTS_WRITE != 0)
+          assertEquals("3", reference[4])
+          assertTrue(reference[5]!!.toLong() > 31536000000L)
+          assertEquals(reference, row(children, full))
+          for (cols in
+              listOf(
+                  arrayOf(full[0], full[1]),
+                  arrayOf(full[5], full[4]),
+                  arrayOf(full[2], full[2], full[0]),
+              )) {
+            val expected = cols.map { reference[full.indexOf(it)] }
+            assertEquals(expected, row(children, cols))
+            assertEquals(expected, row(file, cols))
+          }
+          assertEquals(listOf(Document.MIME_TYPE_DIR), row(dir, arrayOf(full[2])))
+        } finally {
+          assertTrue(DocumentsContract.deleteDocument(resolver, dir))
         }
-        assertEquals(listOf(Document.MIME_TYPE_DIR), row(dir, arrayOf(full[2])))
-      } finally {
-        assertTrue(DocumentsContract.deleteDocument(resolver, dir))
       }
-    } finally {
-      inst.uiAutomation.dropShellPermissionIdentity()
     }
   }
 }
