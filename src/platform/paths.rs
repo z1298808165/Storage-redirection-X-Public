@@ -241,9 +241,7 @@ pub fn is_same_or_child(path: &str, root: &str) -> bool {
 }
 
 pub fn is_child(path: &str, root: &str) -> bool {
-    child_suffix(path, root)
-        .map(|suffix| !suffix.is_empty())
-        .unwrap_or(false)
+    child_suffix(path, root).is_some_and(|suffix| !suffix.is_empty())
 }
 
 pub fn child_suffix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
@@ -309,7 +307,7 @@ pub fn monotonic_ms() -> i64 {
         tv_nsec: 0,
     };
     unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts as *mut _);
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts);
     }
     ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000
 }

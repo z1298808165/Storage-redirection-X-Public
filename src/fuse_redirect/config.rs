@@ -109,8 +109,7 @@ impl FuseCapabilitySnapshot {
         self.scope_failures
             .iter()
             .find(|(name, _, _)| name == scope)
-            .map(|(_, count, _)| *count)
-            .unwrap_or(0)
+            .map_or(0, |(_, count, _)| *count)
     }
 
     /// 该应用最近一次失败的 `CLOCK_MONOTONIC` 毫秒（无记录为 0）。
@@ -118,14 +117,13 @@ impl FuseCapabilitySnapshot {
         self.scope_failures
             .iter()
             .find(|(name, _, _)| name == scope)
-            .map(|(_, _, last_ms)| *last_ms)
-            .unwrap_or(0)
+            .map_or(0, |(_, _, last_ms)| *last_ms)
     }
 
     /// 写入某个应用的失败计数，并按最近失败优先排序、按上限截断。
     fn bump_scope_failure(&mut self, scope: &str) {
         let count = self.scope_failures_for(scope).saturating_add(1);
-        let now_ms = paths::monotonic_ms().max(0) as u64;
+        let now_ms = paths::monotonic_ms().max(0).cast_unsigned();
         self.scope_failures.retain(|(name, _, _)| name != scope);
         self.scope_failures
             .insert(0, (scope.to_string(), count, now_ms));
@@ -149,7 +147,7 @@ impl FuseCapabilitySnapshot {
         if last_ms == 0 {
             return false;
         }
-        let now_ms = paths::monotonic_ms().max(0) as u64;
+        let now_ms = paths::monotonic_ms().max(0).cast_unsigned();
         now_ms.saturating_sub(last_ms) < SCOPE_RETRY_WINDOW_MS
     }
 
@@ -337,9 +335,7 @@ pub fn scoped_fuse_mount_roots_for_request<R: MountRequestFields + ?Sized>(
 /// 这只是设备节点探测，不代表当前内核、挂载 namespace 或 FUSE 修复链路支持完整
 /// scoped 会话。真实能力必须由实际挂载结果确认，失败后回退到 namespace。
 pub fn fuse_device_present() -> bool {
-    std::fs::metadata("/dev/fuse")
-        .map(|metadata| metadata.file_type().is_char_device())
-        .unwrap_or(false)
+    std::fs::metadata("/dev/fuse").is_ok_and(|metadata| metadata.file_type().is_char_device())
 }
 
 /// 返回 daemon 最近一次记录的设备级 FUSE 能力。
@@ -411,8 +407,8 @@ fn parse_scope_failures(content: &str) -> Vec<(String, u32, u64)> {
             // 包名不含冒号（与写入侧同一约定），因此按冒号顺序切分即可；
             // 旧快照只有两段（包名:次数），此时按「立即允许探测」处理。
             let mut fields = value.trim().split(':');
-            let name = fields.next()?;
-            let count = fields.next()?.parse::<u32>().ok()?;
+            let [name, count] = fields.next_chunk().ok()?;
+            let count = count.parse::<u32>().ok()?;
             let last_ms = fields
                 .next()
                 .and_then(|v| v.parse::<u64>().ok())
@@ -472,7 +468,7 @@ pub fn scoped_mount_allowed_for_scope(scope: &str, mode: StorageBackendMode) -> 
                     // 只有快照完全不存在（daemon 从未写过）时才退回节点探测，此时没有更好的信息源。
                     FuseCapability::Unknown => snapshot.present || fuse_device_present(),
                     FuseCapability::Unavailable => {
-                        snapshot.retry_window_open(paths::monotonic_ms().max(0) as u64)
+                        snapshot.retry_window_open(paths::monotonic_ms().max(0).cast_unsigned())
                     }
                 }
             }
@@ -532,11 +528,9 @@ pub fn expand_namespace_fallback_rules(uid: i32, rules: &[String]) -> Vec<String
         if trimmed.is_empty() {
             continue;
         }
-        let (excluded, body) = if let Some(stripped) = trimmed.strip_prefix('!') {
-            (true, stripped.trim_start())
-        } else {
-            (false, trimmed)
-        };
+        let (excluded, body) = trimmed
+            .strip_prefix('!')
+            .map_or((false, trimmed), |stripped| (true, stripped.trim_start()));
         let resolved = if !excluded && paths::contains_wildcards(body) {
             paths::wildcard_policy_fallback_parent(body, &storage_root)
                 .unwrap_or_else(|| body.to_string())
@@ -565,6 +559,8 @@ fn write_fuse_capability_snapshot(
     snapshot: &FuseCapabilitySnapshot,
     reason: &str,
 ) -> FuseCapability {
+    use std::fmt::Write as _;
+
     let capability = snapshot.capability;
     let state = match capability {
         FuseCapability::Available => "available",
@@ -573,8 +569,7 @@ fn write_fuse_capability_snapshot(
     };
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .ok()
-        .map(|value| value.trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|value| value.trim().to_string());
     let mut content = format!(
         "schema=3\nboot_id={boot_id}\nstate={state}\nreason={reason}\ndevice_fail_count={}\nlast_failed_scope={}\nretry_at_ms={}\nbackoff_step={}\nteardown_fail_count={}\n",
         snapshot.device_failures,
@@ -584,7 +579,7 @@ fn write_fuse_capability_snapshot(
         snapshot.teardown_failures,
     );
     for (scope, count, last_ms) in &snapshot.scope_failures {
-        content.push_str(&format!("scope_fail={scope}:{count}:{last_ms}\n"));
+        let _ = writeln!(content, "scope_fail={scope}:{count}:{last_ms}");
     }
     let path = std::path::Path::new(module_paths::FUSE_CAPABILITY_FILE);
     // 快照会被 daemon 与多个 scoped 会话子进程同时写入，固定 temp 名会让并发写入
@@ -680,7 +675,7 @@ pub fn record_fuse_capability_result(available: bool, reason: &str, scope: &str)
             snapshot.backoff_step = snapshot.backoff_step.saturating_add(1);
             // 时间基准是 `CLOCK_MONOTONIC`（Android 上按开机计），快照本身带 boot_id 校验，
             // 因此跨进程比较是安全的；换开机后 boot_id 不匹配，整份快照直接失效。
-            let now_ms = paths::monotonic_ms().max(0) as u64;
+            let now_ms = paths::monotonic_ms().max(0).cast_unsigned();
             snapshot.retry_at_ms = now_ms.saturating_add(retry_backoff_ms(snapshot.backoff_step));
         } else {
             snapshot.capability = FuseCapability::Unknown;
@@ -873,9 +868,10 @@ fn pin_current_thread_to_big_cores() {
             unsafe { libc::CPU_SET(bit as usize, &mut set) };
         }
     }
-    // SAFETY: set 为完整初始化的 cpu_set_t，size 与类型匹配。
-    let result =
-        unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+    // SAFETY: set 已初始化，传入的字节数等于 cpu_set_t 的大小。
+    let result = unsafe {
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set)
+    };
     if result != 0 {
         // 绑定失败只降级为默认调度（部分机型热管控会动态重置核掩码，属正常现象）。
         log::warn!("fuse session big core pin failed mask={mask:#x}");
@@ -942,14 +938,11 @@ pub fn mount_host_fuse(
     }
     crate::fuse_host::host_stage("dir_ok");
 
-    let fs = match super::FuseRedirectFs::new(config) {
-        Some(fs) => fs,
-        None => {
-            log::error!("fuse host policy init failed mp={}", host_mount_point);
-            crate::fuse_host::host_stage("policy_failed");
-            send_ready_result(ready_sock, HOST_READY_POLICY_FAILED);
-            return false;
-        }
+    let Some(fs) = super::FuseRedirectFs::new(config) else {
+        log::error!("fuse host policy init failed mp={}", host_mount_point);
+        crate::fuse_host::host_stage("policy_failed");
+        send_ready_result(ready_sock, HOST_READY_POLICY_FAILED);
+        return false;
     };
     // 交出 `fs` 之前取出按 uid 策略表句柄：宿主会话运行期靠它接收应用策略。
     let policy_table = fs.policy_table();
@@ -1016,26 +1009,23 @@ pub fn mount_host_fuse(
             .iter()
             .filter(|n| !connections_before.contains(n))
             .collect();
-        match added.len() {
-            1 => {
-                // 宿主子进程的 info 级日志不进 running.log（仅 warn 以上转发），armed
-                // 是看门狗可用性的唯一落盘证据，按 warn 记录。
-                log::warn!(
-                    "fuse host watchdog armed conn={} waiting={}",
-                    added[0],
-                    read_fuse_waiting(*added[0]).unwrap_or(0)
-                );
-                Some(*added[0])
-            }
-            _ => {
-                // 识别失败不阻止会话建立，只降级为无看门狗（与旧行为一致）。
-                log::warn!(
-                    "fuse host watchdog conn identify failed added={} total={}",
-                    added.len(),
-                    after.len()
-                );
-                None
-            }
+        if added.len() == 1 {
+            // 宿主子进程的 info 级日志不进 running.log（仅 warn 以上转发），armed
+            // 是看门狗可用性的唯一落盘证据，按 warn 记录。
+            log::warn!(
+                "fuse host watchdog armed conn={} waiting={}",
+                added[0],
+                read_fuse_waiting(*added[0]).unwrap_or(0)
+            );
+            Some(*added[0])
+        } else {
+            // 识别失败不阻止会话建立，只降级为无看门狗（与旧行为一致）。
+            log::warn!(
+                "fuse host watchdog conn identify failed added={} total={}",
+                added.len(),
+                after.len()
+            );
+            None
         }
     };
 
@@ -1154,11 +1144,21 @@ pub fn mount_host_fuse(
             // SAFETY: epfd、exit_event_fd 都是本函数刚创建并校验过返回值的合法 fd，
             // epoll_event 是栈上结构体、生命周期覆盖本次调用。
             let added_exit = unsafe {
-                libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, exit_event_fd, &mut exit_event)
+                libc::epoll_ctl(
+                    epfd,
+                    libc::EPOLL_CTL_ADD,
+                    exit_event_fd,
+                    &raw mut exit_event,
+                )
             };
             // SAFETY: 同上；wake_event_fd 与 wake_event 也都是本函数创建的合法对象。
             let added_wake = unsafe {
-                libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, wake_event_fd, &mut wake_event)
+                libc::epoll_ctl(
+                    epfd,
+                    libc::EPOLL_CTL_ADD,
+                    wake_event_fd,
+                    &raw mut wake_event,
+                )
             };
             if added_exit == 0 && added_wake == 0 {
                 Some(epfd)
@@ -1259,12 +1259,12 @@ pub fn mount_host_fuse(
             // 唯一的例外是「上一轮活动还欠一次归还」：那时睡到归还截止点醒一次，做完
             // 就回到无限期阻塞（一轮突发只多一次唤醒）。
             let timeout_ms = if in_flight > 0 {
-                deadline_ms.min(i32::MAX as i64) as i32
+                deadline_ms.min(i64::from(i32::MAX)) as i32
             } else if purge_pending {
                 crate::platform::allocator::QUIESCENT_PURGE_INTERVAL_MS
                     .saturating_sub(now_ms.saturating_sub(last_purge_ms))
                     .clamp(1, crate::platform::allocator::QUIESCENT_PURGE_INTERVAL_MS)
-                    .min(i32::MAX as i64) as i32
+                    .min(i64::from(i32::MAX)) as i32
             } else {
                 // 空闲上限不是无限：边沿只覆盖「有请求被取走」，若边沿通路本身失效
                 // （eventfd 被替换、vendor 侧写入失败），无限等待会让锚点自愈与空闲页
@@ -1300,7 +1300,7 @@ pub fn mount_host_fuse(
             }
         } else {
             std::thread::sleep(std::time::Duration::from_millis(
-                deadline_ms.min(HOST_SESSION_TICK_MS) as u64,
+                deadline_ms.min(HOST_SESSION_TICK_MS).cast_unsigned(),
             ));
         }
     }
@@ -1324,7 +1324,7 @@ fn drain_eventfd(fd: libc::c_int) {
         let n = unsafe {
             libc::read(
                 fd,
-                &mut value as *mut u64 as *mut libc::c_void,
+                (&raw mut value).cast::<libc::c_void>(),
                 std::mem::size_of::<u64>(),
             )
         };
@@ -1473,8 +1473,7 @@ fn host_heartbeat_loop(connection: i32) {
         fuser::activity::set_heartbeat_eventfd(heartbeat_event_fd);
     }
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|text| text.trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|text| text.trim().to_string());
     let beat_path = std::path::Path::new(module_paths::FUSE_HOST_HEARTBEAT_FILE);
     let tmp_path =
         std::path::Path::new("/data/adb/modules/storage.redirect.x/tmp/.fuse_host.beat.tmp");
@@ -1506,12 +1505,12 @@ fn host_heartbeat_loop(connection: i32) {
         // 系统调用与磁盘 I/O（模块唯一一处空闲期落盘就此消失）。共享页不可用时退回
         // 文件心跳，语义完全相同。
         let shared_ok = crate::platform::host_beat::write_beat(crate::platform::host_beat::Beat {
-            host_pid: std::process::id() as i32,
+            host_pid: std::process::id().cast_signed(),
             conn: connection,
-            waiting: waiting as i64,
+            waiting: waiting.cast_signed(),
             last_completion_ms,
             wall_ms,
-            interval_ms: interval_ms as i64,
+            interval_ms: interval_ms.cast_signed(),
         });
         if shared_ok {
             wait_for_heartbeat_activity(heartbeat_event_fd, interval_ms);
@@ -1556,15 +1555,15 @@ fn wait_for_heartbeat_activity(fd: i32, interval_ms: u64) {
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: poll_fd 是栈上结构体，n=1 与实参一致；超时已限幅到 i32 可表示范围。
-    let ready = unsafe { libc::poll(&mut poll_fd, 1, interval_ms.min(i32::MAX as u64) as i32) };
+    // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+    let ready = unsafe { libc::poll(&raw mut poll_fd, 1, interval_ms.min(i32::MAX as u64) as i32) };
     if ready > 0 && (poll_fd.revents & libc::POLLIN) != 0 {
         let mut value = 0u64;
         // SAFETY: fd 是本函数开头校验过的读端，value 是栈上 u64，读取长度与之相同。
         unsafe {
             libc::read(
                 fd,
-                &mut value as *mut u64 as *mut libc::c_void,
+                (&raw mut value).cast::<libc::c_void>(),
                 std::mem::size_of::<u64>(),
             );
         }
@@ -1630,8 +1629,8 @@ fn host_stall_watchdog_main(connection: i32, event_fd: i32) {
         events: libc::EPOLLIN as u32,
         u64: 0,
     };
-    // SAFETY: epfd 与 event_fd 均为本函数持有的合法 fd，event 指向栈上有效内存。
-    if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, event_fd, &mut event) } != 0 {
+    // SAFETY: event 指向已初始化的 epoll_event，内核在本次注册调用内读取它。
+    if unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, event_fd, &raw mut event) } != 0 {
         log::warn!("fuse host watchdog epoll add failed errno={}", last_errno());
         // SAFETY: epfd 由本函数创建，失败路径的清理点。
         unsafe { libc::close(epfd) };
@@ -1701,7 +1700,7 @@ fn host_stall_watchdog_main(connection: i32, event_fd: i32) {
                 let n = unsafe {
                     libc::read(
                         event_fd,
-                        &mut value as *mut u64 as *mut libc::c_void,
+                        (&raw mut value).cast::<libc::c_void>(),
                         std::mem::size_of::<u64>(),
                     )
                 };
@@ -1909,7 +1908,7 @@ fn list_fuse_connections() -> Vec<i32> {
     };
     entries
         .flatten()
-        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<i32>().ok())
+        .filter_map(|entry| i32::from_ascii_bytes(entry.file_name().as_encoded_bytes()).ok())
         .collect()
 }
 
@@ -1933,7 +1932,7 @@ fn read_fuse_waiting(connection: i32) -> Option<u64> {
     if read_len <= 0 {
         return None;
     }
-    parse_decimal_u64(&buffer[..read_len as usize])
+    parse_decimal_u64(&buffer[..read_len.cast_unsigned()])
 }
 
 /// 把 `/sys/fs/fuse/connections/<conn>/<leaf>` 拼进栈缓冲（无堆分配）。
@@ -1957,7 +1956,7 @@ fn fuse_sysfs_path(connection: i32, leaf: &[u8]) -> Option<[u8; 64]> {
     // 十进制展开，最多 10 位。
     let mut digits = [0u8; 10];
     let mut count = 0usize;
-    let mut value = connection as u32;
+    let mut value = connection.cast_unsigned();
     loop {
         digits[count] = b'0' + (value % 10) as u8;
         count += 1;
@@ -1982,7 +1981,7 @@ fn parse_decimal_u64(bytes: &[u8]) -> Option<u64> {
     for byte in bytes {
         match byte {
             b'0'..=b'9' => {
-                value = value.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
+                value = value.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
                 seen = true;
             }
             b' ' | b'\t' | b'\r' | b'\n' => {
@@ -2064,8 +2063,7 @@ fn append_stall_forensics(line: &str) {
     let path = crate::platform::module_paths::STALL_FORENSICS_LOG;
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
+        .map_or(0, |duration| duration.as_millis());
     let Ok(mut file) = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -2080,7 +2078,7 @@ fn append_stall_forensics(line: &str) {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return;
     }
-    if file.metadata().map(|meta| meta.len()).unwrap_or(0) > MAX_BYTES && file.set_len(0).is_err() {
+    if file.metadata().map_or(0, |meta| meta.len()) > MAX_BYTES && file.set_len(0).is_err() {
         return;
     }
     if file.seek(SeekFrom::End(0)).is_err() {
@@ -2160,11 +2158,14 @@ fn dump_stall_scene(connection: i32, elapsed_ms: i64, detailed: bool) {
         }
         None => scene_log("fuse host stall scene anchor absent"),
     }
-    for (label, pid) in [("host", std::process::id() as i32)].into_iter().chain(
-        find_media_provider_pids()
-            .into_iter()
-            .map(|pid| ("mp", pid)),
-    ) {
+    for (label, pid) in [("host", std::process::id().cast_signed())]
+        .into_iter()
+        .chain(
+            find_media_provider_pids()
+                .into_iter()
+                .map(|pid| ("mp", pid)),
+        )
+    {
         let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
             scene_log(&format!(
                 "fuse host stall scene {label} pid={pid} task-list-failed"
@@ -2175,11 +2176,9 @@ fn dump_stall_scene(connection: i32, elapsed_ms: i64, detailed: bool) {
             let tid_path = task.path();
             let tid = task.file_name().to_string_lossy().to_string();
             let comm = std::fs::read_to_string(tid_path.join("comm"))
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default();
+                .map_or_default(|text| text.trim().to_string());
             let wchan = std::fs::read_to_string(tid_path.join("wchan"))
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default();
+                .map_or_default(|text| text.trim().to_string());
             scene_log(&format!(
                 "fuse host stall thread {label} tid={tid} comm={comm} wchan={wchan}"
             ));
@@ -2312,7 +2311,7 @@ pub(crate) fn dump_system_dstate_tasks() {
             forensics_log("fuse host stall dstate truncated at=64");
             return;
         }
-        let Some(pid) = entry.file_name().to_string_lossy().parse::<i32>().ok() else {
+        let Some(pid) = i32::from_ascii_bytes(entry.file_name().as_encoded_bytes()).ok() else {
             continue;
         };
         let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
@@ -2341,18 +2340,15 @@ pub(crate) fn dump_system_dstate_tasks() {
             }
             let kernel_thread = *is_kernel_thread.get_or_insert_with(|| {
                 std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
-                    .map(|text| text.trim_matches('\0').trim().is_empty())
-                    .unwrap_or(true)
+                    .is_err_or(|text| text.trim_matches('\0').trim().is_empty())
             });
             if kernel_thread {
                 continue;
             }
             let comm = std::fs::read_to_string(tid_path.join("comm"))
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default();
+                .map_or_default(|text| text.trim().to_string());
             let wchan = std::fs::read_to_string(tid_path.join("wchan"))
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default();
+                .map_or_default(|text| text.trim().to_string());
             forensics_log(&format!(
                 "fuse host stall dstate pid={pid} tid={} comm={comm} wchan={wchan}",
                 task.file_name().to_string_lossy()
@@ -2376,23 +2372,23 @@ pub(crate) fn dump_system_dstate_tasks() {
 /// 的直接证据只可能出现在这里，重启后即被覆盖。宿主停摆取证与 daemon 侧外部
 /// abort 兜底取证共用。
 pub(crate) fn dump_kmsg_forensics() {
-    let Ok(c_kmsg) = CString::new("/dev/kmsg") else {
-        return;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .nonblocking(true)
+        .open("/dev/kmsg")
+    {
+        Ok(file) => file,
+        Err(error) => {
+            log::warn!(
+                "fuse host stall kmsg open failed errno={} (forensics skipped)",
+                error.raw_os_error().unwrap_or(0)
+            );
+            return;
+        }
     };
-    // SAFETY: c_kmsg 指向 NUL 结尾静态串；O_RDONLY|O_NONBLOCK|O_CLOEXEC 打开是无副作用操作。
-    let fd = unsafe {
-        libc::open(
-            c_kmsg.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        log::warn!(
-            "fuse host stall kmsg open failed errno={} (forensics skipped)",
-            last_errno()
-        );
-        return;
-    }
     // 命中判定：**先排除系统噪音，再匹配存储停摆关键词**。
     //
     // 真机实测（2026-11-09）上一版关键词表命中 64 条，`logged=64` 里**没有一条**与
@@ -2438,13 +2434,11 @@ pub(crate) fn dump_kmsg_forensics() {
     // 防止异常输出拖住取证线程。
     const MAX_LINES: usize = 20_000;
     const KEEP_MATCHED: usize = 64;
-    'outer: loop {
-        // SAFETY: fd 是本函数打开的有效描述符，buffer 为栈上可写缓冲。
-        let n = unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) };
-        if n <= 0 {
+    'outer: while let Ok(n) = file.read(&mut buffer) {
+        if n == 0 {
             break;
         }
-        for byte in buffer[..n as usize].iter() {
+        for byte in buffer[..n].iter() {
             if *byte == b'\n' {
                 lines_scanned += 1;
                 let line = String::from_utf8_lossy(&pending);
@@ -2464,8 +2458,7 @@ pub(crate) fn dump_kmsg_forensics() {
             }
         }
     }
-    // SAFETY: fd 是本函数打开的描述符，退出前是唯一清理点。
-    unsafe { libc::close(fd) };
+    drop(file);
     for line in &recent {
         forensics_log(&format!("fuse host stall kmsg {line}"));
     }
@@ -2483,17 +2476,15 @@ fn find_media_provider_pids() -> Vec<i32> {
     };
     entries
         .flatten()
-        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<i32>().ok())
+        .filter_map(|entry| i32::from_ascii_bytes(entry.file_name().as_encoded_bytes()).ok())
         .filter(|pid| {
             let comm = std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .map(|text| text.trim().to_string())
-                .unwrap_or_default();
+                .map_or_default(|text| text.trim().to_string());
             if comm.contains("media.module") {
                 return true;
             }
             std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
-                .map(|text| text.contains("com.android.providers.media.module"))
-                .unwrap_or(false)
+                .is_ok_and(|text| text.contains("com.android.providers.media.module"))
         })
         .take(2)
         .collect()
@@ -2516,9 +2507,7 @@ fn finish_background_session(
             mount_point,
             app_exited,
             ownership.as_str(),
-            identity
-                .map(|identity| identity.mount_id)
-                .unwrap_or_default()
+            identity.map_or_default(|identity| identity.mount_id)
         );
         std::mem::forget(background);
         return true;
@@ -2873,7 +2862,7 @@ fn send_ready_result(sock: Option<libc::c_int>, result: i32) {
     let _ = unsafe {
         libc::send(
             sock,
-            &result as *const _ as *const libc::c_void,
+            (&raw const result).cast::<libc::c_void>(),
             std::mem::size_of::<i32>(),
             0,
         )

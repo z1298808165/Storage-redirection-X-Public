@@ -568,8 +568,7 @@ pub(super) fn map_record_from_path(
         return String::new();
     }
     paths::child_suffix(display_path, record_display_root)
-        .map(|suffix| paths::normalize(&format!("{}{}", record_from_root, suffix)))
-        .unwrap_or_default()
+        .map_or_default(|suffix| paths::normalize(&format!("{}{}", record_from_root, suffix)))
 }
 
 fn resolved_excluded_roots(

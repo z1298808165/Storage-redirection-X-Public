@@ -55,12 +55,12 @@ pub(crate) fn read_proc_text(path: &str) -> Option<String> {
     let mut text = String::new();
     let mut buf = [0u8; 1024];
     loop {
-        // SAFETY: buf 由本作用域独占借用且长度以 buf.len() 传入，file 持有有效 fd。
-        let n = unsafe { libc::read(file.get(), buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        // SAFETY: file 在 read 返回前持有描述符，读取上限取自目标缓冲区自身的容量。
+        let n = unsafe { libc::read(file.get(), buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
         if n <= 0 {
             break;
         }
-        let Ok(s) = std::str::from_utf8(&buf[..n as usize]) else {
+        let Ok(s) = std::str::from_utf8(&buf[..n.cast_unsigned()]) else {
             break;
         };
         text.push_str(s);
@@ -110,14 +110,12 @@ fn print_cross_layer_snapshot(package_name: &str, path: Option<&str>) {
         } else {
             "no"
         },
-        std::fs::metadata(&zygisk_lib)
-            .map(|meta| meta.len())
-            .unwrap_or(0)
+        std::fs::metadata(&zygisk_lib).map_or(0, |meta| meta.len())
     );
 
     println!("== capability ==");
     let summary = crate::fuse_redirect::config::fuse_capability_summary();
-    let now_ms = monotonic_ms().max(0) as u64;
+    let now_ms = monotonic_ms().max(0).cast_unsigned();
     println!(
         "state={} device_fail={} tracked_scopes={} backoff_step={} teardown_fail={} retry_at_ms={} retry_in_ms={}",
         crate::fuse_redirect::config::fuse_capability_as_str(summary.capability),
@@ -176,8 +174,7 @@ fn print_cross_layer_snapshot(package_name: &str, path: Option<&str>) {
             pid,
             cmdline,
             module_mapped_into(*pid)
-                .map(|mapped| mapped.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
+                .map_or_else(|| "unknown".to_string(), |mapped| mapped.to_string()),
             crate::platform::process_start_time_ticks(*pid).unwrap_or_default()
         );
     }
@@ -263,13 +260,13 @@ pub fn doctor_report(args: &[String]) -> i32 {
     // 避免排障时误以为还存在"按设备选服务方"的判断。
     println!("own_private_restore data,obb=backend-f2fs media=mediaprovider-fuse");
 
-    let ledgers: Vec<MountLedger> = match package_name {
-        Some(package_name) => mount_identity::list_ledgers()
-            .into_iter()
-            .filter(|ledger| ledger.package_name == package_name)
-            .collect(),
-        None => mount_identity::list_ledgers(),
-    };
+    let ledgers: Vec<MountLedger> =
+        package_name.map_or_else(mount_identity::list_ledgers, |package_name| {
+            mount_identity::list_ledgers()
+                .into_iter()
+                .filter(|ledger| ledger.package_name == package_name)
+                .collect()
+        });
     let mut unhealthy = 0usize;
     println!(
         "mount identity ledger entries={} dir={}",
@@ -312,8 +309,7 @@ pub fn doctor_report(args: &[String]) -> i32 {
                 mount.mount_point,
                 mount.mount_id,
                 live.as_ref()
-                    .map(|live| live.mount_id.to_string())
-                    .unwrap_or_else(|| "-".to_string()),
+                    .map_or_else(|| "-".to_string(), |live| live.mount_id.to_string()),
                 health.as_str(),
                 match verdict {
                     MountVerdict::Owned(_) => "owned",
@@ -350,41 +346,35 @@ pub(crate) fn log_mounted_target_view(targets: &[String], request: &MountRequest
     // 事后采集都看不到新挂载」的矛盾。这里一次性自证三件事——本进程当前 ns 的
     // inode、目标应用进程 ns 的 inode、以及本进程 mountinfo 里映射目标的原始行，
     // 用于判定 setns 目标错误、ns 内被二次摘除、还是字符串形态不匹配。
-    let self_ns = std::fs::read_link("/proc/self/ns/mnt")
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "unreadable".to_string());
-    let app_ns = std::fs::read_link(format!("/proc/{}/ns/mnt", request.pid))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "unreadable".to_string());
-    let diag_lines = std::fs::read_to_string("/proc/self/mountinfo")
-        .map(|content| {
-            let matched: Vec<&str> = content
-                .lines()
-                .filter(|line| line.contains("SrtProbe"))
-                .collect();
-            if matched.is_empty() {
-                "<none>".to_string()
-            } else {
-                matched.join(" | ")
-            }
-        })
-        .unwrap_or_else(|_| "<read failed>".to_string());
+    let self_ns = std::fs::read_link("/proc/self/ns/mnt").map_or_else(
+        |_| "unreadable".to_string(),
+        |p| p.to_string_lossy().into_owned(),
+    );
+    let app_ns = std::fs::read_link(format!("/proc/{}/ns/mnt", request.pid)).map_or_else(
+        |_| "unreadable".to_string(),
+        |p| p.to_string_lossy().into_owned(),
+    );
+    let probe_lines = |path: &str| {
+        std::fs::read_to_string(path).map_or_else(
+            |_| "<read failed>".to_string(),
+            |content| {
+                let matched: Vec<&str> = content
+                    .lines()
+                    .filter(|line| line.contains("SrtProbe"))
+                    .collect();
+                if matched.is_empty() {
+                    "<none>".to_string()
+                } else {
+                    matched.join(" | ")
+                }
+            },
+        )
+    };
+    let diag_lines = probe_lines("/proc/self/mountinfo");
     // 同时记录目标应用进程视角的映射条目：`/proc/<pid>/mountinfo` 由内核按 pid
     // 所属命名空间实时渲染，与 `read_link(ns/mnt)` 的 inode 对比互为印证，可区分
     // 「读到的就是应用的 ns 但条目确实缺失」与「ns 不一致」两种情形。
-    let app_diag_lines = std::fs::read_to_string(format!("/proc/{}/mountinfo", request.pid))
-        .map(|content| {
-            let matched: Vec<&str> = content
-                .lines()
-                .filter(|line| line.contains("SrtProbe"))
-                .collect();
-            if matched.is_empty() {
-                "<none>".to_string()
-            } else {
-                matched.join(" | ")
-            }
-        })
-        .unwrap_or_else(|_| "<read failed>".to_string());
+    let app_diag_lines = probe_lines(&format!("/proc/{}/mountinfo", request.pid));
     log::debug!(
         "mount view diag self_ns={} app_ns={} app_pid={} srtprobe_lines={} app_srtprobe_lines={}",
         self_ns,

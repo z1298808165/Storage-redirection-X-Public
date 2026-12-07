@@ -71,10 +71,7 @@ impl SettingsHub {
         }
 
         let apps_dir = crate::platform::paths::join(&config_dir, super::source::APPS_CONFIG_DIR);
-        if fs::metadata(&apps_dir)
-            .map(|metadata| metadata.is_dir())
-            .unwrap_or(false)
-        {
+        if fs::metadata(&apps_dir).is_ok_and(|metadata| metadata.is_dir()) {
             return scan_raw_apps_dir_for_enabled_user(&apps_dir, user_id);
         }
 
@@ -94,8 +91,7 @@ impl SettingsHub {
         user_id: i32,
     ) -> RawUserProfileFlags {
         self.ensure_raw_config_cache_entry(package_name, user_id)
-            .map(|entry| raw_flags_from_cache_entry(&entry))
-            .unwrap_or_default()
+            .map_or_default(|entry| raw_flags_from_cache_entry(&entry))
     }
 
     pub fn get_user_sandboxed_paths_in_raw_config(
@@ -105,8 +101,7 @@ impl SettingsHub {
     ) -> Vec<String> {
         self.ensure_raw_config_cache_entry(package_name, user_id)
             .filter(|entry| entry.has_config && entry.is_enabled)
-            .map(|entry| entry.sandboxed_paths)
-            .unwrap_or_default()
+            .map_or_default(|entry| entry.sandboxed_paths)
     }
 
     pub fn get_user_read_only_paths_in_raw_config(
@@ -116,8 +111,7 @@ impl SettingsHub {
     ) -> Vec<String> {
         self.ensure_raw_config_cache_entry(package_name, user_id)
             .filter(|entry| entry.has_config && entry.is_enabled)
-            .map(|entry| entry.read_only_paths)
-            .unwrap_or_default()
+            .map_or_default(|entry| entry.read_only_paths)
     }
 
     fn ensure_raw_config_cache_entry(
@@ -204,23 +198,22 @@ fn load_raw_config_entry(
     );
 
     let resolved_path = match fs::metadata(&config_path) {
-        Ok(_) => config_path.clone(),
-        Err(_) => match fs::metadata(&fallback_path) {
-            Ok(_) => {
+        Ok(_) => config_path,
+        Err(_) => {
+            if fs::metadata(&fallback_path).is_ok() {
                 log_probe(&format!(
                     "raw config fallback pkg={} shared={} module={}",
                     package_name, config_path, fallback_path
                 ));
-                fallback_path.clone()
-            }
-            Err(_) => {
+                fallback_path
+            } else {
                 log_probe(&format!(
                     "raw config stat failed pkg={} shared={} module={}",
                     package_name, config_path, fallback_path
                 ));
                 return CacheEntry::missing(package_name, user_id, config_version, now_ms);
             }
-        },
+        }
     };
 
     parse_raw_config_entry(
@@ -252,10 +245,7 @@ fn parse_raw_config_entry(
                     && let Some(user) = users.get(&user_id.to_string()).and_then(|v| v.as_object())
                 {
                     let enabled = user.get("enabled");
-                    is_enabled = match enabled {
-                        None => true,
-                        Some(value) => value.as_bool().unwrap_or(false),
-                    };
+                    is_enabled = enabled.is_none_or(|value| value.as_bool().unwrap_or(false));
                     is_mapping_mode_only = user
                         .get("mapping_mode_only")
                         .and_then(|value| value.as_bool())
@@ -360,11 +350,9 @@ fn push_raw_read_only_path(paths: &mut Vec<String>, raw_path: &str, user_id: i32
         return;
     }
 
-    let (excluded, body) = if let Some(stripped) = raw_path.strip_prefix('!') {
-        (true, stripped.trim_start())
-    } else {
-        (false, raw_path)
-    };
+    let (excluded, body) = raw_path
+        .strip_prefix('!')
+        .map_or((false, raw_path), |stripped| (true, stripped.trim_start()));
     let normalized = crate::platform::paths::normalize(body);
     if normalized.is_empty()
         || normalized.starts_with('/')
@@ -450,7 +438,8 @@ fn current_time_ms() -> i64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+    // SAFETY: ts 独占一块可写的 timespec，系统调用返回后再读取结果。
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) } != 0 {
         return 0;
     }
     ts.tv_sec.saturating_mul(1000) + ts.tv_nsec / 1_000_000

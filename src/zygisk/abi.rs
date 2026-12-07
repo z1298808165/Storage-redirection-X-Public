@@ -115,22 +115,18 @@ impl Api {
     // 连接 companion 子进程，返回通信 socket 的 fd
     pub fn connect_companion(&self) -> c_int {
         unsafe {
-            if let Some(func) = (*self.table).connect_companion {
-                func((*self.table).impl_ptr)
-            } else {
-                -1
-            }
+            (*self.table)
+                .connect_companion
+                .map_or(-1, |func| func((*self.table).impl_ptr))
         }
     }
 
     // 拿到模块目录的 fd，Zygisk 拒绝或函数缺失时返回 -1
     pub fn get_module_dir(&self) -> c_int {
         unsafe {
-            if let Some(func) = (*self.table).get_module_dir {
-                func((*self.table).impl_ptr)
-            } else {
-                -1
-            }
+            (*self.table)
+                .get_module_dir
+                .map_or(-1, |func| func((*self.table).impl_ptr))
         }
     }
 
@@ -145,12 +141,7 @@ impl Api {
 
     // 把 fd 登记成豁免项，specialize 结束后 Zygisk 不会强制关掉它
     pub fn exempt_fd(&self, fd: c_int) -> bool {
-        unsafe {
-            if let Some(func) = (*self.table).exempt_fd {
-                func(fd)
-            } else {
-                false
-            }
-        }
+        // SAFETY: 调用者须在 Zygisk API 表有效期间调用此方法；仅当表内提供回调时才传入 fd。
+        unsafe { (*self.table).exempt_fd.is_some_and(|func| func(fd)) }
     }
 }

@@ -126,9 +126,9 @@ fn late_enrichment_cannot_reopen_terminal_or_shared_user_identity() {
 
 #[test]
 fn late_record_with_another_task_start_time_cannot_take_the_current_identity() {
-    let pid = std::process::id() as i32;
-    // SAFETY: getuid 无参数，只读取当前测试进程的 UID。
-    let uid = unsafe { libc::getuid() };
+    let pid = std::process::id().cast_signed();
+
+    let uid = std::os::unix::process::uid();
     let start = crate::platform::process_start_time_ticks(pid).unwrap();
     let line = format!(
         "time|provider|test.previous|OPEN|/path|event_role=request|caller_uid={uid}|caller_pid={pid}|caller_start_time={}|identify_method=caller|identify_reliability=high",
@@ -144,8 +144,8 @@ fn late_record_with_another_task_start_time_cannot_take_the_current_identity() {
 
 #[test]
 fn late_record_with_changed_native_or_context_preserves_the_original_unknown_task() {
-    let pid = std::process::id() as i32;
-    let uid = unsafe { libc::getuid() } as i32;
+    let pid = std::process::id().cast_signed();
+    let uid = std::os::unix::process::uid().cast_signed();
     let current = crate::platform::proc_identity::read_proc_identity_for_request(pid, uid).unwrap();
     for (native, context) in [
         ("previous-native", current.selinux_context.as_str()),

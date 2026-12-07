@@ -21,7 +21,7 @@ pub fn init_java_vm(env: *mut JNIEnv) {
         }
 
         let mut vm = std::ptr::null_mut();
-        if ((*table).v1_1.GetJavaVM)(env, &mut vm) == jni_sys::JNI_OK && !vm.is_null() {
+        if ((*table).v1_1.GetJavaVM)(env, &raw mut vm) == jni_sys::JNI_OK && !vm.is_null() {
             JAVA_VM.store(vm, Ordering::Release);
         }
     }
@@ -43,11 +43,11 @@ where
         }
 
         let mut env_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        let status = ((*table).v1_2.GetEnv)(vm, &mut env_ptr, jni_sys::JNI_VERSION_1_6 as jint);
+        let status = ((*table).v1_2.GetEnv)(vm, &raw mut env_ptr, jni_sys::JNI_VERSION_1_6 as jint);
         let mut should_detach = false;
 
         if status == jni_sys::JNI_EDETACHED {
-            if ((*table).v1_1.AttachCurrentThread)(vm, &mut env_ptr, std::ptr::null_mut())
+            if ((*table).v1_1.AttachCurrentThread)(vm, &raw mut env_ptr, std::ptr::null_mut())
                 != jni_sys::JNI_OK
             {
                 return None;
@@ -57,7 +57,7 @@ where
             return None;
         }
 
-        let env = env_ptr as *mut JNIEnv;
+        let env = env_ptr.cast::<JNIEnv>();
         if env.is_null() {
             if should_detach {
                 let _ = ((*table).v1_1.DetachCurrentThread)(vm);
@@ -397,7 +397,7 @@ pub fn set_byte_array_region(env: *mut JNIEnv, array: jbyteArray, data: &[u8]) -
             array,
             0,
             data.len() as jsize,
-            data.as_ptr() as *const jni_sys::jbyte,
+            data.as_ptr().cast::<jni_sys::jbyte>(),
         );
         !clear_pending_exception(env)
     }

@@ -13,9 +13,7 @@ pub(super) struct PathMappingApplyOptions {
 
 // 挂载点只要求请求路径存在目录或文件节点，具体类型由映射目标决定。
 fn mapping_mount_point_exists(path: &str) -> bool {
-    std::fs::metadata(path)
-        .map(|metadata| metadata.is_dir() || metadata.is_file())
-        .unwrap_or(false)
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir() || metadata.is_file())
 }
 
 impl MountPlanner {
@@ -186,9 +184,8 @@ impl MountPlanner {
                     self.expand_storage_alias_paths(&mapping.request_path).len()
                 );
             } else {
-                let recursive = std::fs::metadata(&target_source)
-                    .map(|metadata| metadata.is_dir())
-                    .unwrap_or(true);
+                let recursive =
+                    std::fs::metadata(&target_source).is_err_or(|metadata| metadata.is_dir());
                 is_current_path_mounted =
                     self.bind_mount_overlay(&target_source, &mapping.request_path, recursive);
             }

@@ -345,10 +345,7 @@ fn resolve_with_snapshot(backend_text: &str, snapshot: &Snapshot) -> Option<Path
         if !is_component_prefix(&mount.mount_point, backend_text) {
             continue;
         }
-        let better = match best {
-            Some(current) => mount.mount_point.len() > current.mount_point.len(),
-            None => true,
-        };
+        let better = best.is_none_or(|current| mount.mount_point.len() > current.mount_point.len());
         if better {
             best = Some(mount);
         }

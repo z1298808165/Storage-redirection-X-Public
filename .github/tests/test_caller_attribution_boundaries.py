@@ -124,7 +124,7 @@ impl CallerBinderSymbols {
     fn calling_pid(&self) -> Option<i32> { Some(42) }
 }
 static BINDER_SYMBOLS: OnceLock<CallerBinderSymbols> = OnceLock::new();
-unsafe fn getuid() -> u32 { 1000 }
+fn uid() -> u32 { 1000 }
 unsafe fn getpid() -> i32 { 1 }
 ''' + declarations + '''
 fn main() {

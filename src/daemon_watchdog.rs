@@ -64,7 +64,7 @@ const DELETED_EXE_SUFFIX: &str = " (deleted)";
 fn self_exec_path() -> Option<PathBuf> {
     let raw = std::fs::read_link("/proc/self/exe").ok()?;
     let text = raw.to_string_lossy();
-    let stripped = text.strip_suffix(DELETED_EXE_SUFFIX).unwrap_or(&text);
+    let stripped = text.trim_suffix(DELETED_EXE_SUFFIX);
     Some(PathBuf::from(stripped.to_string()))
 }
 
@@ -151,7 +151,8 @@ pub fn entry(target_pid: Option<c_int>) -> i32 {
         wait_for_process_exit(target);
         // SAFETY: waitpid 兜底回收（初始目标可能并非本进程子进程，返回 -1 无碍）。
         let mut status: c_int = 0;
-        unsafe { waitpid(target, &mut status, WNOHANG) };
+        // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+        unsafe { waitpid(target, &raw mut status, WNOHANG) };
         // 目标死亡时刻（内核时钟滴答）：daemon 死亡瞬间可能刚 fork 出 FUSE
         // 子进程（尚未执行到 prctl 改名，comm 仍是 srx_daemon），必须按
         // 「启动时间早于死亡时刻」识别并清理，否则它们既会被误判成
@@ -184,20 +185,17 @@ pub fn entry(target_pid: Option<c_int>) -> i32 {
             log::info!("watchdog exit reason=runtime_disabled_after_backoff");
             return 0;
         }
-        match spawn_daemon() {
-            Some(child) => {
-                log::info!(
-                    "watchdog respawned daemon child={} backoff_ms={}",
-                    child,
-                    backoff_ms
-                );
-                target = child;
-                target_started = Instant::now();
-            }
-            None => {
-                log::warn!("watchdog respawn failed; exiting");
-                return 1;
-            }
+        if let Some(child) = spawn_daemon() {
+            log::info!(
+                "watchdog respawned daemon child={} backoff_ms={}",
+                child,
+                backoff_ms
+            );
+            target = child;
+            target_started = Instant::now();
+        } else {
+            log::warn!("watchdog respawn failed; exiting");
+            return 1;
         }
     }
 }
@@ -248,8 +246,9 @@ fn spawn_daemon() -> Option<c_int> {
 /// 主路径 pidfd + 无限超时 poll：退出事件由内核送达，空闲零唤醒。pidfd 不可用
 /// 的老旧内核回退为存在性检查（轮询是该内核上唯一手段，已在上文说明）。
 fn wait_for_process_exit(pid: c_int) {
-    // SAFETY: pidfd_open(434) 只接收整型参数，返回新 fd 或 -1（ENOSYS 表示内核不支持）。
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as c_uint, 0 as c_uint) } as c_int;
+    // SAFETY: pidfd_open 的两个参数均为整数，flags 为零，内核通过返回值报告无效的 pid。
+    let pidfd =
+        unsafe { libc::syscall(libc::SYS_pidfd_open, pid.cast_unsigned(), 0 as c_uint) } as c_int;
     if pidfd >= 0 {
         let mut fds = [pollfd {
             fd: pidfd,
@@ -342,7 +341,7 @@ fn pids_with_name(name: &[u8]) -> Vec<c_int> {
         return result;
     };
     for entry in entries.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<c_int>() else {
+        let Ok(pid) = i32::from_ascii_bytes(entry.file_name().as_encoded_bytes()) else {
             continue;
         };
         let Ok(comm) = std::fs::read(entry.path().join("comm")) else {

@@ -242,7 +242,7 @@ fn raw_directory_exists(path: &str) -> bool {
             c_path.as_ptr(),
             0,
             STATX_TYPE_MASK,
-            &mut statxbuf as *mut libc::statx,
+            &raw mut statxbuf,
         );
         runtime::set_errno(saved_errno);
         ret == 0 && (u32::from(statxbuf.stx_mode) & libc::S_IFMT) == libc::S_IFDIR
@@ -925,7 +925,7 @@ unsafe fn reverse_readlink_result_if_visible(
     if result <= 0 || crate::hook::is_provider_passthrough_active() {
         return result;
     }
-    let result_len = result as usize;
+    let result_len = result.cast_unsigned();
     if result_len >= bufsiz {
         return result;
     }
@@ -977,7 +977,7 @@ unsafe fn reverse_readlink_result_if_visible(
     let copy_len = display_bytes.len();
     std::ptr::copy_nonoverlapping(display_bytes.as_ptr(), buf.cast::<u8>(), copy_len);
     *buf.add(copy_len) = 0;
-    copy_len as isize
+    copy_len.cast_signed()
 }
 
 fn should_preserve_readlink_result_for_system_writer_self(path: &str) -> bool {
@@ -1041,7 +1041,7 @@ fn reverse_mapping_readlink_path_for_visible_caller(path: &str) -> String {
     }
 
     if !has_explicit_app_caller && caller_uid < writer::ANDROID_APP_UID_START {
-        let self_uid = unsafe { libc::getuid() as i32 };
+        let self_uid = std::os::unix::process::uid().cast_signed();
         let self_package = hub.get_package_name();
         if self_uid >= writer::ANDROID_APP_UID_START
             && !self_package.is_empty()
@@ -1198,8 +1198,8 @@ unsafe fn fill_realpath_result(
         return std::ptr::null_mut();
     }
     if resolved.is_null() {
-        // SAFETY: malloc 返回的块至少 length 字节，随后写入 value 与结尾 NUL。
-        let buffer = unsafe { libc::malloc(length) } as *mut u8;
+        // SAFETY: length 包含结尾 NUL 的空间；随后先检查分配结果，再复制内容。
+        let buffer = unsafe { libc::malloc(length) }.cast::<u8>();
         if buffer.is_null() {
             runtime::set_errno(libc::ENOMEM);
             return std::ptr::null_mut();
@@ -1209,7 +1209,7 @@ unsafe fn fill_realpath_result(
             std::ptr::copy_nonoverlapping(value.as_ptr(), buffer, value.len());
             *buffer.add(value.len()) = 0;
         }
-        return buffer as *mut c_char;
+        return buffer.cast::<c_char>();
     }
     // SAFETY: 调用方按 POSIX 约定提供至少 PATH_MAX（或 capacity）字节的缓冲区。
     unsafe {

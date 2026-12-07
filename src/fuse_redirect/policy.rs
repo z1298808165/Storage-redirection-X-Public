@@ -602,9 +602,10 @@ impl PolicyRegistry {
             }
             let count = NAMESPACE_POLICY_MISSES.fetch_add(1, Ordering::Relaxed) + 1;
             if count == 1 || count.is_multiple_of(256) {
-                let namespace_text = namespace
-                    .map(|value| format!("{}:{}", value.dev, value.ino))
-                    .unwrap_or_else(|| "unavailable".to_string());
+                let namespace_text = namespace.map_or_else(
+                    || "unavailable".to_string(),
+                    |value| format!("{}:{}", value.dev, value.ino),
+                );
                 log::warn!(
                     "fuse policy namespace miss uid={} pid={} ns={} count={}",
                     uid,
@@ -953,7 +954,7 @@ impl RedirectPolicy {
     /// 按常规收集恒为空，必须直接枚举直通后端。
     pub(super) fn is_foreign_view_rel(&self, rel: &str) -> bool {
         let head = rel.split('/').next().unwrap_or_default();
-        head == "obb" || head.parse::<i32>().ok().is_some_and(|u| u != self.user_id)
+        head == "obb" || head.parse::<i32>().is_ok_and(|u| u != self.user_id)
     }
 
     fn passthrough_foreign_view_rel(&self, rel: &str) -> Option<BackendPath> {
@@ -1109,10 +1110,9 @@ impl RedirectPolicy {
         // 文件监视树修复预算反复打满）。剥掉重定向根的视图前缀后按剩余路径解析，
         // 嵌套层与根层从此等价，物理层不再生长。
         let full_rel = self.full_storage_rel(&rel);
-        let rel = match self.strip_redirect_view_prefix(&full_rel) {
-            Some(stripped) => self.rel_for_full_storage_rel(&stripped),
-            None => rel,
-        };
+        let rel = self
+            .strip_redirect_view_prefix(&full_rel)
+            .map_or(rel, |stripped| self.rel_for_full_storage_rel(&stripped));
         let storage_path = self.storage_path_for_rel(&rel);
         let resolved_storage_path = paths::normalize(&storage_path);
         let decision = self.backend_decision(&resolved_storage_path, operation);
@@ -1271,12 +1271,10 @@ impl RedirectPolicy {
                     mapping.final_path.trim_end_matches('/'),
                     mapping.request_path.trim_end_matches('/'),
                 );
-                let next = match paths::child_suffix(path, &mapping.request_path) {
-                    Some(suffix) => {
-                        format!("{}{}", mapping.final_path.trim_end_matches('/'), suffix)
-                    }
-                    None => mapping.final_path.clone(),
-                };
+                let next = paths::child_suffix(path, &mapping.request_path).map_or_else(
+                    || mapping.final_path.clone(),
+                    |suffix| format!("{}{}", mapping.final_path.trim_end_matches('/'), suffix),
+                );
                 candidate = Some((next, self_nested));
                 break;
             }
@@ -1310,7 +1308,7 @@ impl RedirectPolicy {
         let by_uid = table.by_uid.read().ok()?;
         let mut matched: Option<(&PathMapping, usize)> = None;
         for (uid, policy) in by_uid.iter() {
-            if *uid == self.uid as u32 {
+            if *uid == self.uid.cast_unsigned() {
                 continue;
             }
             for mapping in &policy.path_mappings {
@@ -1507,16 +1505,7 @@ impl RedirectPolicy {
             return false;
         };
         let mut parts = relative.split('/').filter(|part| !part.is_empty());
-        if parts.next() != Some("Android") {
-            return false;
-        }
-        let Some(category) = parts.next() else {
-            return false;
-        };
-        if !matches!(category, "data" | "media" | "obb") {
-            return false;
-        }
-        let Some(package_name) = parts.next() else {
+        let Ok(["Android", "data" | "media" | "obb", package_name]) = parts.next_chunk() else {
             return false;
         };
         !paths::eq_ignore_case(package_name, &self.package_name)
@@ -1799,8 +1788,7 @@ impl RedirectPolicy {
             &paths::join(&self.storage_root, full_rel),
             &paths::join(&self.storage_root, &self.mount_rel),
         )
-        .map(str::to_string)
-        .unwrap_or_else(|| full_rel.to_string())
+        .map_or_else(|| full_rel.to_string(), str::to_string)
     }
 
     pub(super) fn backend_path_for_storage(
@@ -1892,8 +1880,8 @@ impl RedirectPolicy {
         log::info!(
             target: FILE_MONITOR_LOG_TAG,
             "{}|{}|{}|CREATE|{}|field_encoding=percent|ret=0|errno=0|identify_method={}|identify_reliability={}|event_role=request|op={}|source={}|backend={}|action={}{}",
-            build_monitor_timestamp(),
-            crate::platform::log_fields::encode(caller.map(|identity| identity.native.as_str()).unwrap_or(caller_pkg)),
+            crate::logging::monitor_timestamp(),
+            crate::platform::log_fields::encode(caller.map_or(caller_pkg, |identity| identity.native.as_str())),
             crate::platform::log_fields::encode(caller_pkg),
             crate::platform::log_fields::encode(&display_path),
             identify_method,
@@ -1907,7 +1895,7 @@ impl RedirectPolicy {
             } else {
                 "redirect"
             },
-            caller.map(RequesterIdentity::log_fields).unwrap_or_default()
+            caller.map_or_default(RequesterIdentity::log_fields)
         );
     }
 
@@ -1942,20 +1930,16 @@ impl RedirectPolicy {
             display_path.as_str(),
             &format!(
                 "{caller_pkg}{}",
-                caller
-                    .map(RequesterIdentity::log_fields)
-                    .unwrap_or_default()
+                caller.map_or_default(RequesterIdentity::log_fields)
             ),
         ) {
             return;
         }
         let mut line = format!(
             "{}|{}|{}|{}|{}|field_encoding=percent|ret=0|errno=0|identify_method={}|identify_reliability={}|event_role=request|op={}|source={}|backend={}{}",
-            build_monitor_timestamp(),
+            crate::logging::monitor_timestamp(),
             crate::platform::log_fields::encode(
-                caller
-                    .map(|identity| identity.native.as_str())
-                    .unwrap_or(caller_pkg)
+                caller.map_or(caller_pkg, |identity| identity.native.as_str())
             ),
             crate::platform::log_fields::encode(caller_pkg),
             monitor_event_kind_for_operation(operation_name),
@@ -1965,9 +1949,7 @@ impl RedirectPolicy {
             operation_name,
             self.monitor_source_for_backend(backend),
             crate::platform::log_fields::encode(&backend_path),
-            caller
-                .map(RequesterIdentity::log_fields)
-                .unwrap_or_default()
+            caller.map_or_default(RequesterIdentity::log_fields)
         );
         if let Some(from_backend) = from_backend {
             let from_path = self.storage_path_for_rel(&from_backend.rel);
@@ -2047,11 +2029,11 @@ impl RedirectPolicy {
         let event_kind = monitor_event_kind_for_operation(operation_name);
         let mut line = format!(
             "{}|{}|{}|{}|{}|field_encoding=percent|ret=-1|errno={}|identify_method={}|identify_reliability={}|event_role=request|op={}|source=fuse_redirect|backend={}|{}{}",
-            build_monitor_timestamp(),
+            crate::logging::monitor_timestamp(),
             crate::platform::log_fields::encode(
-                caller
-                    .map(|identity| identity.native.as_str())
-                    .unwrap_or(self.package_name.as_str())
+                caller.map_or(self.package_name.as_str(), |identity| identity
+                    .native
+                    .as_str())
             ),
             crate::platform::log_fields::encode(caller_pkg),
             event_kind,
@@ -2062,9 +2044,7 @@ impl RedirectPolicy {
             operation_name,
             crate::platform::log_fields::encode(&backend_path),
             READ_ONLY_DENY_EXTRA,
-            caller
-                .map(RequesterIdentity::log_fields)
-                .unwrap_or_default()
+            caller.map_or_default(RequesterIdentity::log_fields)
         );
         if let Some(from_backend) = from_backend {
             let from_path = self.storage_path_for_rel(&from_backend.rel);
@@ -2198,44 +2178,16 @@ fn monitor_caller_fields<'a>(
     policy: &'a RedirectPolicy,
     caller: Option<&'a RequesterIdentity>,
 ) -> (&'a str, &'a str, &'a str) {
-    match caller {
-        Some(identity) => identity.monitor_identity(),
-        None => (
-            policy.package_name.as_str(),
-            policy.monitor_identify_method(),
-            "high",
-        ),
-    }
-}
-
-fn build_monitor_timestamp() -> String {
-    let mut now: libc::time_t = 0;
-    // SAFETY: now 是栈上的合法可写指针，libc::time 只写入一个 time_t 值。
-    unsafe { libc::time(&mut now as *mut _) };
-
-    // SAFETY: libc::tm 是 C ABI 结构体，全零初始化是合法的起始状态，后续由 localtime_r 填充。
-    let mut tm_value: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: now 和 tm_value 均为有效的本地变量，指针在调用期间保持有效。
-    let tm_ptr = unsafe { libc::localtime_r(&now as *const _, &mut tm_value as *mut _) };
-    if tm_ptr.is_null() {
-        return String::new();
-    }
-
-    let mut buffer = [0u8; 32];
-    let format = b"%Y-%m-%d %H:%M:%S\0";
-    // SAFETY: buffer 是有效的可写缓冲区，format 是以 NUL 结尾的合法格式字符串，tm_value 已由 localtime_r 填充，三个指针在调用期间均保持有效。
-    let written = unsafe {
-        libc::strftime(
-            buffer.as_mut_ptr() as *mut _,
-            buffer.len(),
-            format.as_ptr() as *const _,
-            &tm_value as *const _,
-        )
-    };
-    if written == 0 {
-        return String::new();
-    }
-    String::from_utf8_lossy(&buffer[..written]).to_string()
+    caller.map_or_else(
+        || {
+            (
+                policy.package_name.as_str(),
+                policy.monitor_identify_method(),
+                "high",
+            )
+        },
+        |identity| identity.monitor_identity(),
+    )
 }
 
 fn should_skip_duplicate_monitor_create(
@@ -2252,9 +2204,7 @@ fn should_skip_duplicate_monitor_create(
         package_name,
         display_path,
         backend_path,
-        caller
-            .map(RequesterIdentity::log_fields)
-            .unwrap_or_default()
+        caller.map_or_default(RequesterIdentity::log_fields)
     );
     let now_ms = paths::monotonic_ms();
     // 该函数可能在 fork 出来的 FUSE 子进程里执行，阻塞获取全局锁会因为父进程线程持锁而永久卡死；
@@ -2320,7 +2270,7 @@ fn visible_rule_prefix(
     mount_root: &str,
 ) -> Option<RulePrefix> {
     let rule = rule.trim_start();
-    let rule = rule.strip_prefix('!').unwrap_or(rule).trim_start();
+    let rule = rule.trim_prefix('!').trim_start();
     let full_prefix = !paths::contains_wildcards(rule);
     let rule_prefix = concrete_rule_prefix(rule)?;
     let mut resolved = paths::resolve_user_path(&paths::normalize(&rule_prefix), user_id);
@@ -2559,8 +2509,14 @@ pub(super) fn fix_mapped_dir_metadata(path: &str, owner_uid: i32) {
         } else {
             super::MAPPED_DIR_MODE
         };
-        // SAFETY: c_path 以 NUL 结尾，并在 chown/chmod 调用期间保持有效。
-        let _ = unsafe { libc::chown(c_path.as_ptr(), owner_uid as u32, super::MEDIA_RW_GID) };
+        // SAFETY: c_path 持有 NUL 结尾的路径直到调用返回，属主与组号按值传入。
+        let _ = unsafe {
+            libc::chown(
+                c_path.as_ptr(),
+                owner_uid.cast_unsigned(),
+                super::MEDIA_RW_GID,
+            )
+        };
         // SAFETY: c_path 以 NUL 结尾，并在 chmod 调用期间保持有效。
         let _ = unsafe { libc::chmod(c_path.as_ptr(), mode) };
     }
@@ -2600,10 +2556,9 @@ fn is_android_private_storage_subtree_relative_path(relative: &str) -> bool {
     if parts.next() != Some("Android") {
         return false;
     }
-    match parts.next() {
-        None => true,
-        Some(second) => matches!(second, "data" | "media" | "obb"),
-    }
+    parts
+        .next()
+        .is_none_or(|second| matches!(second, "data" | "media" | "obb"))
 }
 
 /// 判断相对路径是否是会话自有 `Android/media/<pkg>/` 下的 sqlite 数据库或边车文件。
@@ -2624,10 +2579,9 @@ fn is_own_media_sqlite_relative_path(relative: &str, package_name: &str) -> bool
     if parts.next() != Some("media") {
         return false;
     }
-    match parts.next() {
-        Some(package) => paths::eq_ignore_case(package, package_name),
-        None => false,
-    }
+    parts
+        .next()
+        .is_some_and(|package| paths::eq_ignore_case(package, package_name))
 }
 
 /// 判断相对路径是否位于任一应用私有外部存储目录下的 SQLite 文件。

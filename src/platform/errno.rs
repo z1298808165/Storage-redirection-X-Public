@@ -29,5 +29,5 @@ pub fn text(code: i32) -> String {
     }
     // SAFETY: strerror_r 返回 0 时已在 buffer 内写入 NUL 结尾字符串。
     let text = unsafe { CStr::from_ptr(buffer.as_ptr()) };
-    text.to_string_lossy().to_string()
+    text.display().to_string()
 }

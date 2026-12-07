@@ -101,8 +101,8 @@ fn process_is_zombie(pid: i32) -> bool {
 /// 回收已自行退出的宿主子进程，不留僵尸占位。
 fn reap_exited_host_child(pid: libc::pid_t) {
     let mut status: libc::c_int = 0;
-    // SAFETY: pid 是本模块 fork 出的子进程；WNOHANG 只在它已退出时回收，不会阻塞。
-    unsafe { libc::waitpid(pid, &mut status as *mut libc::c_int, libc::WNOHANG) };
+    // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+    unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
 }
 
 fn host_is_dead(host: &FuseHost) -> bool {
@@ -269,7 +269,7 @@ fn host_stage_bytes(stage: &[u8]) {
         if libc::lseek(fd, 0, libc::SEEK_END) >= FUSE_HOST_STAGE_MAX_BYTES {
             libc::ftruncate(fd, 0);
         }
-        libc::write(fd, buffer.as_ptr() as *const libc::c_void, len);
+        libc::write(fd, buffer.as_ptr().cast::<libc::c_void>(), len);
         libc::close(fd);
     }
 }
@@ -325,15 +325,12 @@ fn host_attach_env_enabled() -> bool {
         // 只有明确写成"关闭"的取值才关闭；未设置、空值或其它内容一律按开启处理——
         // 开关的默认方向必须与目标形态一致，否则共享宿主会话永远不会在真实环境里跑起来。
         let configured = std::env::var(HOST_ATTACH_ENV).ok();
-        let disabled = configured
-            .as_deref()
-            .map(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "0" | "false" | "no" | "off"
-                )
-            })
-            .unwrap_or(false);
+        let disabled = configured.as_deref().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        });
         log::info!(
             "fuse host attach switch env={} configured={:?} disabled={} default_on=true",
             HOST_ATTACH_ENV,
@@ -476,11 +473,7 @@ fn host_endpoint_alive(view: &HostSessionView) -> bool {
                 libc::unlink(c_path.as_ptr());
                 libc::_exit(0);
             }
-            libc::_exit(if crate::platform::errno::last() == libc::ENOENT {
-                0
-            } else {
-                1
-            });
+            libc::_exit(i32::from(crate::platform::errno::last() != libc::ENOENT));
         }
     }
 
@@ -577,8 +570,8 @@ pub fn attach_app_to_host(
         let result = host_attach_child_main(view, target_root, user_id, app_uid);
         let ok = send_host_attach_result(ready_sockets[1], result) && result == 0;
         host_stage(if ok { "attach_ok" } else { "attach_failed" });
-        // SAFETY: _exit 终止子进程，不跑 atexit。
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        // SAFETY: 当前分支运行在 fork 的子进程中，_exit 仅传回整数状态并跳过父进程的退出处理。
+        unsafe { libc::_exit(i32::from(!ok)) };
     }
 
     // SAFETY: 父进程关闭子端 fd 后等待就绪。
@@ -883,8 +876,9 @@ fn host_attach_child_main(
             if count < 0 {
                 return -1;
             }
-            // SAFETY: fsuid 和补充组只在本次探测期间改变，随后恢复（包括原组集合为空）。
-            let previous_uid = unsafe { libc::syscall(libc::SYS_setfsuid, app_uid as u32) };
+            // SAFETY: setfsuid 只接收数值 UID；返回的旧 fsuid 留给同一线程的恢复路径。
+            let previous_uid =
+                unsafe { libc::syscall(libc::SYS_setfsuid, app_uid.cast_unsigned()) };
             let groups = [9997 as libc::gid_t];
             let changed = unsafe { libc::setgroups(groups.len(), groups.as_ptr()) } == 0;
             let probe = changed.then(|| std::fs::metadata(target_root));
@@ -1089,12 +1083,12 @@ fn send_host_attach_result(ready_sock: libc::c_int, result: i32) -> bool {
     let sent = unsafe {
         libc::send(
             ready_sock,
-            &result as *const i32 as *const libc::c_void,
+            (&raw const result).cast::<libc::c_void>(),
             std::mem::size_of::<i32>(),
             0,
         )
     };
-    if sent != std::mem::size_of::<i32>() as isize {
+    if sent != std::mem::size_of::<i32>().cast_signed() {
         log_errno("fuse host attach send ready failed");
         return false;
     }
@@ -1317,8 +1311,8 @@ fn discard_stale_saved_view(
         Some("current-view-identity")
     } else if !saved_view_receipt_matches(target, user_id, mount) {
         Some("receipt-mismatch")
-    } else if !std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|table| {
-        replaceable_parked_tree(&table, saved, mount.mount_id, target, current.mount_id)
+    } else if std::fs::read_to_string("/proc/self/mountinfo").is_err_or(|table| {
+        !replaceable_parked_tree(&table, saved, mount.mount_id, target, current.mount_id)
     }) {
         Some("saved-mount-tree")
     } else {
@@ -1427,8 +1421,8 @@ fn move_view_mount(source: &str, destination: &str, mount_id: u64) -> Result<(),
     }) {
         return Err(());
     }
-    if !crate::mount_ledger::try_topmost_live_mount(0, source)
-        .is_ok_and(|live| live.is_some_and(|live| live.mount_id == mount_id))
+    if crate::mount_ledger::try_topmost_live_mount(0, source)
+        .is_err_or(|live| live.is_none_or(|live| live.mount_id != mount_id))
     {
         return Err(());
     }
@@ -2044,9 +2038,10 @@ pub fn spawn_fuse_host() -> Option<FuseHost> {
         install_host_panic_hook();
         let ok = fuse_host_child_main(ready_sockets[1], control_sockets[1]);
         host_stage(if ok { "child_ok" } else { "child_failed" });
-        // SAFETY: _exit 终止子进程，不跑 atexit；子进程用完即退出，无需清理栈。
+        // _exit 终止子进程，不跑 atexit；子进程用完即退出，无需清理栈。
         // 允许英文：_exit 是系统调用名称。
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        // SAFETY: 当前分支运行在 fork 的子进程中，_exit 仅传回整数状态并跳过父进程的退出处理。
+        unsafe { libc::_exit(i32::from(!ok)) };
     }
 
     // SAFETY: 父进程关闭两个子端 fd 后等待就绪；两个 fd 均为本次 socketpair 打开。
@@ -2125,7 +2120,7 @@ pub fn spawn_fuse_host() -> Option<FuseHost> {
         child_pid: child,
         child_start_time_ticks,
         mount_point: FUSE_HOST_MOUNT_POINT.to_string(),
-        mount_source: crate::fuse_redirect::config::host_mount_source(child as u32),
+        mount_source: crate::fuse_redirect::config::host_mount_source(child.cast_unsigned()),
         mount_id,
         dev,
     })
@@ -2497,8 +2492,10 @@ fn passthrough_host_config() -> crate::fuse_redirect::FuseRedirectConfig {
     let storage_root = paths::storage_user_root_for_user(user_id);
     crate::fuse_redirect::FuseRedirectConfig {
         package_name: "srx_fuse_host".to_string(),
-        app_pid: std::process::id() as i32,
-        app_start_time_ticks: crate::platform::process_start_time_ticks(std::process::id() as i32),
+        app_pid: std::process::id().cast_signed(),
+        app_start_time_ticks: crate::platform::process_start_time_ticks(
+            std::process::id().cast_signed(),
+        ),
         uid,
         app_data_dir: String::new(),
         redirect_target: storage_root.clone(),
@@ -2535,7 +2532,7 @@ fn recv_host_ready(sock: libc::c_int, timeout_sec: i64) -> Option<i32> {
             sock,
             libc::SOL_SOCKET,
             libc::SO_RCVTIMEO,
-            &timeout as *const libc::timeval as *const libc::c_void,
+            (&raw const timeout).cast::<libc::c_void>(),
             std::mem::size_of::<libc::timeval>() as libc::socklen_t,
         );
     }
@@ -2544,12 +2541,12 @@ fn recv_host_ready(sock: libc::c_int, timeout_sec: i64) -> Option<i32> {
     let n = unsafe {
         libc::recv(
             sock,
-            &mut result as *mut i32 as *mut libc::c_void,
+            (&raw mut result).cast::<libc::c_void>(),
             std::mem::size_of::<i32>(),
             0,
         )
     };
-    if n == std::mem::size_of::<i32>() as isize {
+    if n == std::mem::size_of::<i32>().cast_signed() {
         Some(result)
     } else {
         // n=0 表示对端已关闭（子进程在回包前就退出）；n<0 才是等待超时或 socket 错误。
@@ -2641,8 +2638,7 @@ fn publish_host_snapshot(view: &HostSessionView) -> bool {
     let path = std::path::Path::new(crate::platform::module_paths::FUSE_HOST_SNAPSHOT_FILE);
     let tmp = path.with_extension("snapshot.tmp");
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|value| value.trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|value| value.trim().to_string());
     let content = format!(
         "boot_id={}\npid={}\nstart_ticks={}\nmount_point={}\nmount_source={}\nmount_id={}\ndev={}\npolicies={}\n",
         boot_id,
@@ -2692,7 +2688,7 @@ pub(crate) fn record_registered_policy(uid: u32, policy_fingerprint: u64) -> boo
     let Some(mut view) = read_snapshot_fields() else {
         return false;
     };
-    let pid = std::process::id() as i32;
+    let pid = std::process::id().cast_signed();
     if view.child_pid != pid
         || crate::platform::process_start_time_ticks(pid) != Some(view.child_start_time_ticks)
     {
@@ -2768,8 +2764,7 @@ fn read_snapshot_fields() -> Option<HostSessionView> {
         }
     }
     let current_boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|value| value.trim().to_string())
-        .unwrap_or_default();
+        .map_or_default(|value| value.trim().to_string());
     if boot_id.is_empty() || boot_id != current_boot_id {
         return None;
     }
@@ -2792,7 +2787,9 @@ fn read_snapshot_fields() -> Option<HostSessionView> {
 fn wait_for_host_snapshot_change(timeout_ms: i64, ready: impl Fn() -> bool) {
     let snapshot = crate::platform::module_paths::FUSE_HOST_SNAPSHOT_FILE;
     let Some(waiter) = crate::platform::inotify::FileChangeWaiter::new(&[snapshot]) else {
-        std::thread::sleep(std::time::Duration::from_millis(timeout_ms.max(1) as u64));
+        std::thread::sleep(std::time::Duration::from_millis(
+            timeout_ms.max(1).cast_unsigned(),
+        ));
         return;
     };
     // 建立 watch 之后必须复核就绪条件：调用方上次读取与 inotify_add_watch 之间发生的
@@ -2815,7 +2812,7 @@ pub fn wait_for_host_session_view(uid: i32, policy_fingerprint: u64) -> Option<H
         return None;
     }
     if let Some(view) = read_host_session_view()
-        && view.policy_fingerprints.get(&(uid as u32)) == Some(&policy_fingerprint)
+        && view.policy_fingerprints.get(&uid.cast_unsigned()) == Some(&policy_fingerprint)
     {
         return Some(view);
     }
@@ -2824,10 +2821,10 @@ pub fn wait_for_host_session_view(uid: i32, policy_fingerprint: u64) -> Option<H
     if last_fail != 0 && now.saturating_sub(last_fail) < HOST_WAIT_FAIL_COOLDOWN_MS {
         return None;
     }
-    let deadline = now.saturating_add(HOST_WAIT_BUDGET_MS as i64);
+    let deadline = now.saturating_add(HOST_WAIT_BUDGET_MS.cast_signed());
     loop {
         if let Some(view) = read_host_session_view()
-            && view.policy_fingerprints.get(&(uid as u32)) == Some(&policy_fingerprint)
+            && view.policy_fingerprints.get(&uid.cast_unsigned()) == Some(&policy_fingerprint)
         {
             return Some(view);
         }
@@ -2835,7 +2832,7 @@ pub fn wait_for_host_session_view(uid: i32, policy_fingerprint: u64) -> Option<H
         if current >= deadline {
             LAST_HOST_WAIT_FAIL_MS.store(current, Ordering::Relaxed);
             let snapshot_fingerprint = read_host_session_view()
-                .and_then(|view| view.policy_fingerprints.get(&(uid as u32)).copied());
+                .and_then(|view| view.policy_fingerprints.get(&uid.cast_unsigned()).copied());
             log::warn!(
                 "fuse host view wait timeout uid={} budget_ms={} request_fingerprint={:016x} snapshot_fingerprint={:?} fallback=scoped_planning",
                 uid,
@@ -2848,7 +2845,7 @@ pub fn wait_for_host_session_view(uid: i32, policy_fingerprint: u64) -> Option<H
         let remaining = deadline.saturating_sub(current);
         wait_for_host_snapshot_change(remaining, || {
             read_host_session_view()
-                .and_then(|view| view.policy_fingerprints.get(&(uid as u32)).copied())
+                .and_then(|view| view.policy_fingerprints.get(&uid.cast_unsigned()).copied())
                 == Some(policy_fingerprint)
         });
     }
@@ -2860,24 +2857,20 @@ pub fn clear_if_dead() -> bool {
 
 pub(crate) fn clear_if_dead_with_reason(reason: &str) -> bool {
     let mut dead_pid = None;
-    let cleared = host_slot()
-        .write()
-        .ok()
-        .map(|mut s| {
-            // 仅当槽位里的宿主句柄确实失效时才清除，避免误伤正在使用的会话。
-            let dead = s.as_ref().is_some_and(|host| {
-                let dead = host_is_dead(host);
-                if dead {
-                    dead_pid = Some(host.child_pid);
-                }
-                dead
-            });
+    let cleared = host_slot().write().is_ok_and(|mut s| {
+        // 仅当槽位里的宿主句柄确实失效时才清除，避免误伤正在使用的会话。
+        let dead = s.as_ref().is_some_and(|host| {
+            let dead = host_is_dead(host);
             if dead {
-                *s = None;
+                dead_pid = Some(host.child_pid);
             }
             dead
-        })
-        .unwrap_or(false);
+        });
+        if dead {
+            *s = None;
+        }
+        dead
+    });
     if cleared {
         // 会话已死，控制端不再有对端；一并丢弃，避免后续注册请求写到死会话。
         close_host_control_fd();
@@ -2942,7 +2935,7 @@ pub fn ensure_global() -> bool {
     let _ = clear_if_dead();
     let now = crate::platform::paths::monotonic_ms();
     let last = LAST_RECOVERY_ATTEMPT_MS.load(Ordering::Relaxed);
-    if last != 0 && now.saturating_sub(last) < HOST_RECOVERY_BACKOFF_MS as i64 {
+    if last != 0 && now.saturating_sub(last) < HOST_RECOVERY_BACKOFF_MS.cast_signed() {
         return false;
     }
     LAST_RECOVERY_ATTEMPT_MS.store(now, Ordering::Relaxed);
@@ -2998,7 +2991,7 @@ pub fn wait_for_host_session() -> bool {
         );
         return false;
     }
-    let deadline = now.saturating_add(HOST_WAIT_BUDGET_MS as i64);
+    let deadline = now.saturating_add(HOST_WAIT_BUDGET_MS.cast_signed());
     loop {
         // ensure_global 内部带退避；预算内它通常第一次调用就能把宿主建起来。
         if get_fuse_host().is_some() {
@@ -3288,8 +3281,8 @@ fn wait_for_host_beat_signal(fd: i32, timeout_ms: i32) -> bool {
         events: libc::POLLIN,
         revents: 0,
     };
-    // SAFETY: poll_fd 指向本栈帧已初始化的 pollfd；超时值由调用方夹在合理范围。
-    let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+    // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+    let ready = unsafe { libc::poll(&raw mut poll_fd, 1, timeout_ms) };
     if ready <= 0 {
         return false;
     }
@@ -3298,7 +3291,7 @@ fn wait_for_host_beat_signal(fd: i32, timeout_ms: i32) -> bool {
     unsafe {
         libc::read(
             fd,
-            &mut value as *mut u64 as *mut libc::c_void,
+            (&raw mut value).cast::<libc::c_void>(),
             std::mem::size_of::<u64>(),
         );
     }
@@ -3343,7 +3336,7 @@ fn read_beat_preferring_shared() -> Option<HostHeartbeat> {
             from_shared_page: true,
             host_pid: beat.host_pid,
             conn: beat.conn,
-            waiting: beat.waiting.max(0) as u64,
+            waiting: beat.waiting.max(0).cast_unsigned(),
             last_completion_ms: beat.last_completion_ms,
             wall_ms: beat.wall_ms,
             interval_ms: beat.interval_ms,
@@ -3356,14 +3349,12 @@ fn read_beat_preferring_shared() -> Option<HostHeartbeat> {
 fn wall_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_millis() as i64)
 }
 
 fn read_own_boot_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|text| text.trim().to_string())
-        .unwrap_or_default()
+        .map_or_default(|text| text.trim().to_string())
 }
 
 fn process_alive(pid: i32) -> bool {
@@ -3431,7 +3422,8 @@ fn verify_host_stall_externally(beat: &HostHeartbeat) -> ExternalVerdict {
         }
     }
     // 父进程裁决窗：2 次采样间隔 + 探测超时 + 余量。
-    let budget_ms = (EXTERNAL_ABORT_VERIFY_SAMPLE_MS * 2 + EXTERNAL_ABORT_PROBE_TIMEOUT_MS) as i64;
+    let budget_ms =
+        (EXTERNAL_ABORT_VERIFY_SAMPLE_MS * 2 + EXTERNAL_ABORT_PROBE_TIMEOUT_MS).cast_signed();
     use crate::platform::child_wait::{self, ChildExit};
     match child_wait::wait_child_exit(child, budget_ms) {
         ChildExit::Exited(VERIFY_EXIT_ANSWERED) => ExternalVerdict::Alive("probe-answered"),
@@ -3461,13 +3453,13 @@ unsafe fn read_waiting_raw(c_waiting: &CString) -> Option<u64> {
     }
     let mut buffer = [0u8; 32];
     // SAFETY: fd 是本函数刚打开的有效描述符，buffer 为栈上可写缓冲。
-    let n = libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len());
+    let n = libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), buffer.len());
     // SAFETY: fd 是本函数打开的描述符，读取结束即清理。
     libc::close(fd);
     if n <= 0 {
         return None;
     }
-    std::str::from_utf8(&buffer[..n as usize])
+    std::str::from_utf8(&buffer[..n.cast_unsigned()])
         .ok()?
         .trim()
         .parse::<u64>()
@@ -3530,7 +3522,7 @@ fn abort_host_connection_externally(beat: &HostHeartbeat) -> bool {
             let payload = b"1\n";
             libc::write(
                 written,
-                payload.as_ptr() as *const libc::c_void,
+                payload.as_ptr().cast::<libc::c_void>(),
                 payload.len(),
             );
             libc::close(written);
@@ -3578,11 +3570,9 @@ fn dump_external_stall_forensics(beat: &HostHeartbeat) {
         let tid_path = task.path();
         let tid = task.file_name().to_string_lossy().to_string();
         let comm = std::fs::read_to_string(tid_path.join("comm"))
-            .map(|text| text.trim().to_string())
-            .unwrap_or_default();
+            .map_or_default(|text| text.trim().to_string());
         let wchan = std::fs::read_to_string(tid_path.join("wchan"))
-            .map(|text| text.trim().to_string())
-            .unwrap_or_default();
+            .map_or_default(|text| text.trim().to_string());
         crate::fuse_redirect::config::forensics_log(&format!(
             "daemon external stall host-thread tid={tid} comm={comm} wchan={wchan}"
         ));

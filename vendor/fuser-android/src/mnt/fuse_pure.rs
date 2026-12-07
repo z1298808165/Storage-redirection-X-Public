@@ -15,11 +15,11 @@ use std::io::IoSliceMut;
 use std::io::Read;
 use std::mem;
 use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::io::FromRawFd;
-use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -298,7 +298,7 @@ fn fuse_mount_fusermount(
             return if stderr_string.contains("only allowed if 'user_allow_other' is set") {
                 Err(io::Error::new(ErrorKind::PermissionDenied, stderr_string))
             } else {
-                Err(io::Error::new(ErrorKind::Other, stderr_string))
+                Err(io::Error::other(stderr_string))
             };
         }
     };
@@ -365,8 +365,7 @@ fn fuse_mount_mount_fusefs(
 
     let output = builder.output()?;
     if !output.status.success() {
-        return Err(io::Error::new(
-            ErrorKind::Other,
+        return Err(io::Error::other(
             String::from_utf8_lossy(&output.stderr).to_string(),
         ));
     }
@@ -486,12 +485,9 @@ fn fuse_mount_sys(
     match result {
         Ok(()) => Ok(Some(file)),
         Err(nix::errno::Errno::EPERM) => Ok(None), // Retry with fusermount
-        Err(e) => Err(Error::new(
-            ErrorKind::Other,
-            format!(
-                "Error calling mount() at {mountpoint:?} with {mount_options:?} and flags={flags:?}: {e}"
-            ),
-        )),
+        Err(e) => Err(Error::other(format!(
+            "Error calling mount() at {mountpoint:?} with {mount_options:?} and flags={flags:?}: {e}"
+        ))),
     }
 }
 

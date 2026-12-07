@@ -68,7 +68,7 @@ unsafe extern "C" {
 }
 
 pub fn install_if_enabled(package_name: &str) {
-    let uid = unsafe { libc::getuid() as i32 };
+    let uid = std::os::unix::process::uid().cast_signed();
     if !policy::is_media_provider_package(package_name) && !policy::is_shared_uid_process(uid) {
         return;
     }
@@ -408,8 +408,7 @@ fn find_first_plt_slot(elf: &ElfImg, symbol: &str) -> *mut c_void {
     elf.find_plt_slots(symbol)
         .into_iter()
         .next()
-        .map(|slot| slot as *mut c_void)
-        .unwrap_or(std::ptr::null_mut())
+        .map_or(std::ptr::null_mut(), |slot| slot as *mut c_void)
 }
 
 /// native FuseFix 在该平台装不上（安装后 MediaProvider 起 FUSE 会话会 SIGSEGV），需要跳过。

@@ -61,11 +61,11 @@ pub fn encode(package: &str, process: &str) -> Option<[u8; REQUEST_SIZE]> {
 
 pub fn decode(data: &[u8; REQUEST_SIZE]) -> Option<(&str, &str)> {
     fn component(data: &[u8]) -> Option<&str> {
-        let end = data.iter().position(|b| *b == 0)?;
-        if data[end..].iter().any(|b| *b != 0) {
+        let (value, padding) = data.split_once(|byte| *byte == 0)?;
+        if padding.iter().any(|b| *b != 0) {
             return None;
         }
-        std::str::from_utf8(&data[..end]).ok()
+        std::str::from_utf8(value).ok()
     }
     let package = component(&data[..IDENTITY_CAPACITY])?;
     let process = component(&data[IDENTITY_CAPACITY..])?;

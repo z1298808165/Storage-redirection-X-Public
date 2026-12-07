@@ -69,5 +69,5 @@ fn unix_time(sec: i64, nsec: i64) -> SystemTime {
     if sec < 0 {
         return UNIX_EPOCH;
     }
-    UNIX_EPOCH + Duration::new(sec as u64, nsec.max(0) as u32)
+    UNIX_EPOCH + Duration::new(sec.cast_unsigned(), nsec.max(0) as u32)
 }

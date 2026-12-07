@@ -105,7 +105,7 @@ fn compute_runtime_max_watches() -> usize {
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|limit| *limit > 0)
-        .map(|limit| {
+        .map_or(DEFAULT_MAX_WATCHES, |limit| {
             // 预算取「内核配额的 3/4」与「绝对封顶」中较小者，且不低于固定下限：
             // 真机实测内核配额 78938 而旧上限 32768 被顶死，监视树每轮重建都在
             // 容量受限状态下反复展开（每次全树展开都要穿过 FUSE 视图，是 CPU
@@ -117,7 +117,6 @@ fn compute_runtime_max_watches() -> usize {
             let ceiling = limit.max(floor);
             proportional.min(MAX_WATCHES_CEILING).clamp(floor, ceiling)
         })
-        .unwrap_or(DEFAULT_MAX_WATCHES)
 }
 
 #[derive(Clone)]
@@ -741,7 +740,7 @@ impl RegularAppMonitor {
                 break;
             }
 
-            let total = n as usize;
+            let total = n.cast_unsigned();
             inotify::for_each_event(&buffer.0[..total], |event| {
                 self.handle_event(event);
                 handled = handled.saturating_add(1);
@@ -1578,7 +1577,7 @@ impl RegularAppMonitor {
             })
             .filter(|remaining| *remaining > 0)
             .min()
-            .map(|remaining| remaining as u64)
+            .map(|remaining| remaining.cast_unsigned())
     }
 
     fn should_skip_duplicate(
@@ -1607,20 +1606,17 @@ impl RegularAppMonitor {
             // 事件；按 (包名, 操作, 路径) 节流：窗口内跳过，窗口过期后重记一条，
             // 长下载仍保留活动痕迹且不刷屏。窗口从上次「记账」时刻起算而非上次
             // 事件时刻，避免连续写入把窗口无限顺延、整段写入只留首条记录。
-            match self.recent_event_ms.get_mut(&event_key) {
-                Some(last_ms) => {
-                    if now_ms.saturating_sub(*last_ms) < DUPLICATE_EVENT_WINDOW_MS {
-                        return true;
-                    }
-                    *last_ms = now_ms;
-                    return false;
+            if let Some(last_ms) = self.recent_event_ms.get_mut(&event_key) {
+                if now_ms.saturating_sub(*last_ms) < DUPLICATE_EVENT_WINDOW_MS {
+                    return true;
                 }
-                None => {
-                    self.recent_event_ms.insert(event_key.clone(), now_ms);
-                    self.recent_event_order.push_back(event_key);
-                    self.trim_recent_events();
-                    return false;
-                }
+                *last_ms = now_ms;
+                return false;
+            } else {
+                self.recent_event_ms.insert(event_key.clone(), now_ms);
+                self.recent_event_order.push_back(event_key);
+                self.trim_recent_events();
+                return false;
             }
         }
         if let Some(last_ms) = self.recent_event_ms.get_mut(&event_key) {

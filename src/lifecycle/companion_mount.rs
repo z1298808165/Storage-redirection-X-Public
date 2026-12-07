@@ -392,7 +392,7 @@ fn mount_one_storage_view_barrier(
                 c_root.as_ptr(),
                 c"tmpfs".as_ptr(),
                 (MS_RDONLY | MS_NOSUID | MS_NODEV) as c_ulong,
-                STORAGE_VIEW_BARRIER_DATA.as_ptr() as *const c_void,
+                STORAGE_VIEW_BARRIER_DATA.as_ptr().cast::<c_void>(),
             ) == 0;
             if !mounted {
                 log::warn!(
@@ -470,8 +470,7 @@ fn open_fail_closed_barrier_fds(request: &CompanionMountRequest, roots: &[String
         let normalized = root.trim_end_matches('/');
         let serving_is_barrier = traverse_mountinfo(&entries, normalized)
             .serving
-            .map(is_barrier_entry)
-            .unwrap_or(false);
+            .is_some_and(is_barrier_entry);
         if !serving_is_barrier {
             fds.push(-1);
             continue;
@@ -520,7 +519,7 @@ fn detach_inherited_fail_closed_barriers(
         } else {
             log::warn!(
                 "fail-closed barrier detach failed root={} pkg={} pid={} errno={} {}",
-                roots.get(index).map(String::as_str).unwrap_or(""),
+                roots.get(index).map_or("", String::as_str),
                 package_name,
                 pid,
                 last_errno(),
@@ -574,12 +573,11 @@ struct MountInfoEntry {
 fn parse_mountinfo_line(line: &str) -> Option<MountInfoEntry> {
     let (head, tail) = line.split_once(" - ")?;
     let mut head_fields = head.split_whitespace();
-    let id = head_fields.next()?.parse::<u64>().ok()?;
-    let parent = head_fields.next()?.parse::<u64>().ok()?;
-    let dev = head_fields.next()?.to_string(); // major:minor
-    head_fields.next()?; // root within filesystem
-    let mount_point = head_fields
-        .next()?
+    let [id, parent, dev, _, mount_point] = head_fields.next_chunk().ok()?;
+    let id = id.parse().ok()?;
+    let parent = parent.parse().ok()?;
+    let dev = dev.to_owned();
+    let mount_point = mount_point
         .replace("\\040", " ")
         .trim_end_matches('/')
         .to_string();
@@ -688,8 +686,8 @@ fn traverse_mountinfo<'a>(entries: &'a [MountInfoEntry], path: &str) -> Traversa
             current = Some(next.id);
         }
     }
-    let (top_at_path, beneath_top_at_path, serving) = match current {
-        Some(current_id) => {
+    let (top_at_path, beneath_top_at_path, serving) =
+        current.map_or((None, None, None), |current_id| {
             // 同挂载点条目可达集合：直接压在 current 上的扁平层，加 over-mount 链吸收。
             let mut stack: Vec<&MountInfoEntry> = entries
                 .iter()
@@ -732,9 +730,7 @@ fn traverse_mountinfo<'a>(entries: &'a [MountInfoEntry], path: &str) -> Traversa
                     });
                 (Some(top), beneath, Some(top))
             }
-        }
-        None => (None, None, None),
-    };
+        });
     TraversalOutcome {
         serving,
         top_at_path,
@@ -753,15 +749,13 @@ fn is_storage_path_served_by_module_fuse_mountinfo_in(
     let outcome = traverse_mountinfo(&entries, path);
     outcome
         .serving
-        .map(|entry| is_module_fuse_entry(entry, devs))
-        .unwrap_or(false)
+        .is_some_and(|entry| is_module_fuse_entry(entry, devs))
 }
 
 fn is_storage_path_served_by_module_fuse_traversal(path: &str, devs: &ModuleFuseDevs) -> bool {
-    match std::fs::read_to_string("/proc/self/mountinfo") {
-        Ok(mountinfo) => is_storage_path_served_by_module_fuse_mountinfo_in(&mountinfo, path, devs),
-        Err(_) => false,
-    }
+    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|mountinfo| {
+        is_storage_path_served_by_module_fuse_mountinfo_in(&mountinfo, path, devs)
+    })
 }
 
 // 屏障处置决策（纯逻辑，便于单测）。
@@ -781,8 +775,7 @@ fn barrier_dispose_decision(
 ) -> BarrierDispose {
     if outcome
         .serving
-        .map(|entry| is_module_fuse_entry(entry, devs))
-        .unwrap_or(false)
+        .is_some_and(|entry| is_module_fuse_entry(entry, devs))
     {
         return BarrierDispose::Inert;
     }
@@ -987,13 +980,13 @@ fn set_mount_namespace(pid: i32, ns_path: Option<&CStr>) -> bool {
     let len = unsafe {
         readlink(
             self_ns_path.as_ptr(),
-            buf.as_mut_ptr() as *mut _,
+            buf.as_mut_ptr().cast(),
             buf.len() - 1,
         )
     };
     if len > 0 {
-        buf[len as usize] = 0;
-        let text = String::from_utf8_lossy(&buf[..len as usize]);
+        buf[len.cast_unsigned()] = 0;
+        let text = String::from_utf8_lossy(&buf[..len.cast_unsigned()]);
         log::info!("ns now={}", text);
     } else {
         let errno = last_errno();
@@ -1008,7 +1001,7 @@ fn set_mount_namespace(pid: i32, ns_path: Option<&CStr>) -> bool {
 }
 
 fn wait_for_process_ready(pid: i32, user_id: i32, timeout_ms: i32) -> bool {
-    let poll_interval_us = 5 * 1000;
+    let poll_interval_us: i32 = 5 * 1000;
     let timeout_us = timeout_ms * 1000;
     let mut elapsed_us = 0;
 
@@ -1027,7 +1020,8 @@ fn wait_for_process_ready(pid: i32, user_id: i32, timeout_ms: i32) -> bool {
             return true;
         }
 
-        unsafe { libc::usleep(poll_interval_us as u32) };
+        // SAFETY: 固定的正轮询间隔按微秒传值，调用不借用任何内存。
+        unsafe { libc::usleep(poll_interval_us.cast_unsigned()) };
         elapsed_us += poll_interval_us;
     }
 
@@ -1043,7 +1037,7 @@ fn wait_for_process_ready(pid: i32, user_id: i32, timeout_ms: i32) -> bool {
 fn is_process_context_ready(pid: i32) -> bool {
     let attr_path = format!("/proc/{}/attr/current", pid);
 
-    let Ok(c_path) = std::ffi::CString::new(attr_path.clone()) else {
+    let Ok(c_path) = std::ffi::CString::new(attr_path) else {
         log::warn!("attr path invalid pid={}", pid);
         return false;
     };
@@ -1061,7 +1055,8 @@ fn is_process_context_ready(pid: i32) -> bool {
     }
     let file = UniqueFd::new(fd);
     let mut buf = [0u8; 256];
-    let n = unsafe { read(file.get(), buf.as_mut_ptr() as *mut c_void, buf.len() - 1) };
+    // SAFETY: file 在 read 返回前持有描述符，读取上限取自目标缓冲区自身的容量。
+    let n = unsafe { read(file.get(), buf.as_mut_ptr().cast::<c_void>(), buf.len() - 1) };
     if n < 0 {
         let errno = last_errno();
         log::warn!(
@@ -1075,7 +1070,7 @@ fn is_process_context_ready(pid: i32) -> bool {
     if n == 0 {
         return false;
     }
-    let Ok(text) = std::str::from_utf8(&buf[..n as usize]) else {
+    let Ok(text) = std::str::from_utf8(&buf[..n.cast_unsigned()]) else {
         log::warn!("attr not utf8 pid={} bytes={}", pid, n);
         return false;
     };
@@ -1117,7 +1112,7 @@ fn handle_parent_process(child: i32, sock: c_int, primary_timeout_sec: i64) -> b
     set_recv_timeout(sock, child, primary_timeout_sec);
 
     let mut result: i32 = -1;
-    let expected_size = std::mem::size_of::<i32>() as isize;
+    let expected_size = std::mem::size_of::<i32>().cast_signed();
     let mut n = recv_result(sock, &mut result);
     let mut should_reap_nonblocking = false;
 
@@ -1204,8 +1199,8 @@ fn reap_child(child: i32, nonblocking: bool) {
         return;
     }
     let mut status: c_int = 0;
-    // SAFETY: status 是栈上有效整型；child 是本次 fork 的子进程，阻塞等待它退出。
-    let wait_ret = unsafe { waitpid(child, &mut status as *mut _, 0) };
+    // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+    let wait_ret = unsafe { waitpid(child, &raw mut status, 0) };
     if wait_ret < 0 {
         let errno = last_errno();
         log::warn!(
@@ -1626,7 +1621,7 @@ fn handle_child_process(
         // 否则同一件事在两条路径上的结果不一致——这正是本项目反复踩的坑。
         // 落盘失败的告警由 `record_mount_identity` 自己按 `path=companion` 输出，调用点不再
         // 各自拼一份，避免两条路径的失败口径再次分叉。
-        let mut identity_targets = mounted_targets.clone();
+        let mut identity_targets = mounted_targets;
         identity_targets.extend(fuse_children.iter().map(|state| state.target.clone()));
         crate::mount_ledger::record_mount_identity(
             "companion",
@@ -1667,8 +1662,9 @@ fn handle_child_process(
                 // 覆盖判定按 mountinfo 遍历模拟（扁平 /proc/mounts 表达不了挂载树
                 // 父子可达性，坍缩形态下被视图根遮蔽的兄弟屏障会被误判成裸奔）。
                 if !is_storage_path_served_by_module_fuse_traversal(root, &session_devs) {
-                    let mounts_at_check = std::fs::read_to_string("/proc/self/mounts")
-                        .map(|content| {
+                    let mounts_at_check = std::fs::read_to_string("/proc/self/mounts").map_or_else(
+                        |error| format!("mounts read failed: {}", error),
+                        |content| {
                             content
                                 .lines()
                                 .filter(|line| {
@@ -1676,8 +1672,8 @@ fn handle_child_process(
                                 })
                                 .collect::<Vec<_>>()
                                 .join(" | ")
-                        })
-                        .unwrap_or_else(|error| format!("mounts read failed: {}", error));
+                        },
+                    );
                     log::error!(
                         "barrier exposed without fuse cover root={} pkg={} pid={} mounts_at_check={}",
                         root,
@@ -1735,7 +1731,9 @@ fn preattach_shared_host(
     if !crate::fuse_host::can_attach_app(request.uid, &attach_root) {
         return Err(HostSessionSkip::AttachGateClosed);
     }
-    if view.policy_fingerprints.get(&(request.uid as u32)) != Some(&request.policy_fingerprint) {
+    if view.policy_fingerprints.get(&request.uid.cast_unsigned())
+        != Some(&request.policy_fingerprint)
+    {
         return Err(HostSessionSkip::PolicyRegistrationFailed);
     }
     // 视图根已被**当前**宿主会话服务（daemon reconcile 抢先挂好或上一轮保留）：本轮不再
@@ -2050,7 +2048,8 @@ fn run_mount_in_forked_child(request: &CompanionMountRequest, barrier_fds: &[c_i
             request.package_name
         );
     }
-    unsafe { libc::_exit(if is_success { 0 } else { 1 }) };
+    // SAFETY: 当前分支运行在 fork 的子进程中，_exit 仅传回整数状态并跳过父进程的退出处理。
+    unsafe { libc::_exit(i32::from(!is_success)) };
 }
 
 #[cfg(test)]

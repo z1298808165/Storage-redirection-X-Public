@@ -83,7 +83,8 @@ pub(crate) fn notify_host_unpropagate() {
             fd,
             b"U
 "
-            .as_ptr() as *const libc::c_void,
+            .as_ptr()
+            .cast::<libc::c_void>(),
             2,
             0,
         )
@@ -111,12 +112,12 @@ pub(crate) fn notify_host_verbose(enabled: bool) {
     let sent = unsafe {
         libc::send(
             fd,
-            payload.as_ptr() as *const libc::c_void,
+            payload.as_ptr().cast::<libc::c_void>(),
             payload.len(),
             0,
         )
     };
-    if sent != payload.len() as isize {
+    if sent != payload.len().cast_signed() {
         log::warn!("fuse host verbose notify failed sent={sent}");
     }
 }
@@ -152,7 +153,7 @@ fn send_policy_config(
     if ack_budget_ms <= 0 {
         return false;
     }
-    let deadline = Instant::now() + Duration::from_millis(ack_budget_ms as u64);
+    let deadline = Instant::now() + Duration::from_millis(ack_budget_ms.cast_unsigned());
     let Ok((receiver, reply)) = UnixDatagram::pair() else {
         return false;
     };
@@ -212,7 +213,7 @@ pub fn register_daemon_namespace_passthrough() -> bool {
     if fd < 0 {
         return false;
     }
-    let daemon_pid = std::process::id() as i32;
+    let daemon_pid = std::process::id().cast_signed();
     let Some(start_ticks) = crate::platform::process_start_time_ticks(daemon_pid) else {
         log::warn!(
             "daemon namespace passthrough start ticks unavailable pid={}",
@@ -230,7 +231,7 @@ pub fn register_daemon_namespace_passthrough() -> bool {
         app_data_dir: String::new(),
         // 直通会话：重定向根就是存储根本身，策略侧不做任何重定向、不创建目录。
         redirect_target: storage_root.clone(),
-        mount_root: Some(storage_root.clone()),
+        mount_root: Some(storage_root),
         real_root_override: None,
         is_file_monitor_enabled: false,
         allowed_real_paths: Vec::new(),
@@ -315,7 +316,7 @@ pub(crate) fn spawn_host_control_loop(
                             );
                         }
                         let installed = size > 0 && (namespace_only ||
-                            crate::fuse_host::record_registered_policy(uid as u32, content_fp));
+                            crate::fuse_host::record_registered_policy(uid.cast_unsigned(), content_fp));
                         let ack = policy_ack(uid, namespace_only, content_fp, installed);
                         let reply = UnixDatagram::from(reply);
                         if reply.send(&ack).ok() != Some(ack.len()) {

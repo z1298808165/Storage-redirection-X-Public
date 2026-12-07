@@ -1,8 +1,9 @@
 use super::{context, stats::InterceptHub};
 use crate::platform::proc_identity::RequestIdentity;
 use crate::redirect::policy;
-use libc::{RTLD_LOCAL, RTLD_NOW, c_char, c_void, dlopen, dlsym, getpid, getuid};
+use libc::{RTLD_LOCAL, RTLD_NOW, c_char, c_void, dlopen, dlsym, getpid};
 use std::ffi::CString;
+use std::os::unix::process::uid;
 use std::sync::OnceLock;
 
 const BINDER_SAVED_CALLER_HARD_LIMIT_MS: i64 = 30_000;
@@ -115,7 +116,7 @@ pub fn enter_java_caller_scope(
         current.unwrap_or_else(|| RequestIdentity::unresolved(uid, pid))
     };
     if captured.is_none() && !identity.is_terminal() && !package.is_empty() {
-        identity.package = package.to_owned();
+        package.clone_into(&mut identity.package);
     }
     let package = identity.package.clone();
     if !identity.is_terminal() {
@@ -147,7 +148,7 @@ fn resolve_caller_uid_by_binder() -> i32 {
         .get()
         .and_then(CallerBinderSymbols::calling_uid)
         .unwrap_or(-1);
-    let self_uid = unsafe { getuid() } as i32;
+    let self_uid = uid().cast_signed();
     if caller_uid == self_uid {
         return -1;
     }

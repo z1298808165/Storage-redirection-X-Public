@@ -30,14 +30,10 @@ pub struct MountInfoEntry<'a> {
 pub fn parse_entry(line: &str) -> Option<MountInfoEntry<'_>> {
     let separator = line.find(" - ")?;
     let mut before_fields = line[..separator].split_whitespace();
-    let mount_id = before_fields.next()?.parse::<u64>().ok()?;
-    let parent_mount_id = before_fields.next()?.parse::<u64>().ok()?;
-    let dev = before_fields.next()?;
-    let root = before_fields.next()?;
-    let target = before_fields.next()?;
-    let mut after_fields = line[separator + 3..].split_whitespace();
-    let fs_type = after_fields.next()?;
-    let source = after_fields.next()?;
+    let [mount_id, parent_mount_id, dev, root, target] = before_fields.next_chunk().ok()?;
+    let mount_id = mount_id.parse().ok()?;
+    let parent_mount_id = parent_mount_id.parse().ok()?;
+    let [fs_type, source] = line[separator + 3..].split_whitespace().next_chunk().ok()?;
     Some(MountInfoEntry {
         mount_id,
         parent_mount_id,
@@ -168,5 +164,5 @@ pub fn unescape_field(value: &str) -> String {
         out.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8_lossy_owned(out)
 }

@@ -762,9 +762,10 @@ fn append_unique(list: &mut Vec<String>, value: String) {
 /// 内容一致所以不会立刻出错，但白白多占一层，并让「同挂载点取栈顶」的判定出现并列项。
 /// 这里用真实路径去重，保证同一真实目标在一轮别名绑定里只挂一次。
 pub(super) fn bind_target_key(target: &str) -> String {
-    std::fs::canonicalize(target)
-        .map(|path| path.to_string_lossy().to_string())
-        .unwrap_or_else(|_| target.to_string())
+    std::fs::canonicalize(target).map_or_else(
+        |_| target.to_string(),
+        |path| path.to_string_lossy().to_string(),
+    )
 }
 
 fn should_skip_self_shadowing_alias(source: &str, target: &str) -> bool {

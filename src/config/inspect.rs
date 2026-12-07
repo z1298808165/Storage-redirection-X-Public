@@ -174,9 +174,7 @@ impl SettingsHub {
             enabled_in_memory: memory_flags.is_some(),
             has_raw_config: raw_flags.has_config,
             enabled_in_raw: raw_flags.is_enabled,
-            is_mapping_mode_only: memory_flags
-                .map(|profile| profile.is_mapping_mode_only)
-                .unwrap_or(false)
+            is_mapping_mode_only: memory_flags.is_some_and(|profile| profile.is_mapping_mode_only)
                 || raw_flags.is_mapping_mode_only,
         }
     }

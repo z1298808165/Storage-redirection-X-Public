@@ -89,7 +89,7 @@ impl PrivateLogSocket {
         }
         addr.sun_path[0] = 0;
         for (index, byte) in PRIVATE_LOG_SOCKET_NAME.iter().enumerate() {
-            addr.sun_path[index + 1] = *byte as _;
+            addr.sun_path[index + 1] = libc::c_char::from_ne_bytes([*byte]);
         }
 
         Some(Self {
@@ -110,10 +110,10 @@ impl PrivateLogSocket {
         unsafe {
             sendto(
                 self.fd,
-                packet.as_ptr() as *const c_void,
+                packet.as_ptr().cast::<c_void>(),
                 packet.len(),
                 0,
-                &self.addr as *const _ as *const sockaddr,
+                (&raw const self.addr).cast::<sockaddr>(),
                 self.addr_len,
             ) >= 0
         }
@@ -179,9 +179,7 @@ pub fn write_log(level: Level, tag: &str, message: &str) {
         return;
     }
 
-    let private_sent = private_log_socket()
-        .map(|socket| socket.send(level, tag, message))
-        .unwrap_or(false);
+    let private_sent = private_log_socket().is_some_and(|socket| socket.send(level, tag, message));
     // zygote 域内连不上 daemon 的私有通道（SELinux 拒绝），pre 阶段的结论因此只能
     // 落在 logcat；而 logcat 缓冲在开机后几十秒就会被滚掉——恰好是 MediaProvider、
     // 代写者与共享组进程 specialize 的时段，也就是最需要复盘的那一段。这里按行暂存，
@@ -204,16 +202,14 @@ pub fn send_control_command(command: &str) -> bool {
     if command.is_empty() {
         return false;
     }
-    private_log_socket()
-        .map(|socket| socket.send(Level::Info, "Control", command))
-        .unwrap_or(false)
+    private_log_socket().is_some_and(|socket| socket.send(Level::Info, "Control", command))
 }
 
 pub fn write_mount_prep_record(package_name: &str, path: &str, backend_path: &str) {
     if package_name.is_empty() || path.is_empty() {
         return;
     }
-    let timestamp = build_file_monitor_timestamp();
+    let timestamp = monitor_timestamp();
     if timestamp.is_empty() {
         return;
     }
@@ -231,34 +227,37 @@ pub fn write_mount_prep_record(package_name: &str, path: &str, backend_path: &st
     write_log(Level::Info, FILE_MONITOR_LOG_TAG, &line);
 }
 
-fn build_file_monitor_timestamp() -> String {
+pub(crate) fn monitor_timestamp() -> String {
+    local_timestamp(c"%Y-%m-%d %H:%M:%S").unwrap_or_default()
+}
+
+pub(crate) fn local_timestamp(format: &std::ffi::CStr) -> Option<String> {
     let mut now: libc::time_t = 0;
-    // SAFETY: libc::time 仅写入由本函数独占的有效 time_t 指针。
-    unsafe { libc::time(&mut now as *mut _) };
+    // SAFETY: time 仅向当前栈帧中独占的 time_t 写回时间值。
+    unsafe { libc::time(&raw mut now) };
 
     // SAFETY: libc::tm 是可按字节置零的 C 时间结构，后续由 localtime_r 完整填充。
     let mut tm_value: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: localtime_r 接收有效时间值和本地可写结构，返回指针仅用于空指针判断。
-    let tm_ptr = unsafe { libc::localtime_r(&now as *const _, &mut tm_value as *mut _) };
+    // SAFETY: 输入 time_t 与输出 tm 是两个独立的栈变量，均存活至 localtime_r 返回。
+    let tm_ptr = unsafe { libc::localtime_r(&raw const now, &raw mut tm_value) };
     if tm_ptr.is_null() {
-        return String::new();
+        return None;
     }
 
     let mut buffer = [0u8; 32];
-    let format = b"%Y-%m-%d %H:%M:%S\0";
     // SAFETY: strftime 使用有效格式、可写缓冲区及已初始化的 tm 结构，并受缓冲区长度约束。
     let written = unsafe {
         libc::strftime(
-            buffer.as_mut_ptr() as *mut _,
+            buffer.as_mut_ptr().cast(),
             buffer.len(),
-            format.as_ptr() as *const _,
-            &tm_value as *const _,
+            format.as_ptr(),
+            &raw const tm_value,
         )
     };
     if written == 0 {
-        return String::new();
+        return None;
     }
-    String::from_utf8_lossy(&buffer[..written]).to_string()
+    Some(String::from_utf8_lossy(&buffer[..written]).into_owned())
 }
 
 fn is_record_enabled(metadata: &Metadata) -> bool {
@@ -297,8 +296,7 @@ pub fn prepare_for_fork() {
 
 fn is_zygote_selinux_context() -> bool {
     std::fs::read_to_string("/proc/self/attr/current")
-        .map(|context| context.contains("zygote"))
-        .unwrap_or(false)
+        .is_ok_and(|context| context.contains("zygote"))
 }
 
 /// zygote 阶段暂存的关键日志上限。这只是"开机那几十秒"的结论，正常远小于此；

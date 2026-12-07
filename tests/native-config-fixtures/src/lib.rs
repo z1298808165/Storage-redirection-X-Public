@@ -1,3 +1,4 @@
+#![feature(iter_next_chunk, unix_process_user_group_ids)]
 #![allow(dead_code)]
 
 #[cfg(unix)]

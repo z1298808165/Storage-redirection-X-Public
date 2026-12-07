@@ -93,7 +93,10 @@ pub fn remember_cross_thread_caller(identity: &RequestIdentity) {
         }
         if !caller.identity.is_terminal() && !identity.shared_user_id.is_empty() {
             if caller.identity.shared_user_id.is_empty() {
-                caller.identity.shared_user_id = identity.shared_user_id.clone();
+                caller
+                    .identity
+                    .shared_user_id
+                    .clone_from(&identity.shared_user_id);
             } else if caller.identity.shared_user_id != identity.shared_user_id {
                 caller.identity.shared_user_id.clear();
                 caller.shared_user_ambiguous = true;
@@ -149,8 +152,8 @@ fn record_caller_evidence() -> (i32, Option<CrossThreadCaller>) {
     if let Some(caller) = cross_thread_caller(direct, pid) {
         return (direct, Some(caller));
     }
-    // SAFETY: getuid 无参数，只读取进程的真实 UID。
-    if direct != unsafe { libc::getuid() as i32 } {
+
+    if direct != std::os::unix::process::uid().cast_signed() {
         return (direct, None);
     }
     let fuse_age = get_fuse_caller_uid_age_ms();
@@ -225,7 +228,7 @@ pub struct ReentryGuard;
 
 impl ReentryGuard {
     pub fn enter() -> Self {
-        REENTRY_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        REENTRY_DEPTH.update(|depth| depth + 1);
         ReentryGuard
     }
 
@@ -248,7 +251,7 @@ impl Drop for ReentryGuard {
 pub struct ExplicitCallerDecisionGuard;
 
 pub fn enter_explicit_caller_decision() -> ExplicitCallerDecisionGuard {
-    EXPLICIT_CALLER_DECISION_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    EXPLICIT_CALLER_DECISION_DEPTH.update(|depth| depth.saturating_add(1));
     ExplicitCallerDecisionGuard
 }
 
@@ -270,7 +273,7 @@ pub fn is_explicit_caller_decision_active() -> bool {
 pub struct PathOwnerInferenceGuard;
 
 pub fn enter_path_owner_inference_disabled() -> PathOwnerInferenceGuard {
-    PATH_OWNER_INFERENCE_DISABLED_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    PATH_OWNER_INFERENCE_DISABLED_DEPTH.update(|depth| depth.saturating_add(1));
     PathOwnerInferenceGuard
 }
 
@@ -407,8 +410,8 @@ fn fsuid_from_proc_status() -> i32 {
         return -1;
     }
     let mut buf = [0u8; READ_BUF_LEN];
-    // SAFETY: fd 为刚打开的合法描述符，buf 容量充足，单次读不满整个文件。
-    let read_n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, READ_BUF_LEN) };
+    // SAFETY: buf 是本栈帧内 READ_BUF_LEN 字节的数组，传入 read 的长度等于数组容量。
+    let read_n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), READ_BUF_LEN) };
     // SAFETY: fd 为本函数打开的合法描述符，仅关闭一次。
     unsafe {
         libc::close(fd);
@@ -419,7 +422,7 @@ fn fsuid_from_proc_status() -> i32 {
         }
         return -1;
     }
-    let text = &buf[..(read_n as usize).min(READ_BUF_LEN)];
+    let text = &buf[..read_n.cast_unsigned().min(READ_BUF_LEN)];
     for line in text.split(|b| *b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"Uid:") {
             // Uid: real effective saved fs —— fsuid 为第 4 列；status 用制表符
@@ -614,7 +617,7 @@ pub fn push_current_caller_scope_with_shared_user(
     set_binder_identity_cleared(false);
     BINDER_IDENTITY_STACK.with(|stack| stack.borrow_mut().clear());
     set_current_caller_from_external_signal(package_name, uid);
-    CALLER_SHARED_USER_ID.with(|name| *name.borrow_mut() = shared_user_id.to_owned());
+    CALLER_SHARED_USER_ID.with(|name| shared_user_id.clone_into(&mut name.borrow_mut()));
     CALLER_FROM_MAPPING_REQUEST_OWNER.with(|cell| cell.set(false));
 }
 
@@ -757,7 +760,7 @@ pub fn clear_binder_saved_caller_uid() {
 }
 
 pub fn enter_provider_passthrough() {
-    PROVIDER_PASSTHROUGH_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    PROVIDER_PASSTHROUGH_DEPTH.update(|depth| depth.saturating_add(1));
 }
 
 pub fn exit_provider_passthrough() {
@@ -782,13 +785,11 @@ pub fn is_provider_passthrough_active() -> bool {
 }
 
 pub fn enter_provider_virtual_scope() {
-    PROVIDER_VIRTUAL_SCOPE_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    PROVIDER_VIRTUAL_SCOPE_DEPTH.update(|depth| depth.saturating_add(1));
 }
 
 pub fn exit_provider_virtual_scope() {
-    PROVIDER_VIRTUAL_SCOPE_DEPTH.with(|depth| {
-        depth.set(depth.get().saturating_sub(1));
-    });
+    PROVIDER_VIRTUAL_SCOPE_DEPTH.update(|depth| depth.saturating_sub(1));
     clear_provider_virtual_dirs_if_idle();
 }
 

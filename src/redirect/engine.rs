@@ -134,7 +134,7 @@ fn reload_router_config_if_changed(package_name: &str) -> bool {
 /// （全部写操作回到直通判定）。供决策路径的节流轮询与 hook 配置监视线程共用。
 pub(crate) fn reconfigure_router_from_settings(package_name: &str) -> bool {
     // SAFETY: getuid 无失败路径，返回值即当前真实 uid。
-    let uid = unsafe { libc::getuid() as i32 };
+    let uid = std::os::unix::process::uid().cast_signed();
     let user_id = platform::user_id_from_uid(uid);
     let config = SettingsHub::instance();
     let Some(resolved) = config.get_resolved_user_profile_snapshot(package_name, uid) else {
@@ -393,7 +393,7 @@ fn process_redirect_path_inner(
     is_dir_create_operation: bool,
 ) -> RedirectDecision {
     let perf_started_ms = paths::monotonic_ms();
-    let self_uid = unsafe { libc::getuid() as i32 };
+    let self_uid = std::os::unix::process::uid().cast_signed();
     let package_name = hub.get_package_name();
     let is_shared_uid = redirect_policy::is_shared_uid_process(self_uid);
     let is_system_writer_process =
@@ -747,7 +747,9 @@ pub fn record_redirect_hit(hub: &InterceptHub, op_name: &str, from_path: &str, t
 }
 
 fn reload_writer_config_by_fingerprint(reload_started_ms: i64) -> i64 {
-    let last_ms = WRITER_LAST_CONFIG_RELOAD_CHECK_MS.load(Ordering::Relaxed) as i64;
+    let last_ms = WRITER_LAST_CONFIG_RELOAD_CHECK_MS
+        .load(Ordering::Relaxed)
+        .cast_signed();
     // 与 `hook::reload` 共用同一套节流判断：事件通道在线时该判据是「永不复查」，
     // 否则两条独立的 1 秒指纹（各自一次 readdir + 几十次 stat）会同时跑。
     if reload_started_ms.saturating_sub(last_ms) < crate::hook::fallback_reload_interval_ms() {
@@ -755,8 +757,8 @@ fn reload_writer_config_by_fingerprint(reload_started_ms: i64) -> i64 {
     }
     if WRITER_LAST_CONFIG_RELOAD_CHECK_MS
         .compare_exchange(
-            last_ms as u64,
-            reload_started_ms as u64,
+            last_ms.cast_unsigned(),
+            reload_started_ms.cast_unsigned(),
             Ordering::Relaxed,
             Ordering::Relaxed,
         )

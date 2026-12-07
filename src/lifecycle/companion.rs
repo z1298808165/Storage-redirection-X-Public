@@ -65,14 +65,12 @@ fn handle_fchown_request(client_fd: c_int, caller: &libc::ucred) {
     }
     let uid = i32::from_ne_bytes(uid_buffer);
     let authorized = caller.uid == 0
-        || i32::try_from(caller.uid).ok().is_some_and(|uid| {
-            crate::platform::packages::packages_for_uid(uid)
-                .ok()
-                .is_some_and(|packages| {
-                    packages
-                        .iter()
-                        .any(|package| crate::redirect::policy::is_system_writer_package(package))
-                })
+        || i32::try_from(caller.uid).is_ok_and(|uid| {
+            crate::platform::packages::packages_for_uid(uid).is_ok_and(|packages| {
+                packages
+                    .iter()
+                    .any(|package| crate::redirect::policy::is_system_writer_package(package))
+            })
         });
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: stat 指向可写结构，file 在请求处理期间保持打开。
@@ -105,8 +103,8 @@ fn handle_fchown_request(client_fd: c_int, caller: &libc::ucred) {
         write_status(client_fd, 0);
         return;
     }
-    // SAFETY: file 独占接收到的 FD，所有返回路径均由 OwnedFd 关闭。
-    let result = unsafe { libc::fchown(file.as_raw_fd(), uid as u32, u32::MAX) };
+    // SAFETY: file 在调用期间持有该描述符，gid_t 的全一位值要求内核保留原来的组。
+    let result = unsafe { libc::fchown(file.as_raw_fd(), uid.cast_unsigned(), u32::MAX) };
     if result == 0 {
         log::info!("companion fchown ok uid={}", uid);
     } else {
@@ -116,7 +114,7 @@ fn handle_fchown_request(client_fd: c_int, caller: &libc::ucred) {
             crate::platform::errno::last()
         );
     }
-    write_status(client_fd, if result == 0 { 1 } else { 0 });
+    write_status(client_fd, i32::from(result == 0));
 }
 
 /// 软重启（zygote/system_server 级）不重跑模块的 service.sh：daemon 死后
@@ -214,11 +212,7 @@ fn reap_orphan_fuse_children() {
             return;
         };
         for entry in entries.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|value| value.parse::<i32>().ok())
-            else {
+            let Some(pid) = i32::from_ascii_bytes(entry.file_name().as_encoded_bytes()).ok() else {
                 continue;
             };
             if pid <= 1 || daemon_comm_matches(pid) {
@@ -247,21 +241,16 @@ fn daemon_comm_matches(pid: i32) -> bool {
     }
     // kill -0 等价的存活检查：/proc/<pid> 存在即可，comm 内容再校验。
     let comm_path = format!("/proc/{pid}/comm");
-    fs::read_to_string(comm_path)
-        .map(|comm| comm.trim() == "srx_daemon")
-        .unwrap_or(false)
+    fs::read_to_string(comm_path).is_ok_and(|comm| comm.trim() == "srx_daemon")
 }
 
 fn handle_mount_request(client_fd: c_int, caller: &libc::ucred) {
-    let payload_len = match read_payload_length(client_fd) {
-        Some(len) => len,
-        None => {
-            // 连请求都没读完就回执：对端已经半途放弃，写不进去也无妨，但协议纪律是
-            // 「每一条分支都给结论」，漏掉这条会让应用侧的失败永远无法定位。
-            log::error!("payload length read failed");
-            write_status(client_fd, 0);
-            return;
-        }
+    let Some(payload_len) = read_payload_length(client_fd) else {
+        // 连请求都没读完就回执：对端已经半途放弃，写不进去也无妨，但协议纪律是
+        // 「每一条分支都给结论」，漏掉这条会让应用侧的失败永远无法定位。
+        log::error!("payload length read failed");
+        write_status(client_fd, 0);
+        return;
     };
 
     if payload_len == 0 || payload_len > MAX_PAYLOAD_BYTES {
@@ -271,13 +260,10 @@ fn handle_mount_request(client_fd: c_int, caller: &libc::ucred) {
     }
     log::debug!("payload len={}", payload_len);
 
-    let payload = match read_payload_data(client_fd, payload_len) {
-        Some(data) => data,
-        None => {
-            log::error!("payload read failed");
-            write_status(client_fd, 0);
-            return;
-        }
+    let Some(payload) = read_payload_data(client_fd, payload_len) else {
+        log::error!("payload read failed");
+        write_status(client_fd, 0);
+        return;
     };
 
     let request = match parse_companion_mount_request(&payload) {
@@ -289,7 +275,7 @@ fn handle_mount_request(client_fd: c_int, caller: &libc::ucred) {
         }
     };
 
-    if caller.uid != 0 && caller.pid == request.pid && caller.uid == request.uid as u32 {
+    if caller.uid != 0 && caller.pid == request.pid && caller.uid == request.uid.cast_unsigned() {
         // post-specialize 的延后请求来自应用 UID，路径规则必须从 root 配置重新生成。
         let ok = super::hyos::apply_for_caller(&request.package_name, "zygisk", caller, None);
         write_status(client_fd, i32::from(ok));
@@ -314,11 +300,7 @@ fn handle_mount_request(client_fd: c_int, caller: &libc::ucred) {
 
     log_mount_request(&request);
 
-    let status = if execute_companion_mount_request(&request) {
-        1
-    } else {
-        0
-    };
+    let status = i32::from(execute_companion_mount_request(&request));
     // 结论仍按协议写回（4 字节状态），但对 `'M'` 请求它已经是**尽力而为**：应用侧发完即关，
     // 那条连接在应用进程里不存在了（为什么必须这样，见 `mount_request` 模块头注释——SELinux
     // 域迁移让应用侧永远读不到）。因此 `EPIPE` 是常态而非故障，只记 debug；应用侧的结论改用
@@ -358,13 +340,13 @@ fn read_payload_data(client_fd: c_int, payload_len: u32) -> Option<String> {
         log::warn!("read payload failed fd={} len={}", client_fd, payload_len);
         return None;
     }
-    match String::from_utf8(buffer) {
-        Ok(text) => Some(text),
-        Err(_) => {
+    String::from_utf8(buffer).map_or_else(
+        |_| {
             log::warn!("payload not utf8 fd={} len={}", client_fd, payload_len);
             None
-        }
-    }
+        },
+        Some,
+    )
 }
 
 /// 给一次 companion 连接写 4 字节结论。

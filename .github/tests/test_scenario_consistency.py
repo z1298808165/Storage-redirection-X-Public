@@ -472,7 +472,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn("config.app_pid = 0", fuse_config)
         self.assertIn("config.app_start_time_ticks = None", fuse_config)
         self.assertIn("request.policy_fingerprint", companion)
-        self.assertIn("view.policy_fingerprints.get(&(request.uid as u32))", companion)
+        self.assertIn("view.policy_fingerprints.get(&request.uid.cast_unsigned())", companion)
         self.assertIn(
             "wait_for_host_session_view(request.uid, request.policy_fingerprint)", companion
         )
@@ -482,7 +482,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn("view.child_pid != pid", record)
         self.assertIn("view.policy_fingerprints.insert(uid, policy_fingerprint)", record)
         self.assertIn("publish_host_snapshot(&view)", record)
-        self.assertIn("crate::fuse_host::record_registered_policy(uid as u32, content_fp)", host_control)
+        self.assertIn("crate::fuse_host::record_registered_policy(uid.cast_unsigned(), content_fp)", host_control)
         self.assertIn("request_policy_fingerprint(&request)", read("src/daemon.rs"))
 
     def test_mapping_only_storage_root_is_real_only_without_mapping_rules(self) -> None:
@@ -1901,7 +1901,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn("request.policy_fingerprint,", pre_register)
         self.assertIn("HOST_POLICY_ACK_BUDGET_MAX_MS", pre_register)
         self.assertIn("request.policy_fingerprint", pre_register)
-        self.assertIn("view.policy_fingerprints.get(&(request.uid as u32))", pre_register)
+        self.assertIn("view.policy_fingerprints.get(&request.uid.cast_unsigned())", pre_register)
         collapse = section(
             daemon_src, "fn scoped_fuse_mount_roots(", "fn try_bind_to_fuse_host("
         )
@@ -2800,7 +2800,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn('control_request="reconcile-app:$request_id:$target_packages"', srxctl)
         self.assertIn('"$daemon_bin" control "$control_request"', srxctl)
         self.assertIn('config.reload_force()', daemon)
-        self.assertIn('Some(request) => request.packages.as_deref()', daemon)
+        self.assertRegex(daemon, r'control_reconcile\s*\.as_ref\(\)\s*\.map_or\(changed_packages\.as_deref\(\),\s*\|request\|\s*\{?\s*request\.packages\.as_deref\(\)')
         self.assertIn('reconcileRunningApps(setOf(app.packageName))', view_model)
         self.assertIn('reconcileRunningApps(targets)', view_model)
         self.assertIn('reconcileRunningApps(setOf(packageName))', view_model)

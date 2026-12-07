@@ -1,3 +1,4 @@
+#![feature(iter_next_chunk)]
 // 守护进程挂载健康判据 harness 模板（由 Python 注入真实函数后 rustc 独立编译运行）。
 //
 // 与 mount_identity_syntax.rs 同思路：抽出真实 fn 注入模板，编译并执行源码里的真实实现，

@@ -18,15 +18,15 @@ pub fn resolve_dirfd_path(dirfd: i32) -> String {
     let len = unsafe {
         readlink(
             c_path.as_ptr(),
-            buffer.as_mut_ptr() as *mut _,
+            buffer.as_mut_ptr().cast(),
             buffer.len() - 1,
         )
     };
     if len <= 0 {
         return "<unresolved>".to_string();
     }
-    buffer[len as usize] = 0;
-    String::from_utf8_lossy(&buffer[..len as usize]).to_string()
+    buffer[len.cast_unsigned()] = 0;
+    String::from_utf8_lossy(&buffer[..len.cast_unsigned()]).to_string()
 }
 
 pub fn resolve_current_working_directory() -> String {
@@ -38,15 +38,15 @@ pub fn resolve_current_working_directory() -> String {
     let len = unsafe {
         readlink(
             c_path.as_ptr(),
-            buffer.as_mut_ptr() as *mut _,
+            buffer.as_mut_ptr().cast(),
             buffer.len() - 1,
         )
     };
     if len <= 0 {
         return String::new();
     }
-    buffer[len as usize] = 0;
-    String::from_utf8_lossy(&buffer[..len as usize]).to_string()
+    buffer[len.cast_unsigned()] = 0;
+    String::from_utf8_lossy(&buffer[..len.cast_unsigned()]).to_string()
 }
 
 /// 把路径折叠为“决策用绝对形态”：先按内核语义折叠 `.` / `..` 与重复斜杠，
@@ -219,8 +219,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or_default()
+                .map_or_default(|value| value.as_nanos())
         ));
         test_require!(std::fs::create_dir_all(base.join("a")), "create a");
         test_require!(std::fs::create_dir_all(base.join("b")), "create b");

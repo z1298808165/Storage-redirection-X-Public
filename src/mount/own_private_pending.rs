@@ -38,7 +38,7 @@ fn wake_daemon() {
         unsafe {
             libc::write(
                 fd,
-                &value as *const u64 as *const libc::c_void,
+                (&raw const value).cast::<libc::c_void>(),
                 std::mem::size_of::<u64>(),
             );
         }
@@ -99,8 +99,9 @@ pub fn next_due_delay_ms() -> Option<i64> {
                 .ok()
                 .and_then(|metadata| metadata.modified().ok())
                 .and_then(|modified| modified.elapsed().ok())
-                .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-                .unwrap_or(0);
+                .map_or(0, |elapsed| {
+                    elapsed.as_millis().min(i64::MAX as u128) as i64
+                });
             backoff_ms(rounds).saturating_sub(age_ms).max(0)
         })
         .min()
@@ -196,8 +197,9 @@ pub fn take_due_packages() -> Vec<String> {
             .ok()
             .and_then(|metadata| metadata.modified().ok())
             .and_then(|modified| modified.elapsed().ok())
-            .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-            .unwrap_or(0);
+            .map_or(0, |elapsed| {
+                elapsed.as_millis().min(i64::MAX as u128) as i64
+            });
         if age_ms < backoff_ms(rounds) {
             continue;
         }

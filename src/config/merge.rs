@@ -54,10 +54,10 @@ fn is_specific_storage_owner_hint(user_id: i32, path: &str) -> bool {
     // DCIM/Camera、Pictures/Screenshots 这类目录由系统为所有应用代写，任何应用
     // 都会往这里保存，若据此认定归属，只要某一个应用配置了以它们为源的映射，
     // 所有应用往该目录的保存都会被认领给这个应用。
-    match segments.next() {
-        Some(second_segment) => !is_public_media_collection_child(second_segment),
-        None => !is_public_storage_collection_root(first_segment),
-    }
+    segments.next().map_or_else(
+        || !is_public_storage_collection_root(first_segment),
+        |second_segment| !is_public_media_collection_child(second_segment),
+    )
 }
 
 // AOSP 约定的公共媒体子目录：相机与截图目录属于公共区域，
@@ -397,9 +397,7 @@ fn resolve_package_by_path_in_apps(
     if matched_packages.len() == 1 {
         return matched_packages.remove(0);
     }
-    prefer_download_provider_match(&matched_packages)
-        .map(str::to_string)
-        .unwrap_or_default()
+    prefer_download_provider_match(&matched_packages).map_or_default(str::to_string)
 }
 
 fn should_match_mapping_target_for_mode(

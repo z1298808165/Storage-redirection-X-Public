@@ -37,7 +37,8 @@ pub(super) fn close_fd(fd: i32) {
 }
 
 pub(super) fn read_into(fd: i32, buffer: &mut [u8]) -> isize {
-    unsafe { read(fd, buffer.as_mut_ptr() as *mut c_void, buffer.len()) }
+    // SAFETY: buffer 的独占切片提供可写指针，read 的上限等于该切片的字节数。
+    unsafe { read(fd, buffer.as_mut_ptr().cast::<c_void>(), buffer.len()) }
 }
 
 /// `inotify_add_watch` 失败原因。

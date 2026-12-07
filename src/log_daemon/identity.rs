@@ -91,14 +91,14 @@ pub(super) fn monitor_sender_is_trusted(message: &str, sender: Option<(u32, i32)
     // SAF 保存记录：发送方是文件选择器、caller 是它上报的发起应用，两者必然
     // 不同进程；label 来自选择器的 launchedFromUid，比发送方身份更可信。
     if monitor_field(message, "identify_method") == Some("saf_provider")
-        && crate::platform::proc_identity::read_proc_identity_for_request(pid, uid as i32)
+        && crate::platform::proc_identity::read_proc_identity_for_request(pid, uid.cast_signed())
             .is_some_and(|identity| {
                 crate::redirect::policy::is_saf_picker_package(&identity.package)
             })
     {
         return true;
     }
-    crate::platform::proc_identity::read_proc_identity_for_request(pid, uid as i32)
+    crate::platform::proc_identity::read_proc_identity_for_request(pid, uid.cast_signed())
         .is_some_and(|identity| identity.is_system_writer())
 }
 

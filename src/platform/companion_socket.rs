@@ -17,21 +17,21 @@ pub fn configure(fd: RawFd, timeout_seconds: i64) -> bool {
             fd,
             libc::SOL_SOCKET,
             libc::SO_PASSCRED,
-            &enabled as *const _ as _,
+            (&raw const enabled).cast(),
             size_of_val(&enabled) as _,
         ) == 0
             && libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_RCVTIMEO,
-                &timeout as *const _ as _,
+                (&raw const timeout).cast(),
                 size_of_val(&timeout) as _,
             ) == 0
             && libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_SNDTIMEO,
-                &timeout as *const _ as _,
+                (&raw const timeout).cast(),
                 size_of_val(&timeout) as _,
             ) == 0
     }
@@ -53,25 +53,25 @@ fn send_with_flags(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>, flags: i
     }
     let mut control = [0usize; CONTROL_WORDS];
     let mut iov = libc::iovec {
-        iov_base: payload.as_ptr() as _,
+        iov_base: payload.as_ptr().cast_mut().cast(),
         iov_len: payload.len(),
     };
     // SAFETY: msghdr 全零有效，所有指针仅在 sendmsg 期间借用。
     unsafe {
         let credentials = libc::ucred {
             pid: libc::getpid(),
-            uid: libc::geteuid(),
-            gid: libc::getegid(),
+            uid: std::os::unix::process::effective_uid(),
+            gid: std::os::unix::process::effective_gid(),
         };
         let mut msg: libc::msghdr = mem::zeroed();
-        msg.msg_iov = &mut iov;
+        msg.msg_iov = &raw mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr() as _;
+        msg.msg_control = control.as_mut_ptr().cast();
         msg.msg_controllen = libc::CMSG_SPACE(size_of::<libc::ucred>() as _) as _;
         if passed_fd.is_some() {
             msg.msg_controllen += libc::CMSG_SPACE(size_of::<RawFd>() as _) as usize;
         }
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_CREDENTIALS;
         (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::ucred>() as _) as _;
@@ -79,7 +79,7 @@ fn send_with_flags(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>, flags: i
             .cast::<libc::ucred>()
             .write_unaligned(credentials);
         if let Some(passed_fd) = passed_fd {
-            let rights = libc::CMSG_NXTHDR(&msg, cmsg);
+            let rights = libc::CMSG_NXTHDR(&raw const msg, cmsg);
             (*rights).cmsg_level = libc::SOL_SOCKET;
             (*rights).cmsg_type = libc::SCM_RIGHTS;
             (*rights).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as _) as _;
@@ -88,14 +88,14 @@ fn send_with_flags(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>, flags: i
                 .write_unaligned(passed_fd);
         }
         loop {
-            let sent = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL | flags);
+            let sent = libc::sendmsg(fd, &raw const msg, libc::MSG_NOSIGNAL | flags);
             if sent < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             if sent <= 0 {
                 return false;
             }
-            let mut offset = sent as usize;
+            let mut offset = sent.cast_unsigned();
             // 流式 socket 可能短写；凭据与 FD 已随首段转交，不得在续写时重复发送 FD。
             while offset < payload.len() {
                 let sent = libc::send(
@@ -110,7 +110,7 @@ fn send_with_flags(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>, flags: i
                 if sent <= 0 {
                     return false;
                 }
-                offset += sent as usize;
+                offset += sent.cast_unsigned();
             }
             return true;
         }
@@ -121,20 +121,20 @@ fn send_with_flags(fd: RawFd, payload: &[u8], passed_fd: Option<RawFd>, flags: i
 pub fn receive(fd: RawFd, payload: &mut [u8]) -> io::Result<(usize, libc::ucred, Option<OwnedFd>)> {
     let mut control = [0usize; CONTROL_WORDS];
     let mut iov = libc::iovec {
-        iov_base: payload.as_mut_ptr() as _,
+        iov_base: payload.as_mut_ptr().cast(),
         iov_len: payload.len(),
     };
     // SAFETY: 缓冲按 cmsghdr 对齐，内核只写入给定容量；FD 的所有权由 recvmsg 转交。
     unsafe {
         let mut msg: libc::msghdr = mem::zeroed();
-        msg.msg_iov = &mut iov;
+        msg.msg_iov = &raw mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr() as _;
+        msg.msg_control = control.as_mut_ptr().cast();
         msg.msg_controllen = size_of_val(&control);
         let received = loop {
-            let result = libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC);
+            let result = libc::recvmsg(fd, &raw mut msg, libc::MSG_CMSG_CLOEXEC);
             if result >= 0 {
-                break result as usize;
+                break result.cast_unsigned();
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::Interrupted {
@@ -144,7 +144,7 @@ pub fn receive(fd: RawFd, payload: &mut [u8]) -> io::Result<(usize, libc::ucred,
         let mut credentials = None;
         let mut passed_fd = None;
         let mut invalid = msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0;
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
         while !cmsg.is_null() {
             let length = (*cmsg).cmsg_len as usize;
             let header = libc::CMSG_LEN(0) as usize;
@@ -177,7 +177,7 @@ pub fn receive(fd: RawFd, payload: &mut [u8]) -> io::Result<(usize, libc::ucred,
                     }
                 }
             }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
         }
         let credentials = credentials.filter(|cred| cred.pid > 0 && cred.uid != u32::MAX);
         if invalid || received == 0 {
@@ -186,12 +186,14 @@ pub fn receive(fd: RawFd, payload: &mut [u8]) -> io::Result<(usize, libc::ucred,
                 "invalid companion message",
             ));
         }
-        match credentials {
-            Some(credentials) => Ok((received, credentials, passed_fd)),
-            None => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing companion credentials",
-            )),
-        }
+        credentials.map_or_else(
+            || {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing companion credentials",
+                ))
+            },
+            |credentials| Ok((received, credentials, passed_fd)),
+        )
     }
 }

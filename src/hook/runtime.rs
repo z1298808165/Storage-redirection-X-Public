@@ -72,7 +72,7 @@ fn should_bypass_hook_in_fork_child(hub: &InterceptHub) -> bool {
         return false;
     }
 
-    let process_uid = unsafe { libc::getuid() as i32 };
+    let process_uid = std::os::unix::process::uid().cast_signed();
     !policy::is_shared_uid_process(process_uid)
 }
 
@@ -324,7 +324,7 @@ pub fn fix_mapped_private_alias_access(hub: &InterceptHub, path: &str, flags: i3
     let effective_package = if private_owner == package_name {
         package_name
     } else {
-        private_owner.clone()
+        private_owner
     };
     let user_id = paths::extract_user_id_from_storage_path(path);
     if user_id < 0 {
@@ -605,15 +605,15 @@ fn chown_private_path_if_needed(
     // owner 已经是应用 UID 时，gid 可能是 ext_data_rw（1078）或 media_rw
     //（1023），两者都属于系统管理的原生私有目录语义，不能因为 hook 偏好
     // media_rw 就覆盖已有组。
-    if st.st_uid == owner_uid as u32 {
+    if st.st_uid == owner_uid.cast_unsigned() {
         chmod_private_node_if_needed(&c_path, path, &st, owner_package, private_root);
         return;
     }
 
     // 只修复 owner，保留 MediaProvider 为该层选择的 gid。companion_fchown 同样
     // 使用 gid=-1，因此进程内成功与 root companion 回退的结果保持一致。
-    // SAFETY: c_path 由 CString 保证以 NUL 结尾；gid=u32::MAX 明确表示保留原组。
-    let ret = unsafe { libc::lchown(c_path.as_ptr(), owner_uid as u32, u32::MAX) };
+    // SAFETY: c_path 持有 NUL 结尾的路径直到调用返回，属主与组号按值传入。
+    let ret = unsafe { libc::lchown(c_path.as_ptr(), owner_uid.cast_unsigned(), u32::MAX) };
     if ret == 0 {
         chmod_private_node_if_needed(&c_path, path, &st, owner_package, private_root);
         log::debug!(
@@ -794,7 +794,7 @@ fn resolve_redirect_dir_owner() -> Option<RedirectDirOwner> {
     let mut package_name = hub.get_current_caller_package();
 
     if uid < ANDROID_APP_UID_START {
-        let self_uid = unsafe { libc::getuid() as i32 };
+        let self_uid = std::os::unix::process::uid().cast_signed();
         let self_package = hub.get_package_name();
         if self_uid >= ANDROID_APP_UID_START
             && !policy::is_system_writer_package(&self_package)
@@ -866,9 +866,10 @@ fn normalize_redirect_dir_metadata(path: &str, mode: mode_t, owner: Option<&Redi
     // 代写进程（同时在 media_rw/ext_data_rw 两个组里）两个值都能进，本就不构成
     // 功能问题，但不该由模块自己发明组值。私有树之外的分支不会走到这里
     // （`should_apply_shared_media_owner` 只认 Android/{data,media,obb}/<pkg>）。
-    // SAFETY: c_path 以 NUL 结尾并在调用期间保持有效；gid 传 `u32::MAX` 即
+    // c_path 以 NUL 结尾并在调用期间保持有效；gid 传 `u32::MAX` 即
     // `(gid_t)-1`，是 chown 的标准「不改组」语义，组保持父目录 setgid 继承的结果。
-    let ret = unsafe { libc::chown(c_path.as_ptr(), owner.uid as u32, u32::MAX) };
+    // SAFETY: c_path 持有 NUL 结尾的路径直到调用返回，属主与组号按值传入。
+    let ret = unsafe { libc::chown(c_path.as_ptr(), owner.uid.cast_unsigned(), u32::MAX) };
     if ret == 0 {
         return;
     }

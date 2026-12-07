@@ -637,7 +637,7 @@ fn read_dropped(map_fd: i32) -> u64 {
     let key: u32 = 0;
     let mut attr = [0u64; 4];
     attr[0] = map_fd as u64;
-    attr[1] = (&key as *const u32) as u64;
+    attr[1] = (&raw const key) as u64;
     attr[2] = buf.as_mut_ptr() as u64;
     // SAFETY: attr 指向本栈字段，buf 长度按 CPU 数分配，与 per-CPU 值尺寸一致。
     let rc = unsafe {
@@ -669,8 +669,7 @@ fn record_state(text: &str) {
     use std::os::unix::fs::PermissionsExt;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|value| value.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |value| value.as_secs());
     let body = format!("{text} ts={stamp}\n");
     let tmp = format!("{STATE_FILE}.tmp");
     if fs::write(&tmp, body.as_bytes()).is_ok() {
@@ -703,7 +702,7 @@ fn create_map(map_type: u32, key_size: u32, value_size: u32, max: u32, name: &[u
         libc::syscall(
             libc::SYS_bpf,
             BPF_MAP_CREATE,
-            &mut attr as *mut BpfMapCreateAttr,
+            &raw mut attr,
             std::mem::size_of::<BpfMapCreateAttr>() as u32,
         )
     };
@@ -757,19 +756,16 @@ fn attach_hook(
         remove_probe(probe_name);
         return Err(errno);
     }
-    let tracepoint_id =
-        match fs::read_to_string(tracefs_path(&format!("events/kprobes/{probe_name}/id")))
+    let Some(tracepoint_id) =
+        fs::read_to_string(tracefs_path(&format!("events/kprobes/{probe_name}/id")))
             .ok()
             .and_then(|text| text.trim().parse::<u64>().ok())
-        {
-            Some(id) => id,
-            None => {
-                log::warn!("ebpf kprobe id missing name={probe_name}");
-                // 探针已经创建成功，这里必须删掉：否则它会常驻内核、每次 syscall 空转。
-                remove_probe(probe_name);
-                return Err(libc::ENOENT);
-            }
-        };
+    else {
+        log::warn!("ebpf kprobe id missing name={probe_name}");
+        // 探针已经创建成功，这里必须删掉：否则它会常驻内核、每次 syscall 空转。
+        remove_probe(probe_name);
+        return Err(libc::ENOENT);
+    };
     let _ = fs::write(
         tracefs_path(&format!("events/kprobes/{probe_name}/enable")),
         b"1",
@@ -889,7 +885,7 @@ fn try_load(insns: &[u8], name: &str, log_level: u32, log: &mut Vec<u8>) -> Resu
         libc::syscall(
             libc::SYS_bpf,
             BPF_PROG_LOAD,
-            &mut attr as *mut BpfProgLoadAttr,
+            &raw mut attr,
             std::mem::size_of::<BpfProgLoadAttr>() as u32,
         )
     };
@@ -1059,7 +1055,7 @@ fn consume_loop(
         page,
         ring,
     };
-    let consumer_ptr = mapping.consumer as *mut u64;
+    let consumer_ptr = mapping.consumer.cast::<u64>();
     let producer_ptr = mapping.data as *const u64;
     let last_package_refresh_base = crate::platform::paths::monotonic_ms();
     let mut last_package_refresh = last_package_refresh_base;
@@ -1088,7 +1084,8 @@ fn consume_loop(
                 // data 映射的前 page 字节是 producer 位置，记录区从 page 开始。
                 // SAFETY: 指针在 ringbuf 映射内，偏移已校验。
                 let record = unsafe { (mapping.data as *const u8).add(mapping.page + offset) };
-                let header = unsafe { std::ptr::read_volatile(record as *const u32) };
+                // SAFETY: 记录区从页边界开始，每条记录按 8 字节推进，记录头满足 u32 的对齐要求。
+                let header = unsafe { std::ptr::read_volatile(record.cast::<u32>()) };
                 // 头部低 30 位是长度，最高位 BUSY、次高位 DISCARD（见内核 bpf_ringbuf_hdr）。
                 // 不处理 BUSY 会读到未写完的记录：长度是 len|0x8000_0000，既会被当成合法
                 // 事件解析（历史上打出过 srx_hostbind 这种垃圾记录），又会把 consumer 推进
@@ -1152,8 +1149,8 @@ fn consume_loop(
         // 等新事件：ringbuf fd 可 poll，有数据立即返回；超时用于周期性刷新。
         // 不能用固定节拍轮询——项目里所有常驻循环都要求事件驱动。
         if use_poll {
-            // SAFETY: pollfd 指向本栈结构，nfds 与数组长度一致。
-            let rc = unsafe { libc::poll(&mut poll_fd, 1, POLL_TIMEOUT_MS) };
+            // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+            let rc = unsafe { libc::poll(&raw mut poll_fd, 1, POLL_TIMEOUT_MS) };
             if rc < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() == Some(libc::EINTR) {
@@ -1202,25 +1199,25 @@ fn dispatch(payload: *const u8, len: usize, packages: &HashMap<u32, String>) {
     let tgid = read_u32(4);
     let uid = read_u32(8);
     let kind = read_u32(12);
-    let dfd = read_u32(16) as i32;
-    let dfd2 = read_u32(20) as i32;
+    let dfd = read_u32(16).cast_signed();
+    let dfd2 = read_u32(20).cast_signed();
     // 配对探针（mkdir/mkdirat，KRET 变体）从 syscall 返回侧带来的真实返回值；
     // 直报事件恒 0（入口处拿不到结果）。ret_verified 区分占位与真实结果。
-    let ret = read_u32(28) as i32;
+    let ret = read_u32(28).cast_signed();
     let ret_verified = matches!(kind, 6 | 9);
     let raw_path = read_str(32, PATH_MAX);
     let raw_path2 = read_str(32 + PATH_MAX, PATH_MAX);
 
     // uid 直接命中的包名；共享 uid 组映射为空串、完全未知的 uid 也是空串，
     // 两者都交给 daemon_monitor 的反查链（与 inotify 同一套），不在这里丢记录。
-    let package = match packages.get(&uid) {
-        Some(name) => name.clone(),
-        None => {
+    let package = packages.get(&uid).map_or_else(
+        || {
             // 新装应用/尚未进映射表：置位请求刷新，本次先交给反查链兜底。
             PACKAGE_REFRESH_REQUESTED.store(true, Ordering::Relaxed);
             String::new()
-        }
-    };
+        },
+        |name| name.clone(),
+    );
     // 展示路径统一成 /storage/emulated/<u>/... 形态：inotify 侧记录的就是这个形态，
     // 过滤规则（如 excluded_paths 的 "Android/data"）与展示匹配才能同判。
     let resolved = resolve_path(&raw_path, tgid, dfd);
@@ -1320,10 +1317,10 @@ fn resolve_path(raw: &str, tgid: u32, dfd: i32) -> String {
         }
         return format!("<unresolved dfd={dfd}>{raw}");
     }
-    match fs::read_link(format!("/proc/{tgid}/fd/{dfd}")) {
-        Ok(link) => normalize_join(&link.to_string_lossy(), raw),
-        Err(_) => format!("<unresolved dfd={dfd}>{raw}"),
-    }
+    fs::read_link(format!("/proc/{tgid}/fd/{dfd}")).map_or_else(
+        |_| format!("<unresolved dfd={dfd}>{raw}"),
+        |link| normalize_join(&link.to_string_lossy(), raw),
+    )
 }
 
 fn normalize_join(base: &str, rel: &str) -> String {
@@ -1343,37 +1340,23 @@ fn normalize_join(base: &str, rel: &str) -> String {
 /// `/data/media/<user>/...` → `/storage/emulated/<user>/...`：宿主代开事件拿到的是
 /// 后端路径，展示层要与 inotify 侧记录一致（过滤规则按展示路径匹配）。
 fn to_display_path(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("/data/media/") {
-        let mut parts = rest.splitn(2, '/');
-        if let (Some(user), Some(tail)) = (parts.next(), parts.next()) {
-            return format!("/storage/emulated/{user}/{tail}");
-        }
+    if let Some(tail) = path.strip_prefix("/data/media/")
+        && tail.contains('/')
+    {
+        return format!("/storage/emulated/{tail}");
     }
     // /mnt/user/<user>/emulated/<n>/... 与 /storage/emulated/<n>/... 是同一位置，
     // MediaProvider 写 pending 文件时两种形态都会出现，展示层统一成后者。
     // /mnt/runtime/<verb>/emulated/<n>/... 是某些系统进程看到的同一位置（MediaProvider/MTP
     // 常见）。不归一的话，同一次写入在不同进程视角下会显示成两个不同路径，过滤规则也匹配不上。
-    if let Some(rest) = path.strip_prefix("/mnt/runtime/") {
-        let mut parts = rest.splitn(3, '/');
-        if let (Some(_verb), Some("emulated"), Some(tail)) =
-            (parts.next(), parts.next(), parts.next())
-        {
-            let mut inner = tail.splitn(2, '/');
-            if let (Some(volume), Some(rest_path)) = (inner.next(), inner.next()) {
-                return format!("/storage/emulated/{volume}/{rest_path}");
-            }
-        }
-    }
-    if let Some(rest) = path.strip_prefix("/mnt/user/") {
-        let mut parts = rest.splitn(3, '/');
-        if let (Some(_user), Some("emulated"), Some(tail)) =
-            (parts.next(), parts.next(), parts.next())
-        {
-            let mut inner = tail.splitn(2, '/');
-            if let (Some(volume), Some(rest_path)) = (inner.next(), inner.next()) {
-                return format!("/storage/emulated/{volume}/{rest_path}");
-            }
-        }
+    if let Some(rest) = path
+        .strip_prefix("/mnt/runtime/")
+        .or_else(|| path.strip_prefix("/mnt/user/"))
+        && let Some((_, rest)) = rest.split_once('/')
+        && let Some(tail) = rest.strip_prefix("emulated/")
+        && tail.contains('/')
+    {
+        return format!("/storage/emulated/{tail}");
     }
     path.to_string()
 }
@@ -1381,11 +1364,10 @@ fn to_display_path(path: &str) -> String {
 /// `/storage/emulated/<user>/...` → `/data/media/<user>/...`，与 inotify 后端的
 /// backend 字段保持一致（诊断归档按这个口径比对）。
 fn to_backend_path(path: &str) -> String {
-    if let Some(rest) = path.strip_prefix("/storage/emulated/") {
-        let mut parts = rest.splitn(2, '/');
-        if let (Some(user), Some(tail)) = (parts.next(), parts.next()) {
-            return format!("/data/media/{user}/{tail}");
-        }
+    if let Some(tail) = path.strip_prefix("/storage/emulated/")
+        && tail.contains('/')
+    {
+        return format!("/data/media/{tail}");
     }
     path.to_string()
 }

@@ -1,3 +1,4 @@
+#![feature(lock_value_accessors)]
 use std::ffi::CString;
 use std::sync::Mutex;
 extern crate self as log;
@@ -52,7 +53,7 @@ fn main() {
         (Some(stale.clone()),None,true,true,Err(()),Some(stale),None),
         (Some(origin.clone()),Some(foreign.clone()),true,true,Err(()),Some(origin),Some(foreign)),
     ] {
-        *STATE.lock().unwrap()=State{saved,target,receipt,move_ok};
+        STATE.set(State{saved,target,receipt,move_ok}).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         assert_eq!(restore_saved_view("target",10),expected);
         let s=STATE.lock().unwrap(); assert_eq!(s.saved,saved_after); assert_eq!(s.target,target_after);
     }

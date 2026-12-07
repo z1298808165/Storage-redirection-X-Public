@@ -84,7 +84,7 @@ pub fn caller_uid_shares_download_group(caller_uid: i32) -> bool {
 /// 仅在宿主自身 UID 组包含 DownloadProvider 时查询下载表；请求者属于该组不足以授权宿主。
 fn host_process_may_query_downloads() -> bool {
     // SAFETY: libc::getuid 仅读取本进程真实凭据，无前置条件，不会失败。
-    let host_uid = unsafe { libc::getuid() } as i32;
+    let host_uid = std::os::unix::process::uid().cast_signed();
     policy::get_packages_for_uid(host_uid)
         .iter()
         .any(|pkg| pkg == DOWNLOAD_PROVIDER_NAME)

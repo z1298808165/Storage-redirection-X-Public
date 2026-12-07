@@ -304,7 +304,7 @@ impl Drop for FusePerfSample<'_> {
             return;
         };
         if let Some(started) = self.started {
-            let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            let elapsed_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
             stats.sampled_calls.fetch_add(1, Ordering::Relaxed);
             stats.sampled_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
             if elapsed_ns >= 5_000_000 {

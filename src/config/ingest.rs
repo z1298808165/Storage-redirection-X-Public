@@ -303,8 +303,7 @@ pub fn parse_app_config(state: &mut SettingsState, package_name: &str, json_cont
             state
                 .apps
                 .get(package_name)
-                .map(|app| app.user_profiles.len())
-                .unwrap_or(0)
+                .map_or(0, |app| app.user_profiles.len())
         );
     }
     true
@@ -379,7 +378,7 @@ fn parse_user_profile(
             let Some(raw) = item.as_str() else {
                 continue;
             };
-            let raw = raw.strip_prefix('!').unwrap_or(raw);
+            let raw = raw.trim_prefix('!');
             let resolved = resolve_allowed_path_for_user(raw, &storage_root);
             if resolved.is_empty() {
                 log::warn!(
@@ -441,7 +440,7 @@ fn parse_user_profile(
             let current_key = paths::match_key(&resolved_current);
             if let Some(&idx) = index_by_current_path.get(&current_key) {
                 if let Some(existing) = user_profile.path_mappings.get_mut(idx) {
-                    existing.final_path = resolved_target.clone();
+                    existing.final_path = resolved_target;
                 }
                 log::warn!(
                     "override map (current dup): user={} cur={}",
@@ -648,11 +647,11 @@ fn resolve_allowed_path_rule_for_user(
         return None;
     }
 
-    let (is_excluded, path_body) = if let Some(stripped) = raw_trimmed.strip_prefix('!') {
-        (true, stripped.trim_start())
-    } else {
-        (false, raw_trimmed)
-    };
+    let (is_excluded, path_body) = raw_trimmed
+        .strip_prefix('!')
+        .map_or((false, raw_trimmed), |stripped| {
+            (true, stripped.trim_start())
+        });
 
     let mut normalized = paths::normalize(path_body);
     if normalized.is_empty() {

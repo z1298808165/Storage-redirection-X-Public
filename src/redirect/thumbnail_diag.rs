@@ -34,12 +34,10 @@ pub fn log_system_writer_decision(args: &ThumbnailDecisionDiag<'_>) {
     let profile = config.get_resolved_user_profile_snapshot(args.caller_package, args.caller_uid);
     let allowed_paths = profile
         .as_ref()
-        .map(|resolved| resolved.allowed_real_paths.clone())
-        .unwrap_or_default();
+        .map_or_default(|resolved| resolved.allowed_real_paths.clone());
     let excluded_paths = profile
         .as_ref()
-        .map(|resolved| resolved.excluded_real_paths.clone())
-        .unwrap_or_default();
+        .map_or_default(|resolved| resolved.excluded_real_paths.clone());
     let direct_allowed = path_list_matches(&allowed_paths, args.resolved_path, args.user_id);
     let direct_excluded = path_list_matches(&excluded_paths, args.resolved_path, args.user_id);
     let same_root_allowed = has_allowed_media_root(&allowed_paths, &media_root, args.user_id);
@@ -127,6 +125,8 @@ fn resolved_path_list_any(
 }
 
 fn summarize_paths(paths: &[String]) -> String {
+    use std::fmt::Write as _;
+
     if paths.is_empty() {
         return "-".to_string();
     }
@@ -139,7 +139,7 @@ fn summarize_paths(paths: &[String]) -> String {
         .collect::<Vec<_>>()
         .join("|");
     if paths.len() > MAX_PATHS {
-        summary.push_str(&format!("|+{}", paths.len() - MAX_PATHS));
+        let _ = write!(summary, "|+{}", paths.len() - MAX_PATHS);
     }
     summary
 }

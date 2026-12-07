@@ -49,7 +49,7 @@ fn abstract_addr(name: &[u8]) -> Option<(libc::sockaddr_un, libc::socklen_t)> {
     }
     // 首字节 0 表示抽象命名空间，名字从 sun_path[1] 开始。
     for (index, byte) in name.iter().enumerate() {
-        addr.sun_path[index + 1] = *byte as _;
+        addr.sun_path[index + 1] = libc::c_char::from_ne_bytes([*byte]);
     }
     Some((
         addr,
@@ -80,7 +80,7 @@ impl QueryClient {
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_PASSCRED,
-                &passcred as *const _ as *const _,
+                (&raw const passcred).cast(),
                 mem::size_of_val(&passcred) as _,
             )
         } != 0
@@ -123,7 +123,7 @@ impl QueryClient {
             let result = unsafe {
                 libc::recv(
                     fd,
-                    buffer.as_mut_ptr() as *mut _,
+                    buffer.as_mut_ptr().cast(),
                     buffer.len(),
                     libc::MSG_DONTWAIT,
                 )
@@ -154,10 +154,10 @@ impl QueryClient {
         let sent = unsafe {
             libc::sendto(
                 fd,
-                bytes.as_ptr() as *const _,
+                bytes.as_ptr().cast(),
                 bytes.len(),
                 libc::MSG_DONTWAIT,
-                &daemon_addr as *const _ as *const libc::sockaddr,
+                (&raw const daemon_addr).cast::<libc::sockaddr>(),
                 daemon_len,
             )
         };
@@ -177,8 +177,8 @@ impl QueryClient {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: poll_fd 指向一个已初始化的 pollfd，超时受单次查询绝对截止点限制。
-            let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) };
+            // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+            let ready = unsafe { libc::poll(&raw mut poll_fd, 1, timeout_ms) };
             if ready < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
@@ -212,18 +212,18 @@ fn recv_from_root(fd: i32, buffer: &mut [u8]) -> Option<usize> {
     };
     // SAFETY: 以下 msg 的所有指针均指向本作用域内的可写缓冲。
     let mut msg: libc::msghdr = unsafe { mem::zeroed() };
-    msg.msg_iov = &mut iov;
+    msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.0.as_mut_ptr().cast();
     msg.msg_controllen = control.0.len();
     // fork 继承的读端可能在 poll 后取走回包，接收本身也必须保持非阻塞。
-    // SAFETY: msg 的各缓冲仍有效，recvmsg 仅写入声明的容量。
-    let size = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
+    // SAFETY: msg 中的 iovec 与控制缓冲都在当前栈帧内，长度分别按各自的可写容量设置。
+    let size = unsafe { libc::recvmsg(fd, &raw mut msg, libc::MSG_DONTWAIT) };
     if size <= 0 || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
         return None;
     }
-    // SAFETY: msg 来自成功且未截断的 recvmsg，控制缓冲仍在本作用域内。
-    let header = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    // SAFETY: msg 来自刚完成的 recvmsg，其控制缓冲区仍存活，返回的空指针由后续分支处理。
+    let header = unsafe { libc::CMSG_FIRSTHDR(&raw const msg) };
     if header.is_null() {
         return None;
     }
@@ -237,16 +237,17 @@ fn recv_from_root(fd: i32, buffer: &mut [u8]) -> Option<usize> {
     }
     // SAFETY: 消息类型与长度已核验，Control 保证 ucred 所需的对齐。
     let credentials = unsafe { &*libc::CMSG_DATA(header).cast::<libc::ucred>() };
-    (credentials.uid == 0).then_some(size as usize)
+    (credentials.uid == 0).then_some(size.cast_unsigned())
 }
 
 /// 校验请求序号与任务身份，拒绝旧回复、畸形快照及带包名的终止边界。
 fn parse_reply(text: &str, pid: i32, uid: i32, nonce: u64) -> Option<RequestIdentity> {
     let body = text.strip_prefix(REPLY_PREFIX)?;
     let mut fields = body.splitn(4, '\t');
-    let reply_pid = fields.next()?.parse::<i32>().ok()?;
-    let reply_uid = fields.next()?.parse::<i32>().ok()?;
-    let reply_nonce = fields.next()?.parse::<u64>().ok()?;
+    let [reply_pid, reply_uid, reply_nonce] = fields.next_chunk().ok()?;
+    let reply_pid = reply_pid.parse::<i32>().ok()?;
+    let reply_uid = reply_uid.parse::<i32>().ok()?;
+    let reply_nonce = reply_nonce.parse::<u64>().ok()?;
     if reply_pid != pid || reply_uid != uid || reply_nonce != nonce {
         return None;
     }
@@ -301,7 +302,7 @@ fn note_identity_demand() {
     unsafe {
         libc::write(
             fd,
-            &value as *const u64 as *const libc::c_void,
+            (&raw const value).cast::<libc::c_void>(),
             std::mem::size_of::<u64>(),
         );
     }
@@ -311,9 +312,10 @@ fn note_identity_demand() {
 pub(crate) fn answer_query(packet: &str, sender: Option<(u32, i32)>) -> Option<String> {
     let body = packet.strip_prefix(QUERY_PREFIX)?;
     let mut fields = body.split('\t');
-    let pid = fields.next()?.trim().parse::<i32>().ok()?;
-    let uid = fields.next()?.parse::<i32>().ok()?;
-    let nonce = fields.next()?.parse::<u64>().ok()?;
+    let [pid, uid, nonce] = fields.next_chunk().ok()?;
+    let pid = pid.trim().parse::<i32>().ok()?;
+    let uid = uid.parse::<i32>().ok()?;
+    let nonce = nonce.parse::<u64>().ok()?;
     if pid <= 0 || uid < 0 || fields.next().is_some() {
         return None;
     }
@@ -354,10 +356,10 @@ pub(crate) fn send_monitor_record(line: &str) {
     let _ = unsafe {
         libc::sendto(
             fd,
-            bytes.as_ptr() as *const _,
+            bytes.as_ptr().cast(),
             bytes.len(),
             libc::MSG_DONTWAIT,
-            &daemon_addr as *const _ as *const libc::sockaddr,
+            (&raw const daemon_addr).cast::<libc::sockaddr>(),
             daemon_len,
         )
     };

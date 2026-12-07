@@ -1,3 +1,4 @@
+#![feature(lock_value_accessors)]
 // 接入结果协议的外置桩：注入生产函数，逐一触发失败出口，核对每次只回包一次。
 #![allow(dead_code, unused_variables, non_camel_case_types)]
 extern crate self as log;
@@ -37,7 +38,7 @@ fn reset_layers() {
 }
 fn drop_layer() -> bool {
     LAYERS
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
         .is_ok()
 }
 fn attach_layer() {
@@ -330,8 +331,8 @@ fn main() {
             _ => -1,
         };
         assert_eq!(sent[0], expected, "错误码分类应保持不变：{id}");
-        let mut opened = OPENED.lock().unwrap().clone();
-        let mut closed = CLOSED.lock().unwrap().clone();
+        let mut opened = OPENED.get_cloned().unwrap();
+        let mut closed = CLOSED.get_cloned().unwrap();
         opened.sort();
         closed.sort();
         assert_eq!(opened, closed, "接入出口不得泄漏或重复关闭 fd：{id}");

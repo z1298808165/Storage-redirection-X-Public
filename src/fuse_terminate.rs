@@ -20,10 +20,10 @@ const GRACE_WINDOW_MS: i64 = 300;
 
 /// 判定目标进程实例是否仍然存活。
 fn process_identity_alive(pid: i32, start_time_ticks: Option<u64>) -> bool {
-    match start_time_ticks {
-        Some(start) => crate::platform::is_process_instance_alive(pid, start),
-        None => crate::platform::process_exists(pid),
-    }
+    start_time_ticks.map_or_else(
+        || crate::platform::process_exists(pid),
+        |start| crate::platform::is_process_instance_alive(pid, start),
+    )
 }
 
 /// 终止 FUSE 服务子进程并等待其退出：先 SIGTERM 等一个宽限窗口，仍存活再 SIGKILL。
@@ -60,8 +60,8 @@ fn wait_for_exit(pid: i32, start_time_ticks: Option<u64>) {
     crate::platform::child_wait::wait_process_gone(pid, GRACE_WINDOW_MS, || {
         // 目标若仍是本进程子进程，退出后是僵尸，`/proc` 仍可见；先回收再判活。
         let mut status: c_int = 0;
-        // SAFETY: status 是栈上有效的 c_int；WNOHANG 不阻塞，非子进程时返回 ECHILD。
-        let _ = unsafe { waitpid(pid, &mut status as *mut _, WNOHANG) };
+        // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+        let _ = unsafe { waitpid(pid, &raw mut status, WNOHANG) };
         process_identity_alive(pid, start_time_ticks)
     });
 }

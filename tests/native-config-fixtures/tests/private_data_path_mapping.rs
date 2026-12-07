@@ -120,11 +120,14 @@ fn scoped_root_filter_keeps_storage_request_mapping() {
         "/storage/emulated/0/Android/data/nu.gpu.nagram/files/Telegram/Telegram Files",
         "/storage/emulated/0/Download/Nagram",
     )];
-    let admitted: Vec<&PathMapping> = rules
-        .iter()
-        .filter(|rule| scoped_mapping_is_admitted(rule, STORAGE_ROOT))
-        .collect();
-    assert_eq!(admitted.len(), 1);
+
+    assert_eq!(
+        rules
+            .iter()
+            .filter(|rule| scoped_mapping_is_admitted(rule, STORAGE_ROOT))
+            .count(),
+        1
+    );
 }
 
 /// 应用私有根目录本身仍然禁止作为映射请求侧（改动不得放宽这条既有边界）。

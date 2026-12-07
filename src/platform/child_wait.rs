@@ -70,7 +70,7 @@ pub fn wait_child_exit(pid: libc::pid_t, timeout_ms: i64) -> ChildExit {
         // 不超过调用方给出的 i64 超时，截断到 c_int 上限是合法的毫秒超时。
         let ready = unsafe {
             libc::poll(
-                &mut pfd,
+                &raw mut pfd,
                 1,
                 remaining.min(i64::from(libc::c_int::MAX)) as libc::c_int,
             )
@@ -92,8 +92,8 @@ pub fn wait_child_exit(pid: libc::pid_t, timeout_ms: i64) -> ChildExit {
 /// 非阻塞回收一次；子进程仍在运行时返回 `None`。
 fn try_reap(pid: libc::pid_t) -> Option<ChildExit> {
     let mut status: libc::c_int = 0;
-    // SAFETY: status 是栈上有效整型；WNOHANG 不阻塞，pid 由调用方保证是自有子进程。
-    let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+    let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
     if waited == pid {
         return Some(if libc::WIFSIGNALED(status) {
             ChildExit::Signaled(libc::WTERMSIG(status))
@@ -122,7 +122,7 @@ fn wait_by_recheck(pid: libc::pid_t, deadline: i64) -> ChildExit {
             return ChildExit::TimedOut;
         }
         std::thread::sleep(std::time::Duration::from_millis(
-            remaining.min(FALLBACK_POLL_MS) as u64,
+            remaining.min(FALLBACK_POLL_MS).cast_unsigned(),
         ));
     }
 }
@@ -162,7 +162,7 @@ pub fn wait_process_gone(
             // SAFETY: pfd 是本地初始化的单个 pollfd；剩余预算为正并截断到 c_int 上限。
             let ready = unsafe {
                 libc::poll(
-                    &mut pfd,
+                    &raw mut pfd,
                     1,
                     remaining.min(i64::from(libc::c_int::MAX)) as libc::c_int,
                 )
@@ -185,7 +185,7 @@ pub fn wait_process_gone(
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(
-            remaining.min(FALLBACK_POLL_MS) as u64,
+            remaining.min(FALLBACK_POLL_MS).cast_unsigned(),
         ));
     }
 }

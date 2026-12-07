@@ -131,7 +131,7 @@ fn signal_fd(fd: i32) {
     // SAFETY: fd 是等待方创建的合法 eventfd；写 8 字节计数是其契约，失败只是丢一次唤醒。
     unsafe {
         let value: u64 = 1;
-        libc::write(fd, &value as *const u64 as *const libc::c_void, 8);
+        libc::write(fd, (&raw const value).cast::<libc::c_void>(), 8);
     }
 }
 
@@ -163,9 +163,9 @@ pub fn install() -> bool {
         return false;
     }
     // 清零后写入魔数与偶数序号，表示「尚无心跳」。
-    // SAFETY: raw 是一整页可写映射，长度 BEAT_PAGE_LEN 未越界。
-    unsafe { std::ptr::write_bytes(raw as *mut u8, 0, BEAT_PAGE_LEN) };
-    let page = raw as *mut BeatPage;
+    // SAFETY: raw 指向 mmap 成功返回的可写页，清零的字节数与映射长度一致。
+    unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, BEAT_PAGE_LEN) };
+    let page = raw.cast::<BeatPage>();
     // SAFETY: 映射已建立且对齐满足 BeatPage 要求（页对齐）。
     unsafe {
         (*page).seq.store(0, Ordering::Release);

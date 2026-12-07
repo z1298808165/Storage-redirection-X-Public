@@ -10,7 +10,7 @@ use std::os::fd::BorrowedFd;
 pub(crate) struct DevFuse(pub(crate) File);
 
 impl AsRawFd for DevFuse {
-    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
         self.0.as_raw_fd()
     }
 }

@@ -135,8 +135,7 @@ pub fn is_fuse_passthrough_disabled() -> bool {
 
 fn fuse_passthrough_boot_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .map(|content| content.trim().to_string())
-        .unwrap_or_default()
+        .map_or_default(|content| content.trim().to_string())
 }
 
 /// passthrough 探测状态（仅当前 boot 有效）：`Some(true)`=探针通过，

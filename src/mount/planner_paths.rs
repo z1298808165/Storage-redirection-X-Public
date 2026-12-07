@@ -289,15 +289,13 @@ pub(super) fn parent_preserving_backend_alias(path: &str) -> String {
     if trimmed.is_empty() || trimmed == "/" {
         return trimmed.to_string();
     }
-    if let Some(pos) = trimmed.rfind('/') {
+    trimmed.rfind('/').map_or_else(String::new, |pos| {
         if pos == 0 {
             "/".to_string()
         } else {
             trimmed[..pos].to_string()
         }
-    } else {
-        String::new()
-    }
+    })
 }
 
 pub(super) fn storage_emulated_repair_mount(
@@ -390,9 +388,7 @@ pub(super) fn remount_bind_read_write_inner(target: &str, is_recursive: bool) ->
 /// 别名与 `/storage/emulated/<user>` 是同一个目录对象，按字面挂载目标比较会把已经是
 /// 挂载点的别名误判成普通目录，从而多挂一层 bind 覆盖原有可写挂载。
 pub(super) fn is_mount_point(path: &str) -> bool {
-    read_mountinfo()
-        .map(|content| mountinfo_has_target(&content, path))
-        .unwrap_or(false)
+    read_mountinfo().is_some_and(|content| mountinfo_has_target(&content, path))
 }
 
 /// 判断挂载点 `target` 当前最上层记录的 `fs_type` 是否为 FUSE。

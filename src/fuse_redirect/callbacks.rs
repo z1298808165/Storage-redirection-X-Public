@@ -506,12 +506,9 @@ impl Filesystem for FuseRedirectFs {
         let mut scan_ns = 0u64;
         let mut retries = 0u64;
         let (fh, entry_count) = loop {
-            let backend = match policy.backend_for_relative(&rel, OperationKind::Read) {
-                Some(backend) => backend,
-                None => {
-                    reply.error(Errno::ENOENT);
-                    return;
-                }
+            let Some(backend) = policy.backend_for_relative(&rel, OperationKind::Read) else {
+                reply.error(Errno::ENOENT);
+                return;
             };
             if !backend.path.is_dir() && !policy.is_virtual_dir(&rel) {
                 reply.error(Errno::ENOTDIR);
@@ -546,10 +543,10 @@ impl Filesystem for FuseRedirectFs {
                             Some(DirectoryCacheMissReason::SourceMissing)
                         }
                     });
-                    match reason {
-                        Some(reason) => (None, reason),
-                        None => (Some(candidates), DirectoryCacheMissReason::NotCached),
-                    }
+                    reason.map_or(
+                        (Some(candidates), DirectoryCacheMissReason::NotCached),
+                        |reason| (None, reason),
+                    )
                 }
             };
             let (candidates, sources, from_cache) = if let Some(candidates) = cached_candidates {
@@ -588,7 +585,7 @@ impl Filesystem for FuseRedirectFs {
             };
             let current_version = state.inode_path_versions.get(&ino.0).copied().unwrap_or(0);
             if current_rel != &rel || current_version != path_version {
-                rel = current_rel.clone();
+                rel.clone_from(current_rel);
                 path_version = current_version;
                 retries = retries.saturating_add(1);
                 continue;
@@ -637,7 +634,7 @@ impl Filesystem for FuseRedirectFs {
                         .dir_candidate_cache_bytes
                         .saturating_add(estimated_bytes);
                     state.dir_candidate_cache.insert(
-                        rel.clone(),
+                        rel,
                         CachedDirCandidates {
                             created_at: Instant::now(),
                             estimated_bytes,
@@ -846,7 +843,7 @@ impl Filesystem for FuseRedirectFs {
                     ino,
                     public_uid: backend
                         .is_shared_public_backend
-                        .then_some(policy.uid as u32),
+                        .then_some(policy.uid.cast_unsigned()),
                     backend: Arc::clone(&backend),
                     file: Arc::clone(&file),
                     backing_key: None,
@@ -1131,9 +1128,9 @@ impl Filesystem for FuseRedirectFs {
             libc::syscall(
                 libc::SYS_copy_file_range,
                 input.as_raw_fd(),
-                &mut input_offset as *mut libc::off_t,
+                &raw mut input_offset,
                 output.as_raw_fd(),
-                &mut output_offset as *mut libc::off_t,
+                &raw mut output_offset,
                 copy_len,
                 0u32,
             )
@@ -1210,12 +1207,9 @@ impl Filesystem for FuseRedirectFs {
             }
         };
         let target_bytes = target.as_os_str().as_bytes();
-        let c_target = match std::ffi::CString::new(target_bytes) {
-            Ok(value) => value,
-            Err(_) => {
-                reply.error(Errno::EINVAL);
-                return;
-            }
+        let Ok(c_target) = std::ffi::CString::new(target_bytes) else {
+            reply.error(Errno::EINVAL);
+            return;
         };
         let staged = match StagedEntry::new(&backend.path) {
             Ok(staged) => staged,
@@ -1240,7 +1234,7 @@ impl Filesystem for FuseRedirectFs {
         let metadata = create_metadata(
             req.uid(),
             req.gid(),
-            policy.uid as u32,
+            policy.uid.cast_unsigned(),
             0o777,
             backend.is_shared_public_backend,
             backend.is_app_private_backend,
@@ -1277,9 +1271,8 @@ impl Filesystem for FuseRedirectFs {
         let policy = self.policy_for_fd_stat_or_request(req, ino);
         let outcome =
             self.with_backend_for_xattr(&policy, ino, OperationKind::Read, "getxattr", |c_path| {
-                let c_name = match std::ffi::CString::new(name.as_bytes()) {
-                    Ok(value) => value,
-                    Err(_) => return Err(Errno::EINVAL),
+                let Ok(c_name) = std::ffi::CString::new(name.as_bytes()) else {
+                    return Err(Errno::EINVAL);
                 };
                 // SAFETY: c_path/c_name 在调用期间存活且以 NUL 结尾；首查长度，空缓冲合法。
                 let needed = unsafe {
@@ -1291,23 +1284,23 @@ impl Filesystem for FuseRedirectFs {
                 if size == 0 {
                     return Ok(XattrOutcome::Size(needed as u32));
                 }
-                if (needed as u64) > size as u64 {
+                if (needed as u64) > u64::from(size) {
                     return Err(Errno::ERANGE);
                 }
-                let mut buffer = vec![0u8; needed as usize];
+                let mut buffer = vec![0u8; needed.cast_unsigned()];
                 // SAFETY: buffer 长度即上面查得的 needed，lgetxattr 只写入 buffer 范围内。
                 let written = unsafe {
                     libc::lgetxattr(
                         c_path.as_ptr(),
                         c_name.as_ptr(),
-                        buffer.as_mut_ptr() as *mut libc::c_void,
+                        buffer.as_mut_ptr().cast::<libc::c_void>(),
                         buffer.len(),
                     )
                 };
                 if written < 0 {
                     return Err(errno_from_code(last_errno()));
                 }
-                buffer.truncate(written as usize);
+                buffer.truncate(written.cast_unsigned());
                 Ok(XattrOutcome::Data(buffer))
             });
         match outcome {
@@ -1335,16 +1328,15 @@ impl Filesystem for FuseRedirectFs {
         let policy = self.policy_for_fd_stat_or_request(req, ino);
         let outcome =
             self.with_backend_for_xattr(&policy, ino, OperationKind::Write, "setxattr", |c_path| {
-                let c_name = match std::ffi::CString::new(name.as_bytes()) {
-                    Ok(value) => value,
-                    Err(_) => return Err(Errno::EINVAL),
+                let Ok(c_name) = std::ffi::CString::new(name.as_bytes()) else {
+                    return Err(Errno::EINVAL);
                 };
                 // SAFETY: c_path/c_name 存活且以 NUL 结尾；value 为调用方传入的只读缓冲。
                 let ret = unsafe {
                     libc::lsetxattr(
                         c_path.as_ptr(),
                         c_name.as_ptr(),
-                        value.as_ptr() as *const libc::c_void,
+                        value.as_ptr().cast::<libc::c_void>(),
                         value.len(),
                         flags,
                     )
@@ -1373,22 +1365,22 @@ impl Filesystem for FuseRedirectFs {
                 if size == 0 {
                     return Ok(XattrOutcome::Size(needed as u32));
                 }
-                if (needed as u64) > size as u64 {
+                if (needed as u64) > u64::from(size) {
                     return Err(Errno::ERANGE);
                 }
-                let mut buffer = vec![0u8; needed as usize];
+                let mut buffer = vec![0u8; needed.cast_unsigned()];
                 // SAFETY: buffer 长度即上面查得的 needed，llistxattr 只写入 buffer 范围内。
                 let written = unsafe {
                     libc::llistxattr(
                         c_path.as_ptr(),
-                        buffer.as_mut_ptr() as *mut libc::c_char,
+                        buffer.as_mut_ptr().cast::<libc::c_char>(),
                         buffer.len(),
                     )
                 };
                 if written < 0 {
                     return Err(errno_from_code(last_errno()));
                 }
-                buffer.truncate(written as usize);
+                buffer.truncate(written.cast_unsigned());
                 Ok(XattrOutcome::Data(buffer))
             });
         match outcome {
@@ -1406,9 +1398,8 @@ impl Filesystem for FuseRedirectFs {
             OperationKind::Write,
             "removexattr",
             |c_path| {
-                let c_name = match std::ffi::CString::new(name.as_bytes()) {
-                    Ok(value) => value,
-                    Err(_) => return Err(Errno::EINVAL),
+                let Ok(c_name) = std::ffi::CString::new(name.as_bytes()) else {
+                    return Err(Errno::EINVAL);
                 };
                 // SAFETY: c_path/c_name 存活且以 NUL 结尾，lremovexattr 只读取。
                 let ret = unsafe { libc::lremovexattr(c_path.as_ptr(), c_name.as_ptr()) };
@@ -1436,18 +1427,17 @@ impl Filesystem for FuseRedirectFs {
     ) {
         let file = {
             let state = self.state.read().unwrap_or_else(|err| err.into_inner());
-            match state.files.get(&fh.into()) {
-                Some(file) => Arc::clone(&file.file),
-                None => {
-                    reply.error(Errno::EBADF);
-                    return;
-                }
+            if let Some(file) = state.files.get(&fh.into()) {
+                Arc::clone(&file.file)
+            } else {
+                reply.error(Errno::EBADF);
+                return;
             }
         };
         // 内核仅对 SEEK_HOLE/SEEK_DATA 下发 FUSE lseek（普通定位在页缓存层完成）。
         // 后端文件非稀疏语义：DATA 返回起始偏移，HOLE 返回文件尾（EOF 处的洞）。
         let size = match file.metadata() {
-            Ok(metadata) => metadata.len() as i64,
+            Ok(metadata) => metadata.len().cast_signed(),
             Err(error) => {
                 reply.error(errno_from_io(error));
                 return;
@@ -1499,7 +1489,7 @@ impl Filesystem for FuseRedirectFs {
         let metadata = create_metadata(
             req.uid(),
             req.gid(),
-            policy.uid as u32,
+            policy.uid.cast_unsigned(),
             create_mode,
             backend.is_shared_public_backend,
             backend.is_app_private_backend,
@@ -1570,7 +1560,7 @@ impl Filesystem for FuseRedirectFs {
                     ino,
                     public_uid: backend
                         .is_shared_public_backend
-                        .then_some(policy.uid as u32),
+                        .then_some(policy.uid.cast_unsigned()),
                     backend: Arc::clone(&backend),
                     file: Arc::clone(&file),
                     backing_key: None,
@@ -1677,7 +1667,7 @@ impl Filesystem for FuseRedirectFs {
         let metadata = create_metadata(
             req.uid(),
             req.gid(),
-            policy.uid as u32,
+            policy.uid.cast_unsigned(),
             create_mode,
             backend.is_shared_public_backend,
             backend.is_app_private_backend,
@@ -1753,7 +1743,7 @@ impl Filesystem for FuseRedirectFs {
         let metadata = create_metadata(
             req.uid(),
             req.gid(),
-            policy.uid as u32,
+            policy.uid.cast_unsigned(),
             mode,
             backend.is_shared_public_backend,
             backend.is_app_private_backend,
@@ -2046,11 +2036,10 @@ impl Filesystem for FuseRedirectFs {
             return;
         }
 
-        match open_file
-            .as_ref()
-            .map(OpenFile::attr)
-            .unwrap_or_else(|| self.attr_for_backend(&policy, ino, &backend))
-        {
+        match open_file.as_ref().map_or_else(
+            || self.attr_for_backend(&policy, ino, &backend),
+            OpenFile::attr,
+        ) {
             Ok(attr) => reply.attr(&ATTR_TTL, &attr),
             Err(errno) => reply.error(errno),
         }
@@ -2354,8 +2343,7 @@ fn append_backend_dir_entries(
         }
         let kind = item
             .file_type()
-            .map(file_type_from_std)
-            .unwrap_or(FileType::RegularFile);
+            .map_or(FileType::RegularFile, file_type_from_std);
         insert_dir_entry_candidate(entries, seen, child_rel, name, kind);
     }
 }

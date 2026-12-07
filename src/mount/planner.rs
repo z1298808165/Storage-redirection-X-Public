@@ -88,9 +88,10 @@ impl MountPlanner {
         let Ok(ns_path) = CString::new("/proc/self/ns/mnt") else {
             return false;
         };
-        let len = unsafe { readlink(ns_path.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len() - 1) };
+        // SAFETY: ns_path 提供 NUL 结尾的路径，输出长度比 buf 的容量少一个字节。
+        let len = unsafe { readlink(ns_path.as_ptr(), buf.as_mut_ptr().cast(), buf.len() - 1) };
         if len > 0 {
-            let text = String::from_utf8_lossy(&buf[..len as usize]);
+            let text = String::from_utf8_lossy(&buf[..len.cast_unsigned()]);
             log::info!("mount ns ready ns={}", text);
         } else {
             log::warn!("mount ns: readlink failed errno={}", last_errno());
@@ -238,7 +239,7 @@ impl MountPlanner {
         } else if is_shared_public_storage_directory(&metadata_path, self.user_id) {
             Some(MEDIA_RW_UID)
         } else {
-            Some(owner_uid as u32)
+            Some(owner_uid.cast_unsigned())
         };
 
         // 已存在且属主已经就位的目录保持原样，一个元数据系统调用都不发。
@@ -355,12 +356,13 @@ impl MountPlanner {
         let st = unsafe { st.assume_init() };
         let current_mode = st.st_mode & 0o7777;
         let (target_gid, target_mode) = self.mapped_dir_target(&metadata_path);
-        if st.st_uid == owner_uid as u32 && current_mode == target_mode {
+        if st.st_uid == owner_uid.cast_unsigned() && current_mode == target_mode {
             return true;
         }
-        // SAFETY: chown 只依赖 c_path 指向的有效 NUL 结尾字符串，无借用指针参数；
+        // chown 只依赖 c_path 指向的有效 NUL 结尾字符串，无借用指针参数；
         // `target_gid` 取 `u32::MAX` 时是 chown 的标准「不改组」语义。
-        let chown_ret = unsafe { chown(c_path.as_ptr(), owner_uid as u32, target_gid) };
+        // SAFETY: c_path 持有 NUL 结尾的路径直到调用返回，属主与组号按值传入。
+        let chown_ret = unsafe { chown(c_path.as_ptr(), owner_uid.cast_unsigned(), target_gid) };
         if chown_ret != 0 {
             let error_no = last_errno();
             log::warn!(
@@ -425,7 +427,7 @@ impl MountPlanner {
         }
 
         let mut visited = 0usize;
-        let mut pending = VecDeque::from([root.clone()]);
+        let mut pending = VecDeque::from([root]);
         while let Some(current) = pending.pop_front() {
             if visited >= READ_ONLY_TREE_METADATA_LIMIT {
                 log::warn!(
@@ -447,7 +449,7 @@ impl MountPlanner {
                 if child.is_empty() {
                     continue;
                 }
-                if entry.file_type().map(|ty| ty.is_dir()).unwrap_or(false) {
+                if entry.file_type().is_ok_and(|ty| ty.is_dir()) {
                     pending.push_back(child);
                 } else {
                     fix_read_only_public_metadata(&child);
@@ -485,8 +487,8 @@ impl MountPlanner {
         let Ok(c_path) = CString::new(metadata_path.as_str()) else {
             return;
         };
-        // SAFETY: c_path 以 NUL 结尾并在调用期间保持有效；gid 传 -1 表示不改组。
-        let chown_ret = unsafe { chown(c_path.as_ptr(), owner_uid as u32, u32::MAX) };
+        // SAFETY: c_path 持有 NUL 结尾的路径直到调用返回，属主与组号按值传入。
+        let chown_ret = unsafe { chown(c_path.as_ptr(), owner_uid.cast_unsigned(), u32::MAX) };
         if chown_ret != 0 {
             log::warn!(
                 "mount dir: native private chown failed errno={} path={}",
@@ -517,7 +519,7 @@ impl MountPlanner {
         let should_fix_public_metadata =
             is_data_media_shared_public_directory(&metadata_path, self.user_id);
         let uid = if should_fix_public_metadata && crate::metadata_repair::enabled() {
-            MEDIA_RW_UID as i32
+            MEDIA_RW_UID.cast_signed()
         } else {
             -1
         };
@@ -844,8 +846,9 @@ impl MountPlanner {
         let mut previous = [0 as libc::gid_t; 64];
         let previous_count =
             unsafe { libc::getgroups(previous.len() as libc::c_int, previous.as_mut_ptr()) };
-        // SAFETY: setfsuid 只影响文件权限检查使用的 fsuid，返回旧值用于恢复。
-        let prev_fsuid = unsafe { libc::syscall(libc::SYS_setfsuid, self.app_uid as u32) as i64 };
+        // SAFETY: setfsuid 只接收数值 UID；返回的旧 fsuid 留给同一线程的恢复路径。
+        let prev_fsuid =
+            unsafe { libc::syscall(libc::SYS_setfsuid, self.app_uid.cast_unsigned()) as i64 };
         // SAFETY: setgroups 需要 CAP_SETGID（euid 仍为 0），失败不致命：退化为仅切 fsuid。
         let groups = [AID_EVERYBODY];
         unsafe { libc::setgroups(groups.len(), groups.as_ptr()) };

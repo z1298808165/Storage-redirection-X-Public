@@ -17,7 +17,7 @@ fn concurrent_query_gets_its_own_verified_reply() {
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
     let guard = client().lock().unwrap_or_else(|error| error.into_inner());
-    let pid = std::process::id() as i32;
+    let pid = std::process::id().cast_signed();
     let worker = std::thread::spawn(move || query_process_identity(pid, 10123));
     let mut packet = [0; 256];
     let (size, peer) = daemon.recv_from(&mut packet).unwrap();
@@ -39,8 +39,8 @@ fn concurrent_query_gets_its_own_verified_reply() {
         .unwrap();
     let received = worker.join().unwrap();
     drop(guard);
-    // SAFETY: geteuid 仅读取当前测试进程的有效 UID。
-    if unsafe { libc::geteuid() } == 0 {
+
+    if std::os::unix::process::effective_uid() == 0 {
         assert_eq!(received, Some(identity));
     } else {
         assert!(received.is_none());
@@ -49,9 +49,9 @@ fn concurrent_query_gets_its_own_verified_reply() {
 
 #[test]
 fn identity_query_requires_credentials_and_rejects_foreign_unverified_senders() {
-    let pid = std::process::id() as i32;
-    // SAFETY: getuid 无参数，只读取测试进程凭据。
-    let uid = unsafe { libc::getuid() };
+    let pid = std::process::id().cast_signed();
+
+    let uid = std::os::unix::process::uid();
     let query = format!("Q\t{pid}\t{uid}\t9");
     assert!(answer_query(&query, Some((0, pid))).is_some());
     assert!(answer_query(&query, None).is_none());
@@ -96,7 +96,7 @@ fn reply_consumed_by_an_inherited_reader_does_not_block_receive() {
         revents: 0,
     };
     // SAFETY: ready 指向一个有效 pollfd，等待本测试刚发送的数据。
-    assert_eq!(unsafe { libc::poll(&mut ready, 1, 1000) }, 1);
+    assert_eq!(unsafe { libc::poll(&raw mut ready, 1, 1000) }, 1);
     // fork 继承的读端可以在 poll 就绪后取走数据。
     receiver.try_clone().unwrap().recv(&mut [0; 8]).unwrap();
     let (send, receive) = std::sync::mpsc::channel();
@@ -143,7 +143,7 @@ fn full_daemon_queue_does_not_block_the_query_before_its_deadline() {
     let worker = std::thread::spawn(move || {
         let mut client = QueryClient::default();
         let started = Instant::now();
-        let result = client.round_trip(std::process::id() as i32, 10123);
+        let result = client.round_trip(std::process::id().cast_signed(), 10123);
         send.send((result, started.elapsed())).unwrap();
     });
     let completed = receive.recv_timeout(Duration::from_millis(300));
@@ -209,7 +209,7 @@ fn query_reply_rejects_package_on_terminal_identity_and_invalid_payloads() {
         },
         RequestIdentity {
             native: "a".repeat(256),
-            ..identity.clone()
+            ..identity
         },
     ] {
         assert_eq!(parse_reply(&reply(&bad, 3), 42, 0, 3), None);

@@ -108,7 +108,7 @@ impl SystemViewClone {
             );
             return None;
         }
-        let (host_fd, child_fd) = (pair[0], pair[1]);
+        let [host_fd, child_fd] = pair;
         // 接收有界：子进程万一在 setns/克隆上停住，宿主不能在挂载关键路径上无限等。
         // 超时按「本轮放弃恢复、下一轮幂等重试」处理，不会让应用拿不到存储。
         let timeout = libc::timeval {
@@ -121,7 +121,7 @@ impl SystemViewClone {
                 host_fd,
                 libc::SOL_SOCKET,
                 libc::SO_RCVTIMEO,
-                &timeout as *const libc::timeval as *const libc::c_void,
+                (&raw const timeout).cast::<libc::c_void>(),
                 std::mem::size_of::<libc::timeval>() as libc::socklen_t,
             );
         }
@@ -155,8 +155,8 @@ impl SystemViewClone {
         let mut status = 0 as libc::c_int;
         // 抗 EINTR：父进程可能在等子进程期间被信号打断，未回收就会留下僵尸。
         loop {
-            // SAFETY: child 是本进程刚 fork 的子进程，status 指向栈上有效空间。
-            let reaped = unsafe { libc::waitpid(child, &mut status, 0) };
+            // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+            let reaped = unsafe { libc::waitpid(child, &raw mut status, 0) };
             if reaped == child || reaped < 0 {
                 break;
             }
@@ -259,18 +259,18 @@ fn send_fd(sock: libc::c_int, fd: libc::c_int) -> bool {
     unsafe {
         let byte: u8 = b'V';
         let iov = libc::iovec {
-            iov_base: &byte as *const u8 as *mut libc::c_void,
+            iov_base: &raw const byte as *mut libc::c_void,
             iov_len: 1,
         };
         // SAFETY: CMSG_SPACE 为纯常量计算，无运行时副作用。
         let mut control =
             [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize];
         let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
+        msg.msg_iov = (&raw const iov).cast_mut();
         msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
         msg.msg_controllen = control.len();
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
         if cmsg.is_null() {
             return false;
         }
@@ -278,11 +278,11 @@ fn send_fd(sock: libc::c_int, fd: libc::c_int) -> bool {
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
         (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as usize;
         std::ptr::copy_nonoverlapping(
-            &fd as *const libc::c_int as *const u8,
+            (&raw const fd).cast::<u8>(),
             libc::CMSG_DATA(cmsg),
             std::mem::size_of::<libc::c_int>(),
         );
-        libc::sendmsg(sock, &msg, 0) == 1
+        libc::sendmsg(sock, &raw const msg, 0) == 1
     }
 }
 
@@ -292,21 +292,21 @@ fn receive_fd(sock: libc::c_int) -> Option<libc::c_int> {
     unsafe {
         let mut byte: u8 = 0;
         let iov = libc::iovec {
-            iov_base: &mut byte as *mut u8 as *mut libc::c_void,
+            iov_base: (&raw mut byte).cast::<libc::c_void>(),
             iov_len: 1,
         };
         // SAFETY: CMSG_SPACE 为纯常量计算，无运行时副作用。
         let mut control =
             [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) } as usize];
         let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
+        msg.msg_iov = (&raw const iov).cast_mut();
         msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
         msg.msg_controllen = control.len();
-        if libc::recvmsg(sock, &mut msg, 0) != 1 {
+        if libc::recvmsg(sock, &raw mut msg, 0) != 1 {
             return None;
         }
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
         if cmsg.is_null()
             || (*cmsg).cmsg_level != libc::SOL_SOCKET
             || (*cmsg).cmsg_type != libc::SCM_RIGHTS
@@ -316,7 +316,7 @@ fn receive_fd(sock: libc::c_int) -> Option<libc::c_int> {
         let mut fd: libc::c_int = -1;
         std::ptr::copy_nonoverlapping(
             libc::CMSG_DATA(cmsg),
-            &mut fd as *mut libc::c_int as *mut u8,
+            (&raw mut fd).cast::<u8>(),
             std::mem::size_of::<libc::c_int>(),
         );
         if fd < 0 { None } else { Some(fd) }

@@ -127,19 +127,12 @@ pub fn is_default_redirect_backend_path(path: &str) -> bool {
     };
 
     let mut parts = rest.split('/').filter(|part| !part.is_empty());
-    let Some(user_id) = parts.next() else {
+    let Ok([user_id, "Android", "data", package_name]) = parts.next_chunk() else {
         return false;
     };
-    if !user_id.chars().all(|ch| ch.is_ascii_digit())
-        || parts.next() != Some("Android")
-        || parts.next() != Some("data")
-    {
+    if !user_id.chars().all(|ch| ch.is_ascii_digit()) {
         return false;
     }
-
-    let Some(package_name) = parts.next() else {
-        return false;
-    };
     is_valid_package_name(package_name) && parts.next() == Some("sdcard") && parts.next().is_none()
 }
 
@@ -246,8 +239,7 @@ pub fn extract_user_id_from_storage_path(path: &str) -> i32 {
     let user_start = PREFIX.len();
     let user_end = path[user_start..]
         .find('/')
-        .map(|idx| user_start + idx)
-        .unwrap_or(path.len());
+        .map_or(path.len(), |idx| user_start + idx);
     if user_start >= user_end {
         return -1;
     }
@@ -281,24 +273,13 @@ pub fn extract_android_private_path_owner(path: &str) -> String {
     };
 
     let mut parts = rest.split('/').filter(|part| !part.is_empty());
-    let Some(user_id) = parts.next() else {
+    let Ok([user_id, "Android", "data" | "media" | "obb", package_name]) = parts.next_chunk()
+    else {
         return String::new();
     };
     if !user_id.chars().all(|ch| ch.is_ascii_digit()) {
         return String::new();
     }
-    if parts.next() != Some("Android") {
-        return String::new();
-    }
-
-    match parts.next() {
-        Some("data" | "media" | "obb") => {}
-        _ => return String::new(),
-    }
-
-    let Some(package_name) = parts.next() else {
-        return String::new();
-    };
     if is_valid_package_name(package_name) {
         package_name.to_string()
     } else {

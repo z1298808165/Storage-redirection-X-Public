@@ -42,6 +42,8 @@ pub fn record_read_only_fuse_operation(
     caller_uid: i32,
     flags: i32,
 ) -> bool {
+    use std::fmt::Write as _;
+
     if context::is_caller_attribution_stopped()
         || context::is_current_caller_scope_active()
             && InterceptHub::instance()
@@ -103,7 +105,7 @@ pub fn record_read_only_fuse_operation(
     }
     if flags >= 0 {
         extra.push_str("|flags=0x");
-        extra.push_str(&format!("{:x}", flags));
+        let _ = write!(extra, "{:x}", flags);
     }
     if !normalized_from.is_empty() && normalized_from != record_path {
         extra.push_str("|from=");

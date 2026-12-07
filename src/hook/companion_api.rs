@@ -6,7 +6,7 @@
 // SCM_RIGHTS 传递后可即时 fchown——文件在应用拿到 fd 之前就是正确属主，
 // 无扫描、无竞态、无修复窗口。
 use crate::zygisk::abi;
-use std::os::unix::io::RawFd;
+use std::os::fd::RawFd;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -46,14 +46,8 @@ fn api_table_resident(api: &abi::Api) -> bool {
     let page_size = page_size as usize;
     let addr = (table as usize) & !(page_size - 1);
     let mut residency: libc::c_uchar = 0;
-    // SAFETY: addr 按页对齐、长度为整页，vec 指向栈上一个字节，mincore 只写入该字节。
-    let ret = unsafe {
-        libc::mincore(
-            addr as *mut libc::c_void,
-            page_size,
-            &mut residency as *mut libc::c_uchar,
-        )
-    };
+    // SAFETY: addr 已向下对齐至页边界，查询长度恰好一页，residency 提供所需的一个输出字节。
+    let ret = unsafe { libc::mincore(addr as *mut libc::c_void, page_size, &raw mut residency) };
     ret == 0
 }
 

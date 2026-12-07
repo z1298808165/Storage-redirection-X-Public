@@ -19,33 +19,27 @@ pub fn is_shared_group_consistent(
     let mut active_configs: Vec<(String, UserProfile)> = Vec::new();
 
     for member in &group_members {
-        let app = match apps.get(member) {
-            Some(app) => app,
-            None => {
-                if should_log_warning {
-                    log::warn!(
-                        "{} shared group missing config: user={} pkg={}",
-                        writer_name,
-                        user_id,
-                        member
-                    );
-                }
-                return false;
+        let Some(app) = apps.get(member) else {
+            if should_log_warning {
+                log::warn!(
+                    "{} shared group missing config: user={} pkg={}",
+                    writer_name,
+                    user_id,
+                    member
+                );
             }
+            return false;
         };
-        let user = match app.user_profiles.get(&user_id) {
-            Some(user) => user,
-            None => {
-                if should_log_warning {
-                    log::warn!(
-                        "{} shared group missing user cfg: user={} pkg={}",
-                        writer_name,
-                        user_id,
-                        member
-                    );
-                }
-                return false;
+        let Some(user) = app.user_profiles.get(&user_id) else {
+            if should_log_warning {
+                log::warn!(
+                    "{} shared group missing user cfg: user={} pkg={}",
+                    writer_name,
+                    user_id,
+                    member
+                );
             }
+            return false;
         };
         active_configs.push((member.clone(), user.clone()));
     }

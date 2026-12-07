@@ -53,9 +53,8 @@ fn register_hyos_runtime(api: &ZygiskNextAPI) -> bool {
     let Some(register_module) = runtime_ref.register_module else {
         return false;
     };
-    // SAFETY: 结构体按 Hyos API 布局构造；registerModule 会在返回前复制。
-    let result =
-        unsafe { register_module(&HYOS_MODULE as *const ZygiskNextHyosModule as *const c_void) };
+    // SAFETY: HYOS_MODULE 是符合注册 ABI 的静态结构，注册回调可在整个调用期间读取它。
+    let result = unsafe { register_module((&raw const HYOS_MODULE).cast::<c_void>()) };
     let ok = result == 0;
     HYOS_REGISTERED.store(ok, Ordering::Release);
     log::info!("zygisk next hyos register result={result}");
@@ -175,8 +174,8 @@ mod tests {
 
     unsafe extern "C" fn mock_register(module: *const c_void) -> i32 {
         assert!(!module.is_null());
-        // SAFETY: mock 只由 register_hyos_runtime 用 HYOS_MODULE 调用。
-        let module = unsafe { &*(module as *const ZygiskNextHyosModule) };
+        // SAFETY: 此测试回调只接收 HYOS_MODULE 的地址，已检查非空，类型与对齐均由该静态对象保证。
+        let module = unsafe { &*module.cast::<ZygiskNextHyosModule>() };
         assert_eq!(module.target_api_version, ZYGISK_NEXT_HYOS_API_VERSION);
         REGISTER_CALLS.fetch_add(1, Ordering::AcqRel);
         0
@@ -199,13 +198,13 @@ mod tests {
     };
 
     unsafe extern "C" fn get_valid_runtime() -> *const ZygiskNextRuntime {
-        &VALID_RUNTIME
+        &raw const VALID_RUNTIME
     }
     unsafe extern "C" fn get_wrong_type_runtime() -> *const ZygiskNextRuntime {
-        &WRONG_TYPE_RUNTIME
+        &raw const WRONG_TYPE_RUNTIME
     }
     unsafe extern "C" fn get_old_version_runtime() -> *const ZygiskNextRuntime {
-        &OLD_VERSION_RUNTIME
+        &raw const OLD_VERSION_RUNTIME
     }
     unsafe extern "C" fn get_null_runtime() -> *const ZygiskNextRuntime {
         std::ptr::null()
@@ -294,7 +293,7 @@ mod tests {
                 api_version: ZYGISK_NEXT_HYOS_API_VERSION,
                 register_module: None,
             };
-            &RUNTIME
+            &raw const RUNTIME
         }
         unsafe extern "C" fn failed_register(_: *const c_void) -> i32 {
             -1
@@ -305,7 +304,7 @@ mod tests {
                 api_version: ZYGISK_NEXT_HYOS_API_VERSION,
                 register_module: Some(failed_register),
             };
-            &RUNTIME
+            &raw const RUNTIME
         }
         assert!(!register_hyos_runtime(&api_with_runtime(missing_register)));
         assert!(!register_hyos_runtime(&api_with_runtime(

@@ -71,7 +71,7 @@ impl FileChangeWaiter {
             if n == 0 {
                 return true;
             }
-            for_each_event(&buffer[..n as usize], |event| {
+            for_each_event(&buffer[..n.cast_unsigned()], |event| {
                 let name = event
                     .name
                     .split(|byte| *byte == 0)
@@ -106,9 +106,14 @@ impl FileChangeWaiter {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: 描述符为有效单元素数组，超时受绝对截止时间约束。
-            let result =
-                unsafe { libc::poll(&mut descriptor, 1, remaining.min(i32::MAX as i64) as i32) };
+            // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+            let result = unsafe {
+                libc::poll(
+                    &raw mut descriptor,
+                    1,
+                    remaining.min(i64::from(i32::MAX)) as i32,
+                )
+            };
             if result < 0 {
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;

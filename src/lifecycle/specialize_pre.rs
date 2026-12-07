@@ -107,7 +107,7 @@ impl RuntimeFlow {
             log::warn!("nice_name empty");
             return None;
         };
-        self.package_name = process.package_name.clone();
+        self.package_name.clone_from(&process.package_name);
         self.app_uid = process.uid;
         self.app_pid = process.pid;
 
@@ -482,16 +482,14 @@ impl RuntimeFlow {
                 is_mapping_mode_only,
             } = route_config;
 
-            let user_id = resolved_profile
-                .as_ref()
-                .map(|resolved| resolved.user_id)
-                .unwrap_or_else(|| platform::user_id_from_uid(self.app_uid));
-            let redirect_base = resolved_profile
-                .as_ref()
-                .map(|resolved| resolved.redirect_target.clone())
-                .unwrap_or_else(|| {
-                    platform::paths::default_redirect_target(&self.package_name, user_id)
-                });
+            let user_id = resolved_profile.as_ref().map_or_else(
+                || platform::user_id_from_uid(self.app_uid),
+                |resolved| resolved.user_id,
+            );
+            let redirect_base = resolved_profile.as_ref().map_or_else(
+                || platform::paths::default_redirect_target(&self.package_name, user_id),
+                |resolved| resolved.redirect_target.clone(),
+            );
             (
                 allowed_real_paths,
                 excluded_real_paths,

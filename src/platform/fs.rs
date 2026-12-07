@@ -49,8 +49,8 @@ pub fn read_all_timeout(fd: c_int, buffer: &mut [u8], timeout: Duration) -> bool
             events: POLLIN,
             revents: 0,
         };
-        // SAFETY: poll_fd 是栈上有效的单元素 pollfd，数量参数与之匹配
-        let ready = unsafe { poll(&mut poll_fd, 1, wait_ms) };
+        // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+        let ready = unsafe { poll(&raw mut poll_fd, 1, wait_ms) };
         if ready < 0 {
             if errno_is(EINTR) {
                 continue;
@@ -64,7 +64,7 @@ pub fn read_all_timeout(fd: c_int, buffer: &mut [u8], timeout: Duration) -> bool
         let n = unsafe {
             read(
                 fd,
-                buffer[total..].as_mut_ptr() as *mut c_void,
+                buffer[total..].as_mut_ptr().cast::<c_void>(),
                 buffer.len() - total,
             )
         };
@@ -77,7 +77,7 @@ pub fn read_all_timeout(fd: c_int, buffer: &mut [u8], timeout: Duration) -> bool
         if n == 0 {
             return false;
         }
-        total += n as usize;
+        total += n.cast_unsigned();
     }
     true
 }
@@ -89,7 +89,7 @@ pub fn write_all(fd: c_int, buffer: &[u8]) -> bool {
         let n = unsafe {
             write(
                 fd,
-                buffer[total..].as_ptr() as *const c_void,
+                buffer[total..].as_ptr().cast::<c_void>(),
                 buffer.len() - total,
             )
         };
@@ -102,7 +102,7 @@ pub fn write_all(fd: c_int, buffer: &[u8]) -> bool {
         if n == 0 {
             return false;
         }
-        total += n as usize;
+        total += n.cast_unsigned();
     }
     true
 }
@@ -173,10 +173,7 @@ pub fn create_directory(path: &str, uid: i32) -> bool {
             break;
         }
 
-        let next = match path[pos..].find('/') {
-            Some(idx) => pos + idx,
-            None => path.len(),
-        };
+        let next = path[pos..].find('/').map_or(path.len(), |idx| pos + idx);
         let part = &path[pos..next];
         current.push('/');
         current.push_str(part);
@@ -205,7 +202,7 @@ pub fn create_directory(path: &str, uid: i32) -> bool {
             // 继承是原生意图本身；写死 1078 只是把原生结果抄一遍，遇到
             // Android/{media,obb} 或厂商改动就会再次偏离。
             unsafe {
-                chown(c_path.as_ptr(), uid as u32, u32::MAX);
+                chown(c_path.as_ptr(), uid.cast_unsigned(), u32::MAX);
             }
         }
 

@@ -74,9 +74,8 @@ fn write_state(
     let path = PathBuf::from(module_paths::MOUNT_INTENT_DIR)
         .join(format!("{}_{}.intent", safe_package, pid));
     let temp = path.with_extension("intent.tmp");
-    let start_time = crate::platform::process_start_time_ticks(pid)
-        .map(|value| value.to_string())
-        .unwrap_or_default();
+    let start_time =
+        crate::platform::process_start_time_ticks(pid).map_or_default(|value| value.to_string());
     let content = format!(
         "state={}\npackage={}\npid={}\nuid={}\napp_start_time={}\nbackend={}\nconfig_version={}\n",
         state,

@@ -204,14 +204,14 @@ impl ElfImg {
             if !is_rela && !is_rel {
                 continue;
             }
-            if reloc.sh_link >= ehdr.e_shnum as u32 {
+            if reloc.sh_link >= u32::from(ehdr.e_shnum) {
                 continue;
             }
             let Some(symtab) = section_header(&self.image, &ehdr, reloc.sh_link as usize) else {
                 continue;
             };
             if symtab.sh_entsize as usize != size_of::<Elf64Sym>()
-                || symtab.sh_link >= ehdr.e_shnum as u32
+                || symtab.sh_link >= u32::from(ehdr.e_shnum)
             {
                 continue;
             }
@@ -274,11 +274,7 @@ fn find_module_load_bias(suffix: &str) -> Option<(usize, String)> {
     let content = std::fs::read_to_string("/proc/self/maps").ok()?;
     for line in content.lines() {
         let mut parts = line.split_whitespace();
-        let addr_range = parts.next()?;
-        let _perms = parts.next()?;
-        let offset_str = parts.next()?;
-        let _dev = parts.next()?;
-        let _inode = parts.next()?;
+        let [addr_range, _, offset_str, _, _] = parts.next_chunk().ok()?;
         let Some(path) = parts.next() else {
             continue;
         };
@@ -299,22 +295,7 @@ fn find_embedded_elf(entry_suffix: &str) -> Option<EmbeddedElf> {
     let mut apk_paths = Vec::new();
     for line in content.lines() {
         let mut parts = line.split_whitespace();
-        let Some(_addr_range) = parts.next() else {
-            continue;
-        };
-        let Some(perms) = parts.next() else {
-            continue;
-        };
-        let Some(_offset_str) = parts.next() else {
-            continue;
-        };
-        let Some(_dev) = parts.next() else {
-            continue;
-        };
-        let Some(_inode) = parts.next() else {
-            continue;
-        };
-        let Some(path) = parts.next() else {
+        let Ok([_, perms, _, _, _, path]) = parts.next_chunk() else {
             continue;
         };
         // 原生入口必须已有可执行映射；资源和 dex 映射不能提供 load bias，避免读取整份 APK。
@@ -374,22 +355,7 @@ fn find_embedded_elf_load_bias(
     let data_end = data_offset.checked_add(data_size)?;
     for line in content.lines() {
         let mut parts = line.split_whitespace();
-        let Some(addr_range) = parts.next() else {
-            continue;
-        };
-        let Some(perms) = parts.next() else {
-            continue;
-        };
-        let Some(offset_str) = parts.next() else {
-            continue;
-        };
-        let Some(_dev) = parts.next() else {
-            continue;
-        };
-        let Some(_inode) = parts.next() else {
-            continue;
-        };
-        let Some(path) = parts.next() else {
+        let Ok([addr_range, perms, offset_str, _, _, path]) = parts.next_chunk() else {
             continue;
         };
         if path != apk_path || !perms.contains('x') {
@@ -519,7 +485,7 @@ fn lookup_dynsym<F: Fn(&[u8]) -> bool>(
         if dynsym.sh_type != SHT_DYNSYM || dynsym.sh_entsize as usize != size_of::<Elf64Sym>() {
             continue;
         }
-        if dynsym.sh_link >= ehdr.e_shnum as u32 {
+        if dynsym.sh_link >= u32::from(ehdr.e_shnum) {
             continue;
         }
         let dynstr = section_header(image, ehdr, dynsym.sh_link as usize)?;
@@ -598,7 +564,7 @@ fn lookup_symtab_section<F: Fn(&[u8]) -> bool>(
     load_bias: usize,
     matches: &F,
 ) -> Option<usize> {
-    if symtab.sh_link >= ehdr.e_shnum as u32 {
+    if symtab.sh_link >= u32::from(ehdr.e_shnum) {
         return None;
     }
     let strtab = section_bytes(image, ehdr, symtab.sh_link as usize)?;
@@ -653,7 +619,7 @@ fn read_struct<T: Copy>(image: &[u8], offset: usize) -> Option<T> {
     if end > image.len() {
         return None;
     }
-    let ptr = image[offset..end].as_ptr() as *const T;
+    let ptr = image[offset..end].as_ptr().cast::<T>();
     Some(unsafe { std::ptr::read_unaligned(ptr) })
 }
 
@@ -662,8 +628,7 @@ fn read_c_bytes(buf: &[u8], offset: usize) -> Option<&[u8]> {
         return None;
     }
     let tail = &buf[offset..];
-    let end = tail.iter().position(|&b| b == 0)?;
-    Some(&tail[..end])
+    tail.split_once(|&byte| byte == 0).map(|(value, _)| value)
 }
 
 fn is_export_symtab_symbol(shndx: u16) -> bool {

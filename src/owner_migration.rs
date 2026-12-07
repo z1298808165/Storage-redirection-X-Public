@@ -154,7 +154,7 @@ fn migrate_all_users() -> MigrationStats {
     };
     let mut user_ids: Vec<i32> = users
         .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|entry| i32::from_ascii_bytes(entry.file_name().as_encoded_bytes()).ok())
         .collect();
     user_ids.sort_unstable();
     for user_id in user_ids {
@@ -192,7 +192,7 @@ fn migrate_category_root(category_root: &str, user_id: i32, stats: &mut Migratio
             stats.unknown_uid_packages = stats.unknown_uid_packages.saturating_add(1);
             continue;
         }
-        let target_uid = (app_id + user_id * PER_USER_RANGE) as u32;
+        let target_uid = (app_id + user_id * PER_USER_RANGE).cast_unsigned();
         let package_root = format!("{category_root}/{package_name}");
         stats.packages = stats.packages.saturating_add(1);
         let fixed = migrate_tree(&package_root, target_uid, stats);

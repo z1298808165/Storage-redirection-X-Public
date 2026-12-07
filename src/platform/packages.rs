@@ -70,7 +70,7 @@ fn decimal(value: &str, field: &str) -> io::Result<i32> {
 // quality-allow(lint-suppression): 仅 daemon 的包清单解析流程使用此资源 ID 解析器。
 #[allow(dead_code)]
 fn signed_resource_id(value: &str, field: &str) -> io::Result<i32> {
-    let digits = value.strip_prefix('-').unwrap_or(value);
+    let digits = value.trim_prefix('-');
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid(field));
     }
@@ -223,9 +223,9 @@ const BASE64URL_ALPHABET: &[u8; 64] =
 pub fn encode_base64(bytes: &[u8]) -> String {
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let first = chunk[0] as u32;
-        let second = chunk.get(1).copied().unwrap_or(0) as u32;
-        let third = chunk.get(2).copied().unwrap_or(0) as u32;
+        let first = u32::from(chunk[0]);
+        let second = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let third = u32::from(chunk.get(2).copied().unwrap_or(0));
         let triple = (first << 16) | (second << 8) | third;
         encoded.push(BASE64URL_ALPHABET[(triple >> 18) as usize & 0x3f] as char);
         encoded.push(BASE64URL_ALPHABET[(triple >> 12) as usize & 0x3f] as char);
@@ -330,7 +330,7 @@ pub fn parse_shared_user_id(reply: &str) -> io::Result<Option<String>> {
     if reply.is_empty() {
         return Ok(None);
     }
-    let value = reply.strip_suffix('\n').unwrap_or(reply);
+    let value = reply.trim_suffix('\n');
     if !value.contains('.') || !valid_package(value) {
         return Err(invalid("shared user identity"));
     }
@@ -364,8 +364,8 @@ pub fn query_with_budget(request: &str, budget: Duration) -> io::Result<String> 
     {
         return Err(invalid("invalid package request"));
     }
-    // SAFETY: geteuid 不读写调用方内存。
-    if unsafe { libc::geteuid() } != 0 {
+
+    if std::os::unix::process::effective_uid() != 0 {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
     let deadline = Instant::now() + budget;
@@ -379,8 +379,8 @@ pub fn query_with_budget(request: &str, budget: Duration) -> io::Result<String> 
             stream.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut length,
+            (&raw mut credentials).cast(),
+            &raw mut length,
         )
     } != 0
     {
@@ -397,12 +397,12 @@ pub fn query_with_budget(request: &str, budget: Duration) -> io::Result<String> 
                 libc::SOL_SOCKET,
                 libc::SO_PEERSEC,
                 label.as_mut_ptr().cast(),
-                &mut label_length,
+                &raw mut label_length,
             )
         } != 0
         || label
             .get(..label_length as usize)
-            .map(|value| value.strip_suffix(&[0]).unwrap_or(value))
+            .map(|value| value.trim_suffix(&[0]))
             != Some(b"u:r:system_server:s0")
     {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
@@ -427,7 +427,7 @@ fn connect(deadline: std::time::Instant) -> io::Result<std::os::unix::net::UnixS
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as _;
     for (dest, source) in address.sun_path.iter_mut().zip(SOCKET_PATH.bytes()) {
-        *dest = source as _;
+        *dest = libc::c_char::from_ne_bytes([source]);
     }
     // SAFETY: socket 不读写调用方内存；返回的描述符在检查成功后立即接管。
     let raw = unsafe {
@@ -446,7 +446,7 @@ fn connect(deadline: std::time::Instant) -> io::Result<std::os::unix::net::UnixS
     if unsafe {
         libc::connect(
             fd.as_raw_fd(),
-            (&address as *const libc::sockaddr_un).cast(),
+            (&raw const address).cast(),
             std::mem::size_of_val(&address) as _,
         )
     } != 0
@@ -462,8 +462,8 @@ fn connect(deadline: std::time::Instant) -> io::Result<std::os::unix::net::UnixS
         };
         loop {
             let timeout = remaining(deadline)?.as_millis().clamp(1, i32::MAX as u128) as i32;
-            // SAFETY: event 指向一个有效 pollfd，数量固定为一。
-            let ready = unsafe { libc::poll(&mut event, 1, timeout) };
+            // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+            let ready = unsafe { libc::poll(&raw mut event, 1, timeout) };
             if ready > 0 {
                 break;
             }
@@ -480,8 +480,8 @@ fn connect(deadline: std::time::Instant) -> io::Result<std::os::unix::net::UnixS
                 fd.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_ERROR,
-                (&mut error as *mut i32).cast(),
-                &mut length,
+                (&raw mut error).cast(),
+                &raw mut length,
             )
         } != 0
         {

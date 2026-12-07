@@ -259,8 +259,8 @@ fn event_reader_loop(fd: i32) {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: poll_fd 指向本栈帧上已初始化的 pollfd；-1 表示无限等待。
-        let ready = unsafe { libc::poll(&mut poll_fd, 1, -1) };
+        // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+        let ready = unsafe { libc::poll(&raw mut poll_fd, 1, -1) };
         if ready < 0 {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             if errno == libc::EINTR {
@@ -378,15 +378,15 @@ fn drain_changed_packages() -> ChangeKind {
     let fd = INOTIFY_FD.load(Ordering::Acquire);
 
     let mut buf = InotifyBuf::new();
-    // SAFETY: 读入 buf 自身的完整区间，长度取自同一数组，不会越界。
-    let len = unsafe { libc::read(fd, buf.0.as_mut_ptr() as *mut _, buf.0.len()) };
+    // SAFETY: buf.0 提供可写的整个数组，转换后的指针与传入的字节数对应同一块存储。
+    let len = unsafe { libc::read(fd, buf.0.as_mut_ptr().cast(), buf.0.len()) };
     if len <= 0 {
         return ChangeKind::None;
     }
 
     let mut changed = false;
     let mut full_change = false;
-    crate::platform::inotify::for_each_event(&buf.0[..len as usize], |event| {
+    crate::platform::inotify::for_each_event(&buf.0[..len.cast_unsigned()], |event| {
         if (event.mask & (libc::IN_IGNORED | libc::IN_MOVE_SELF | libc::IN_DELETE_SELF)) != 0 {
             // 被监视目录被替换或删除后，watch 可能仍绑定旧 inode 而不产生 IN_IGNORED；
             // 立即标记事件通道不可信，靠降级指纹复查发现新目录并恢复功能。
@@ -456,8 +456,7 @@ fn drain_changed_packages() -> ChangeKind {
     }
     let packages = changed_packages()
         .lock()
-        .map(|mut values| std::mem::take(&mut *values).into_iter().collect())
-        .unwrap_or_default();
+        .map_or_default(|mut values| std::mem::take(&mut *values).into_iter().collect());
     if full_change {
         return ChangeKind::Full(packages);
     }

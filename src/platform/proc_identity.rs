@@ -406,8 +406,9 @@ pub fn resolve_launching_app_by_process_group(pid: i32, uid: i32) -> Option<Stri
 fn parse_process_group_leader(cgroup: &str, uid: i32) -> Option<i32> {
     let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
     let mut segments = path.trim().rsplit('/');
-    let leader = segments.next()?.strip_prefix("pid_")?.parse::<i32>().ok()?;
-    let group_uid = segments.next()?.strip_prefix("uid_")?.parse::<i32>().ok()?;
+    let [leader, group_uid] = segments.next_chunk().ok()?;
+    let leader = leader.strip_prefix("pid_")?.parse::<i32>().ok()?;
+    let group_uid = group_uid.strip_prefix("uid_")?.parse::<i32>().ok()?;
     if group_uid != uid || leader <= 0 {
         return None;
     }

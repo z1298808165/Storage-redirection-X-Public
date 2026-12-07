@@ -1,3 +1,4 @@
+#![feature(is_ok_err_or)]
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -297,7 +298,7 @@ fn home_dir() -> Option<PathBuf> {
     env::var_os("USERPROFILE")
         .or_else(|| env::var_os("HOME"))
         .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| !p.is_empty())
 }
 
 fn libcxx_cache_root_from_home(home: &Path) -> PathBuf {
@@ -365,7 +366,7 @@ fn lsplant_cmake_stamp(
 
 fn prepare_lsplant_build_dir(dir: &Path, stamp: &str) -> std::io::Result<PathBuf> {
     let path = dir.join(".srx-cmake-config-stamp");
-    if dir.exists() && !std::fs::read_to_string(&path).is_ok_and(|cached| cached == stamp) {
+    if dir.exists() && std::fs::read_to_string(&path).is_err_or(|cached| cached != stamp) {
         std::fs::remove_dir_all(dir)?;
     }
     std::fs::create_dir_all(dir)?;
@@ -732,8 +733,7 @@ fn should_allow_empty_hooker_dex_with(
 
 fn env_flag(name: &str) -> bool {
     env::var(name)
-        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false)
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
 }
 
 fn collect_java_files(root: &Path) -> Result<Vec<PathBuf>, String> {

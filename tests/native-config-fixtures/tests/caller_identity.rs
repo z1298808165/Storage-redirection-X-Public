@@ -1,3 +1,4 @@
+#![feature(unix_process_user_group_ids)]
 use native_config_fixtures::platform::proc_identity::{AttributionBoundary, RequestIdentity};
 use native_config_fixtures::{caller_context as context, shared_uid_policy as policy};
 
@@ -300,7 +301,7 @@ fn concurrent_and_reused_workers_keep_packages_and_uids_separate() {
 
 #[test]
 fn cross_thread_identity_is_record_only_and_keeps_uid_pid_together() {
-    let self_uid = unsafe { libc::getuid() as i32 };
+    let self_uid = std::os::unix::process::uid().cast_signed();
     let caller_uid = self_uid + 1;
     context::set_current_caller_uid(self_uid);
     context::set_monitor_caller_uid(self_uid);

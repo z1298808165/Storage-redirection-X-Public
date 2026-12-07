@@ -115,7 +115,7 @@ pub(super) fn build_allowed_real_source_candidates(
             candidates.push(anchor_source);
         }
     }
-    candidates.push(backend_source.clone());
+    candidates.push(backend_source);
     candidates
 }
 
@@ -202,14 +202,12 @@ pub(super) fn mountinfo_device_for_target(content: &str, target: &str) -> Option
 pub(super) fn mountinfo_has_target(content: &str, target: &str) -> bool {
     let normalized_target = paths::normalize(target);
     content.lines().any(|line| {
-        mountinfo::parse_entry(line)
-            .map(|entry| {
-                paths::eq_ignore_case(
-                    &paths::normalize(&mountinfo::unescape_field(entry.target)),
-                    &normalized_target,
-                )
-            })
-            .unwrap_or(false)
+        mountinfo::parse_entry(line).is_some_and(|entry| {
+            paths::eq_ignore_case(
+                &paths::normalize(&mountinfo::unescape_field(entry.target)),
+                &normalized_target,
+            )
+        })
     })
 }
 
@@ -237,13 +235,11 @@ pub(super) fn mountinfo_root_is_app_sandbox(
     if package_name.is_empty() {
         return false;
     }
-    mount_source_for_target_from_mountinfo(content, target)
-        .map(|root| {
-            ["Android/data/", "Android/media/", "Android/obb/"]
-                .iter()
-                .any(|prefix| root.contains(&format!("{prefix}{package_name}")))
-        })
-        .unwrap_or(false)
+    mount_source_for_target_from_mountinfo(content, target).is_some_and(|root| {
+        ["Android/data/", "Android/media/", "Android/obb/"]
+            .iter()
+            .any(|prefix| root.contains(&format!("{prefix}{package_name}")))
+    })
 }
 /// 判断挂载点 `target` 上是否已存在 root 精确等于 `expected_root` 的挂载记录。
 ///
@@ -273,9 +269,7 @@ pub(super) fn mountinfo_has_own_private_restore_layer(
 pub(super) fn detach_mount_if_present(target: &str) {
     // 该函数会 umount2 改变挂载表，且被 bind_mount 之间反复调用，必须每次重新读取；
     // 这里只需要判断挂载点是否存在，用存在性探测替代取 source 的整表扫描。
-    let present = read_mountinfo()
-        .map(|content| mountinfo_has_target(&content, target))
-        .unwrap_or(false);
+    let present = read_mountinfo().is_some_and(|content| mountinfo_has_target(&content, target));
     if !present {
         return;
     }

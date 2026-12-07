@@ -24,10 +24,10 @@ pub struct CompanionMountRequest {
 impl CompanionMountRequest {
     pub(super) fn mount_namespace_path(&self) -> String {
         use std::os::fd::AsRawFd;
-        match self.mount_namespace.as_ref() {
-            Some(namespace) => format!("/proc/self/fd/{}", namespace.as_raw_fd()),
-            None => format!("/proc/{}/ns/mnt", self.pid),
-        }
+        self.mount_namespace.as_ref().map_or_else(
+            || format!("/proc/{}/ns/mnt", self.pid),
+            |namespace| format!("/proc/self/fd/{}", namespace.as_raw_fd()),
+        )
     }
 }
 

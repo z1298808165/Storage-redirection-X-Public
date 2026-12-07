@@ -163,7 +163,7 @@ pub(super) fn record_media_hook_install_state(stage: &str) {
     } else {
         boot_id
     };
-    let start_ticks = platform::process_start_time_ticks(pid as i32)
+    let start_ticks = platform::process_start_time_ticks(pid.cast_signed())
         .map_or_else(|| "unknown".to_string(), |ticks| ticks.to_string());
     let record = format!(
         "stage={stage} pid={pid} boot_id={boot_id} start_ticks={start_ticks} boot_completed={boot_completed}\n"

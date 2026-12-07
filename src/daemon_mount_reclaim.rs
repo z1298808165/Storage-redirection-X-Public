@@ -72,13 +72,13 @@ pub fn prune_stale_mount_states() -> usize {
         };
         let app_start_time =
             state_value(&content, "app_start_time=").and_then(|value| value.parse::<u64>().ok());
-        let is_alive = match app_start_time {
-            Some(start) => crate::platform::is_process_instance_alive(pid, start),
-            None => {
+        let is_alive = app_start_time.map_or_else(
+            || {
                 let uid = state_value(&content, "uid=").and_then(|value| value.parse().ok());
                 legacy_state_owner_is_alive(pid, package_name, uid)
-            }
-        };
+            },
+            |start| crate::platform::is_process_instance_alive(pid, start),
+        );
         if is_alive {
             continue;
         }
@@ -149,9 +149,10 @@ pub fn cleanup_all_mount_states() -> bool {
         };
         let app_start_time =
             state_value(&content, "app_start_time=").and_then(|value| value.parse::<u64>().ok());
-        let app_alive = app_start_time
-            .map(|start| crate::platform::is_process_instance_alive(pid, start))
-            .unwrap_or_else(|| std::fs::metadata(format!("/proc/{pid}")).is_ok());
+        let app_alive = app_start_time.map_or_else(
+            || std::fs::metadata(format!("/proc/{pid}")).is_ok(),
+            |start| crate::platform::is_process_instance_alive(pid, start),
+        );
         if app_alive {
             let start = app_start_time.or_else(|| {
                 let start = crate::platform::process_start_time_ticks(pid)?;
@@ -183,9 +184,9 @@ pub(crate) fn state_value<'a>(content: &'a str, prefix: &str) -> Option<&'a str>
 }
 
 pub(crate) fn state_file_pid(path: &std::path::Path, package_name: &str) -> Option<i32> {
-    let stem = path.file_stem()?.to_str()?;
+    let stem = path.file_stem()?.as_encoded_bytes();
     let prefix = format!("{}_", module_paths::sanitize_name(package_name));
-    stem.strip_prefix(&prefix)?.parse().ok()
+    i32::from_ascii_bytes(stem.strip_prefix(prefix.as_bytes())?).ok()
 }
 
 pub(crate) fn legacy_state_owner_is_alive(
@@ -433,9 +434,10 @@ pub(crate) fn prune_stuck_mount_children() {
     let mut alive = Vec::with_capacity(pending.len());
     for child in pending {
         let mut status = 0;
-        // SAFETY: status 是栈上有效的整数，指针在调用期间保持有效；child.pid 只读自
+        // status 是栈上有效的整数，指针在调用期间保持有效；child.pid 只读自
         // 回收列表，不涉及借用。
-        let ret = unsafe { waitpid(child.pid, &mut status, WNOHANG) };
+        // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+        let ret = unsafe { waitpid(child.pid, &raw mut status, WNOHANG) };
         if ret == child.pid {
             log::warn!(
                 "daemon stuck child finally reaped child={} pkg={} status={}",
@@ -530,8 +532,8 @@ pub(crate) fn reap_child(child: i32, nonblocking: bool) -> bool {
         };
     }
     let mut status = 0;
-    // SAFETY: status 为本作用域独占的可变 i32，waitpid 只写这一处；child 为本次 fork 返回的 pid。
-    let ret = unsafe { waitpid(child, &mut status, 0) };
+    // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+    let ret = unsafe { waitpid(child, &raw mut status, 0) };
     if ret < 0 {
         log_errno("daemon waitpid failed");
     }

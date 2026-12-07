@@ -201,7 +201,7 @@ pub fn is_module_sandbox_root(root: &str, package_name: &str) -> bool {
 /// `root` 有两种等价写法：经系统 FUSE 视图时是 `/<user>/...`，经 `/data` 分区视图时是
 /// `/media/<user>/...`。两者表示同一棵存储树，判定前先归一，避免漏判一半。
 fn storage_root_tail(root: &str) -> Option<(&str, &str)> {
-    let rest = root.strip_prefix("/media").unwrap_or(root);
+    let rest = root.trim_prefix("/media");
     let rest = rest.strip_prefix('/')?;
     let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
     if user.is_empty() || !user.bytes().all(|byte| byte.is_ascii_digit()) {

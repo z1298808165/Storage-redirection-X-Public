@@ -339,8 +339,7 @@ pub fn remember_module_fuse_devs<'a>(devs: impl IntoIterator<Item = &'a str>) {
         return;
     };
     let mut lines: Vec<String> = fs::read_to_string(known_devs_path())
-        .map(|content| known_devs_for_boot(&content, &boot_id))
-        .unwrap_or_default();
+        .map_or_default(|content| known_devs_for_boot(&content, &boot_id));
     let mut changed = false;
     for dev in devs {
         if dev.is_empty() || lines.iter().any(|line| line == dev) {
@@ -413,26 +412,30 @@ pub fn ledger_path(package_name: &str, pid: i32) -> String {
 /// `mount` 行以制表符分隔字段、挂载点放最后，读取时再按 [`module_paths::is_safe_mount_target`]
 /// 过滤，避免账本被外部写入后在无关目录上执行卸载。
 pub fn encode(ledger: &MountLedger) -> String {
+    use std::fmt::Write as _;
+
     let mut content = String::new();
-    content.push_str(&format!("schema={}\n", IDENTITY_SCHEMA_VERSION));
-    content.push_str(&format!("package={}\n", ledger.package_name));
-    content.push_str(&format!("target_pid={}\n", ledger.target_pid));
-    content.push_str(&format!("target_start_time={}\n", ledger.target_start_time));
-    content.push_str(&format!(
-        "namespace={}:{}\n",
+    let _ = writeln!(content, "schema={}", IDENTITY_SCHEMA_VERSION);
+    let _ = writeln!(content, "package={}", ledger.package_name);
+    let _ = writeln!(content, "target_pid={}", ledger.target_pid);
+    let _ = writeln!(content, "target_start_time={}", ledger.target_start_time);
+    let _ = writeln!(
+        content,
+        "namespace={}:{}",
         ledger.namespace.dev, ledger.namespace.ino
-    ));
-    content.push_str(&format!("generation={}\n", ledger.generation));
-    content.push_str(&format!("detach_attempts={}\n", ledger.detach_attempts));
+    );
+    let _ = writeln!(content, "generation={}", ledger.generation);
+    let _ = writeln!(content, "detach_attempts={}", ledger.detach_attempts);
     // 字段顺序必须与 decode 严格一致（id、dev、source、挂载点）。少写 dev 会让 decode
     // 把 source 当 dev、把挂载点当 source，最后因缺字段整行被丢弃——账本看起来"存在但
     // 没有挂载记录"，归属判定与 detach 记账会同时失效（2026-11-02 真机：重挂报
     // completed 但运行中应用一层未换）。
     for mount in &ledger.mounts {
-        content.push_str(&format!(
-            "mount={}\t{}\t{}\t{}\n",
+        let _ = writeln!(
+            content,
+            "mount={}\t{}\t{}\t{}",
             mount.mount_id, mount.dev, mount.source, mount.mount_point
-        ));
+        );
     }
     content
 }
@@ -463,10 +466,9 @@ pub fn decode(content: &str) -> Option<MountLedger> {
         .filter_map(|line| line.strip_prefix("mount="))
         .filter_map(|value| {
             let mut parts = value.split('\t');
-            let mount_id = parts.next()?.parse::<u64>().ok()?;
-            let dev = parts.next()?.to_string();
-            let source = parts.next()?;
-            let mount_point = parts.next()?;
+            let [mount_id, dev, source, mount_point] = parts.next_chunk().ok()?;
+            let mount_id = mount_id.parse().ok()?;
+            let dev = dev.to_owned();
             if !module_paths::is_safe_mount_target(mount_point) {
                 return None;
             }

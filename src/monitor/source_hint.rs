@@ -208,16 +208,21 @@ fn remember_private_path_hint_inner(request: PrivatePathHintRequest<'_>) {
         confidence: request.confidence,
     };
 
-    let hints_to_write = if let Ok(mut hints) = RECENT_PRIVATE_OWNER_HINT.lock() {
-        remember_hint_locked(&mut hints, hint.clone());
-        request
-            .persist
-            .then(|| hints.iter().cloned().collect::<Vec<_>>())
-    } else if request.persist {
-        Some(vec![hint.clone()])
-    } else {
-        None
-    };
+    let hints_to_write = RECENT_PRIVATE_OWNER_HINT.lock().map_or_else(
+        |_| {
+            if request.persist {
+                Some(vec![hint.clone()])
+            } else {
+                None
+            }
+        },
+        |mut hints| {
+            remember_hint_locked(&mut hints, hint.clone());
+            request
+                .persist
+                .then(|| hints.iter().cloned().collect::<Vec<_>>())
+        },
+    );
     if let Some(hints_to_write) = hints_to_write {
         write_hint_file(&hints_to_write);
     }
@@ -240,8 +245,7 @@ pub(crate) fn infer_recent_private_owner_identity(
     let recent_hints = RECENT_PRIVATE_OWNER_HINT
         .lock()
         .ok()
-        .map(|hints| hints.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|hints| hints.iter().cloned().collect::<Vec<_>>());
     infer_from_hints(
         recent_hints.iter().chain(persisted_hints.iter()),
         user_id,
@@ -394,8 +398,7 @@ pub(crate) fn infer_recent_path_caller_identity(
     let recent_hints = RECENT_PATH_CALLER_HINT
         .lock()
         .ok()
-        .map(|hints| hints.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|hints| hints.iter().cloned().collect::<Vec<_>>());
     infer_from_path_hints(
         recent_hints.iter().chain(persisted_hints.iter()),
         user_id,
@@ -416,8 +419,7 @@ pub(crate) fn infer_recent_saf_caller_identity(
     let recent_hints = RECENT_PATH_CALLER_HINT
         .lock()
         .ok()
-        .map(|hints| hints.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
+        .map_or_default(|hints| hints.iter().cloned().collect::<Vec<_>>());
     infer_from_path_hints(
         recent_hints.iter().chain(persisted_hints.iter()),
         user_id,
@@ -454,15 +456,11 @@ pub(crate) fn has_recent_public_path_request(normalized_path: &str, user_id: i32
         return false;
     }
     let now_ms = paths::monotonic_ms();
-    if RECENT_PATH_CALLER_HINT
-        .lock()
-        .map(|hints| {
-            hints
-                .iter()
-                .any(|hint| is_recent_write_request_hint(hint, user_id, normalized_path, now_ms))
-        })
-        .unwrap_or(false)
-    {
+    if RECENT_PATH_CALLER_HINT.lock().is_ok_and(|hints| {
+        hints
+            .iter()
+            .any(|hint| is_recent_write_request_hint(hint, user_id, normalized_path, now_ms))
+    }) {
         return true;
     }
     read_path_hint_file()
@@ -537,20 +535,14 @@ pub(crate) fn infer_public_path_package_name(
 
     let storage_root = paths::storage_user_root_for_user(user_id);
     let relative = paths::relative_child_path(normalized_path, &storage_root)?;
-    let components = relative
+    let mut matches = relative
         .split('/')
         .filter(|component| !component.is_empty())
-        .collect::<Vec<_>>();
-
-    let mut matches = components
-        .windows(2)
-        .filter_map(|window| {
-            if window[0] != ".gs" {
-                return None;
-            }
-            let package_name = window[1];
-            is_valid_public_path_package(package_name, user_id).then(|| package_name.to_string())
+        .map_windows(|&[parent, package]| {
+            (parent == ".gs" && is_valid_public_path_package(package, user_id))
+                .then(|| package.to_owned())
         })
+        .flatten()
         .collect::<Vec<_>>();
     matches.sort();
     matches.dedup();

@@ -128,7 +128,7 @@ pub unsafe extern "C" fn srx_should_allow_fuse_private_owner_sqlite_access(
     }
 
     let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
-    media_fuse::should_allow_private_owner_sqlite_access(&path, caller_uid as i32)
+    media_fuse::should_allow_private_owner_sqlite_access(&path, caller_uid.cast_signed())
 }
 
 #[unsafe(no_mangle)]
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn srx_should_allow_fuse_public_mapping_access(
     }
 
     let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
-    media_fuse::should_allow_public_mapping_target_access(&path, caller_uid as i32)
+    media_fuse::should_allow_public_mapping_target_access(&path, caller_uid.cast_signed())
 }
 
 #[unsafe(no_mangle)]
@@ -155,7 +155,7 @@ pub unsafe extern "C" fn srx_should_allow_fuse_own_android_private_path_access(
 
     // SAFETY: 此函数只读取入参指向的 C 字符串且边界由 FFI 调用方保证，非空已在上方校验。
     let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
-    media_fuse::should_allow_own_android_private_path_access(&path, caller_uid as i32)
+    media_fuse::should_allow_own_android_private_path_access(&path, caller_uid.cast_signed())
 }
 
 #[unsafe(no_mangle)]

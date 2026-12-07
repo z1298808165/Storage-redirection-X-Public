@@ -119,12 +119,12 @@ pub fn read_boot_id() -> String {
 
     let file = unique_fd::UniqueFd::new(fd);
     let mut buffer = [0u8; 128];
-    // SAFETY: 只向本地缓冲写入，长度上限留出末位空间。
-    let n = unsafe { libc::read(file.get(), buffer.as_mut_ptr() as *mut _, buffer.len() - 1) };
+    // SAFETY: file 在 read 返回前持有描述符，读取上限取自目标缓冲区自身的容量。
+    let n = unsafe { libc::read(file.get(), buffer.as_mut_ptr().cast(), buffer.len() - 1) };
     if n <= 0 {
         return String::new();
     }
-    let text = String::from_utf8_lossy(&buffer[..n as usize]);
+    let text = String::from_utf8_lossy(&buffer[..n.cast_unsigned()]);
     text.trim_matches(|c| c == ' ' || c == '\n' || c == '\r' || c == '\t')
         .to_string()
 }

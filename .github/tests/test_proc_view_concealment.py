@@ -609,7 +609,7 @@ class AttributePresentationTest(unittest.TestCase):
         ]
         self.assertNotIn("attr.perm =", body, "attr_for_backend 不得改写目录 mode")
         # 属主归一仍保留（落盘统一 1023，见 create_metadata），但只能动 uid/gid。
-        self.assertIn("attr.uid = policy.uid as u32", body)
+        self.assertIn("attr.uid = policy.uid.cast_unsigned()", body)
         self.assertIn("attr.gid = MEDIA_RW_GID", body)
 
     def test_synthetic_virtual_dirs_keep_native_dir_mode(self) -> None:

@@ -146,7 +146,7 @@ class MountMetadataScopeTest(unittest.TestCase):
             self.mount_core,
             "pub(super) fn ensure_app_owned_mapping_target(&self, path: &str, owner_uid: i32)",
         )
-        self.assertIn("chown(c_path.as_ptr(), owner_uid as u32, target_gid)", owned_body)
+        self.assertIn("chown(c_path.as_ptr(), owner_uid.cast_unsigned(), target_gid)", owned_body)
         self.assertIn("chmod(c_path.as_ptr(), target_mode)", owned_body)
 
     def test_scoped_fuse_sessions_are_retired(self) -> None:
@@ -219,9 +219,9 @@ class MountMetadataScopeTest(unittest.TestCase):
         # 系统代写 hook 只负责把 owner 修回应用 UID；1078(ext_data_rw) 与
         # 1023(media_rw) 都是设备上可能出现的原生私有目录组，不能固定覆盖。
         body = function_body(self.runtime, "fn chown_private_path_if_needed(")
-        self.assertIn("st.st_uid == owner_uid as u32", body)
-        self.assertNotIn("st.st_uid == owner_uid as u32 && st.st_gid", body)
-        self.assertIn("owner_uid as u32, u32::MAX", body)
+        self.assertIn("st.st_uid == owner_uid.cast_unsigned()", body)
+        self.assertNotIn("st.st_uid == owner_uid.cast_unsigned() && st.st_gid", body)
+        self.assertIn("owner_uid.cast_unsigned(), u32::MAX", body)
 
     def test_owner_migration_restores_only_private_data_directory_gid(self) -> None:
         # 一次性迁移只把 Android/data 下、owner 正确且无 other 权限位的目录恢复到

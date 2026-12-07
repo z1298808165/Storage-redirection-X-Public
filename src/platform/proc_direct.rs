@@ -71,7 +71,7 @@ pub fn read_proc_file(path: &str, max_bytes: usize) -> Option<String> {
         let n = unsafe {
             libc::syscall(
                 libc::SYS_read,
-                fd as libc::c_long,
+                libc::c_long::from(fd),
                 buffer[total..].as_mut_ptr(),
                 want as libc::c_long,
             )
@@ -81,8 +81,8 @@ pub fn read_proc_file(path: &str, max_bytes: usize) -> Option<String> {
                 // 被信号打断不算失败，重新读同一段剩余区间。
                 continue;
             }
-            // SAFETY: fd 为本函数打开的合法描述符，此处只关闭一次。
-            unsafe { libc::syscall(libc::SYS_close, fd as libc::c_long) };
+            // SAFETY: fd 由本函数打开，该分支关闭后不会再使用它。
+            unsafe { libc::syscall(libc::SYS_close, libc::c_long::from(fd)) };
             return None;
         }
         if n == 0 {
@@ -90,12 +90,12 @@ pub fn read_proc_file(path: &str, max_bytes: usize) -> Option<String> {
         }
         total += n as usize;
     }
-    // SAFETY: fd 为本函数打开的合法描述符，此处只关闭一次。
-    unsafe { libc::syscall(libc::SYS_close, fd as libc::c_long) };
+    // SAFETY: fd 由本函数打开，该分支关闭后不会再使用它。
+    unsafe { libc::syscall(libc::SYS_close, libc::c_long::from(fd)) };
 
     if total == 0 {
         return None;
     }
     buffer.truncate(total);
-    Some(String::from_utf8_lossy(&buffer).into_owned())
+    Some(String::from_utf8_lossy_owned(buffer))
 }

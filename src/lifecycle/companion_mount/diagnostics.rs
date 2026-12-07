@@ -41,11 +41,12 @@ fn read_proc_text(path: &str) -> Option<String> {
     let mut text = String::new();
     let mut buf = [0u8; 1024];
     loop {
-        let n = unsafe { read(file.get(), buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        // SAFETY: file 在 read 返回前持有描述符，读取上限取自目标缓冲区自身的容量。
+        let n = unsafe { read(file.get(), buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
         if n <= 0 {
             break;
         }
-        let Ok(s) = std::str::from_utf8(&buf[..n as usize]) else {
+        let Ok(s) = std::str::from_utf8(&buf[..n.cast_unsigned()]) else {
             break;
         };
         text.push_str(s);

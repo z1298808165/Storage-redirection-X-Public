@@ -58,8 +58,8 @@ unsafe fn module_entry_impl(table: *mut ApiTable, env: *mut jni_sys::JNIEnv) {
     unsafe {
         __android_log_print(
             ANDROID_LOG_INFO,
-            tag.as_ptr() as *const libc::c_char,
-            msg.as_ptr() as *const libc::c_char,
+            tag.as_ptr().cast::<libc::c_char>(),
+            msg.as_ptr().cast::<libc::c_char>(),
         );
     }
     let call_index = ENTRY_CALL_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -107,7 +107,7 @@ unsafe fn module_entry_impl(table: *mut ApiTable, env: *mut jni_sys::JNIEnv) {
     }
 
     let flow_lock = FLOW.get_or_init(|| Mutex::new(RuntimeFlow::new()));
-    let flow_ptr = flow_lock as *const _ as *mut std::ffi::c_void;
+    let flow_ptr = std::ptr::from_ref(flow_lock) as *mut std::ffi::c_void;
     let api = Api::new(table);
 
     let abi = MODULE_ABI.get_or_init(|| ModuleAbi {
@@ -121,7 +121,7 @@ unsafe fn module_entry_impl(table: *mut ApiTable, env: *mut jni_sys::JNIEnv) {
 
     let register = (*table).register_module;
     if let Some(func) = register {
-        let registered = func(table, abi as *const _ as *mut ModuleAbi);
+        let registered = func(table, std::ptr::from_ref(abi).cast_mut());
         if should_log_entry(call_index) || !registered {
             if registered {
                 log::debug!("entry register_module result=ok");

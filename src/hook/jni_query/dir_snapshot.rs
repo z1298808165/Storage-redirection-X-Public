@@ -283,10 +283,7 @@ fn scan_dir(dir: &str) -> DirState {
     let names = read_dir_names(fd);
     // SAFETY: fd 由上方 openat 成功返回且未转移所有权。
     unsafe { libc::close(fd) };
-    match names {
-        Some(names) => DirState::Listed(names),
-        None => DirState::Unlisted,
-    }
+    names.map_or_else(|| DirState::Unlisted, DirState::Listed)
 }
 
 fn read_dir_names(fd: libc::c_int) -> Option<HashSet<Vec<u8>>> {
@@ -299,7 +296,7 @@ fn read_dir_names(fd: libc::c_int) -> Option<HashSet<Vec<u8>>> {
             libc::syscall(
                 libc::SYS_getdents64,
                 fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
                 buf.len(),
             )
         };
@@ -322,8 +319,7 @@ fn read_dir_names(fd: libc::c_int) -> Option<HashSet<Vec<u8>>> {
             let name_end = record[name_start..]
                 .iter()
                 .position(|byte| *byte == 0)
-                .map(|pos| name_start + pos)
-                .unwrap_or(reclen);
+                .map_or(reclen, |pos| name_start + pos);
             let name = &record[name_start..name_end];
             if !name.is_empty() && name != b"." && name != b".." {
                 if names.len() >= DIR_SNAPSHOT_MAX_NAMES {

@@ -6,7 +6,7 @@ pub fn private_mount_namespace(pid: i32) -> Option<std::os::fd::OwnedFd> {
     for entry in std::fs::read_dir("/proc").ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name();
-        let Some(other) = name.to_str().and_then(|name| name.parse::<i32>().ok()) else {
+        let Some(other) = i32::from_ascii_bytes(name.as_encoded_bytes()).ok() else {
             continue;
         };
         if other == pid {

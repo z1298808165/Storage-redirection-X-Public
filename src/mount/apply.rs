@@ -909,6 +909,8 @@ impl MountPlanner {
     ///
     /// 判据只看「属主有、组没有」这一条：组位覆盖了属主位时 MP 就能服务，无需上报。
     fn describe_storage_view(&self, storage_path: &str) -> String {
+        use std::fmt::Write as _;
+
         let mut mounts = String::new();
         for line in read_mountinfo().unwrap_or_default().lines() {
             // 字段：id parent major:minor root mountpoint options ... - fstype source super
@@ -921,13 +923,12 @@ impl MountPlanner {
                 continue;
             }
             let sep = fields
-                .iter()
-                .position(|field| *field == "-")
-                .and_then(|index| {
-                    fields
-                        .get(index + 1)
-                        .zip(fields.get(index + 2))
-                        .map(|(fs_type, source)| (*fs_type, *source))
+                .split_once(|field| *field == "-")
+                .and_then(|(_, tail)| {
+                    let [fs_type, source, ..] = tail else {
+                        return None;
+                    };
+                    Some((*fs_type, *source))
                 });
             if !mounts.is_empty() {
                 mounts.push(',');
@@ -936,12 +937,15 @@ impl MountPlanner {
                 Some((fs_type, source)) => {
                     // source 直接区分服务方：`srx_fuse_host[pid]` 是本模块宿主会话，
                     // `/dev/fuse` 是 MediaProvider 视图——失败到底卡在谁那里一目了然。
-                    mounts.push_str(&format!(
+                    let _ = write!(
+                        mounts,
                         "{}<-{}({},{})",
                         mount_point, fields[3], fs_type, source
-                    ));
+                    );
                 }
-                None => mounts.push_str(&format!("{}<-{}(?)", mount_point, fields[3])),
+                None => {
+                    let _ = write!(mounts, "{}<-{}(?)", mount_point, fields[3]);
+                }
             }
         }
         let root_chain = [
@@ -958,8 +962,9 @@ impl MountPlanner {
         // 宿主会话的策略登记快照：uid-0 请求走 namespace 回退，若应用 uid 尚未出现在
         // fingerprints 里，说明本轮挂载的策略登记还没落到宿主会话——恢复的 ENOENT
         // 即 fail-closed 所致，而不是 MP 拒绝。
-        let fingerprints = crate::fuse_host::read_host_session_view()
-            .map(|view| {
+        let fingerprints = crate::fuse_host::read_host_session_view().map_or_else(
+            || "host_session=none".to_string(),
+            |view| {
                 let registered: Vec<String> = view
                     .policy_fingerprints
                     .keys()
@@ -969,10 +974,10 @@ impl MountPlanner {
                     "uids=[{}] app_uid_registered={}",
                     registered.join(","),
                     view.policy_fingerprints
-                        .contains_key(&(self.app_uid as u32))
+                        .contains_key(&self.app_uid.cast_unsigned())
                 )
-            })
-            .unwrap_or_else(|| "host_session=none".to_string());
+            },
+        );
         format!(
             "mounts=[{}] root_view={} host_policy={}",
             mounts, root_chain, fingerprints
@@ -1062,7 +1067,7 @@ impl MountPlanner {
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
-                if metadata.uid() != self.app_uid as u32 {
+                if metadata.uid() != self.app_uid.cast_unsigned() {
                     continue;
                 }
                 let mode = metadata.permissions().mode() & 0o7777;
@@ -1082,8 +1087,7 @@ impl MountPlanner {
                 // 复核读回的 mode 才是 MP 实际会看到的值：chmod 成功后语义由它决定，
                 // 失败时这里仍然会命中，两步不需要各写一份判据。
                 let verified = std::fs::symlink_metadata(&path)
-                    .map(|metadata| metadata.permissions().mode() & 0o7777)
-                    .unwrap_or(mode);
+                    .map_or(mode, |metadata| metadata.permissions().mode() & 0o7777);
                 if verified & owner_bits_for_group == owner_bits_for_group {
                     continue;
                 }

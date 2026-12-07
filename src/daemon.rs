@@ -288,7 +288,7 @@ impl FileMonitorSync {
             unsafe {
                 libc::write(
                     self.request_event_fd,
-                    value.as_ptr() as *const libc::c_void,
+                    value.as_ptr().cast::<libc::c_void>(),
                     value.len(),
                 );
             }
@@ -540,11 +540,7 @@ fn retire_legacy_scoped_sessions() -> usize {
     };
     let mut retired = 0usize;
     for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|value| value.parse::<i32>().ok())
-        else {
+        let Some(pid) = i32::from_ascii_bytes(entry.file_name().as_encoded_bytes()).ok() else {
             continue;
         };
         if pid <= 1 {
@@ -572,24 +568,18 @@ fn retire_legacy_scoped_sessions() -> usize {
     // SIGKILL 对 D 态进程可能延迟生效：短暂等待后复查，仍存活说明清理被内核阻塞。
     // 留痕而不是静默返回，下一次 daemon 启动会再次尝试。
     std::thread::sleep(std::time::Duration::from_millis(100));
-    let survivors = std::fs::read_dir("/proc")
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .and_then(|value| value.parse::<i32>().ok())
-                        .is_some_and(|pid| {
-                            pid > 1
-                                && std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                                    .is_ok_and(|comm| comm.trim() == LEGACY_SCOPED_COMM)
-                        })
+    let survivors = std::fs::read_dir("/proc").map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|entry| {
+                i32::from_ascii_bytes(entry.file_name().as_encoded_bytes()).is_ok_and(|pid| {
+                    pid > 1
+                        && std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                            .is_ok_and(|comm| comm.trim() == LEGACY_SCOPED_COMM)
                 })
-                .count()
-        })
-        .unwrap_or(0);
+            })
+            .count()
+    });
     if survivors > 0 {
         log::warn!("daemon legacy scoped fuse sessions survived retire count={survivors}");
     }
@@ -605,16 +595,11 @@ fn retire_legacy_scoped_sessions() -> usize {
 /// collector 进程按 socket 事件维护，直接写会与其文件偏移竞争。
 fn install_daemon_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        let location = info
-            .location()
-            .map(|loc| format!("{}:{}", loc.file(), loc.line()))
-            .unwrap_or_else(|| "unknown".to_string());
-        let message = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|value| (*value).to_string())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "non-string panic payload".to_string());
+        let location = info.location().map_or_else(
+            || "unknown".to_string(),
+            |loc| format!("{}:{}", loc.file(), loc.line()),
+        );
+        let message = info.payload_as_str().unwrap_or("non-string panic payload");
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -905,10 +890,11 @@ pub fn main_entry() -> i32 {
             // 触发的场景会把周期头反复清零，绕回判定永不成立，续跑退化为永续轮询
             // （真机实测：含 full_change 时 11 分钟零次 cycle drained）。
             let fresh_batch = host_changed;
-            let packages = match &control_reconcile {
-                Some(request) => request.packages.as_deref(),
-                None => changed_packages.as_deref(),
-            };
+            let packages = control_reconcile
+                .as_ref()
+                .map_or(changed_packages.as_deref(), |request| {
+                    request.packages.as_deref()
+                });
             let (mounts_changed, reconcile_incomplete, failed) = reconcile_running_apps(
                 current,
                 mode,
@@ -993,9 +979,9 @@ pub fn main_entry() -> i32 {
             .saturating_add(PERIODIC_RECONCILE_INTERVAL_MS)
             .min(last_fingerprint_check_ms.saturating_add(CONFIG_FINGERPRINT_FALLBACK_INTERVAL_MS))
             .min(
-                crate::mount::own_private_pending::next_due_delay_ms()
-                    .map(|delay| crate::platform::paths::monotonic_ms().saturating_add(delay))
-                    .unwrap_or(i64::MAX),
+                crate::mount::own_private_pending::next_due_delay_ms().map_or(i64::MAX, |delay| {
+                    crate::platform::paths::monotonic_ms().saturating_add(delay)
+                }),
             )
             .min(
                 fallback_file_monitor
@@ -1130,7 +1116,7 @@ fn wait_for_daemon_events(
         unsafe {
             libc::read(
                 control_wake_fd,
-                &mut value as *mut u64 as *mut libc::c_void,
+                (&raw mut value).cast::<libc::c_void>(),
                 std::mem::size_of::<u64>(),
             );
         }
@@ -1208,8 +1194,12 @@ fn wait_for_file_monitor_events(sync: &FileMonitorSync, monitor: &RegularAppMoni
     let now_ms = crate::platform::paths::monotonic_ms();
     let poll_timeout_ms = monitor
         .next_wakeup_deadline_ms()
-        .map(|deadline| deadline.saturating_sub(now_ms).clamp(1, i64::MAX) as u64)
-        .unwrap_or(FILE_MONITOR_IDLE_WAIT_MS)
+        .map_or(FILE_MONITOR_IDLE_WAIT_MS, |deadline| {
+            deadline
+                .saturating_sub(now_ms)
+                .clamp(1, i64::MAX)
+                .cast_unsigned()
+        })
         .min(FILE_MONITOR_IDLE_WAIT_MS);
     let mut fds = [
         libc::pollfd {
@@ -1242,7 +1232,7 @@ fn wait_for_file_monitor_events(sync: &FileMonitorSync, monitor: &RegularAppMoni
         unsafe {
             libc::read(
                 sync.request_event_fd,
-                &mut value as *mut u64 as *mut libc::c_void,
+                (&raw mut value).cast::<libc::c_void>(),
                 std::mem::size_of::<u64>(),
             );
         }
@@ -1533,14 +1523,11 @@ fn reconcile_running_apps(
             if let Some(priority_packages) = changed_packages {
                 plans.sort_by_key(|plan| {
                     (
-                        if priority_packages
-                            .iter()
-                            .any(|package| package == &plan.request.package_name)
-                        {
-                            0u8
-                        } else {
-                            1u8
-                        },
+                        u8::from(
+                            !priority_packages
+                                .iter()
+                                .any(|package| package == &plan.request.package_name),
+                        ),
                         plan.identity(),
                     )
                 });
@@ -1691,11 +1678,11 @@ fn reconcile_running_apps(
                     || crate::mount_ledger::load(&plan.request.package_name, plan.request.pid)
                         .is_some()
                     || (mode == ReconcileMode::Forced || incremental_change || full_change)
-                        && !crate::fuse_host::saved_view_targets(
+                        && crate::fuse_host::saved_view_targets(
                             plan.request.pid,
                             platform::user_id_from_uid(plan.request.uid),
                         )
-                        .is_ok_and(|targets| targets.is_empty())
+                        .is_err_or(|targets| !targets.is_empty())
                 {
                     if execute_mount_request(&plan.request, plan.start_time_ticks, false) {
                         disabled += 1;
@@ -2179,7 +2166,7 @@ impl SystemPidScanner {
             let _ = writeln!(lines, "{pid} {uid} {package}");
             if let Ok(tasks) = std_fs::read_dir(format!("/proc/{pid}/task")) {
                 for task in tasks.flatten() {
-                    if let Ok(tid) = task.file_name().to_string_lossy().parse::<i32>()
+                    if let Ok(tid) = i32::from_ascii_bytes(task.file_name().as_encoded_bytes())
                         && tid != pid
                     {
                         let _ = writeln!(lines, "{tid} {uid} {package}");
@@ -2280,7 +2267,7 @@ fn spawn_system_pid_scanner() {
 /// 等待，功能不受影响。
 fn wait_for_identity_demand(demand_fd: i32, timeout_ms: i64) -> bool {
     if demand_fd < 0 {
-        thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+        thread::sleep(Duration::from_millis(timeout_ms.max(1).cast_unsigned()));
         return false;
     }
     let mut poll_fd = libc::pollfd {
@@ -2288,9 +2275,9 @@ fn wait_for_identity_demand(demand_fd: i32, timeout_ms: i64) -> bool {
         events: libc::POLLIN,
         revents: 0,
     };
-    let timeout = timeout_ms.clamp(1, i32::MAX as i64) as libc::c_int;
-    // SAFETY: poll_fd 指向本栈帧上已初始化的 pollfd；超时值已夹到 i32 范围。
-    let ready = unsafe { libc::poll(&mut poll_fd, 1, timeout) };
+    let timeout = timeout_ms.clamp(1, i64::from(i32::MAX)) as libc::c_int;
+    // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+    let ready = unsafe { libc::poll(&raw mut poll_fd, 1, timeout) };
     if ready <= 0 {
         return false;
     }
@@ -2299,7 +2286,7 @@ fn wait_for_identity_demand(demand_fd: i32, timeout_ms: i64) -> bool {
     unsafe {
         libc::read(
             demand_fd,
-            &mut value as *mut u64 as *mut libc::c_void,
+            (&raw mut value).cast::<libc::c_void>(),
             std::mem::size_of::<u64>(),
         );
     }
@@ -2349,7 +2336,7 @@ fn list_proc_pids() -> Option<Vec<i32>> {
     let entries = std_fs::read_dir("/proc").ok()?;
     let mut pids: Vec<i32> = entries
         .flatten()
-        .filter_map(|entry| entry.file_name().to_string_lossy().parse().ok())
+        .filter_map(|entry| i32::from_ascii_bytes(entry.file_name().as_encoded_bytes()).ok())
         .collect();
     pids.sort_unstable();
     Some(pids)
@@ -2387,7 +2374,7 @@ fn pre_register_all_configured_apps(config: &SettingsHub, config_version: u64) {
             let proc = AppProcess {
                 pid: 0,
                 uid,
-                package_name: package_name.clone(),
+                package_name,
                 is_uninterruptible: false,
             };
             let request = build_request(&proc, config_version, &snapshot);
@@ -2507,13 +2494,11 @@ fn list_app_processes() -> io::Result<Vec<AppProcess>> {
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         // /proc 每轮都有数百个目录项，这里只借用文件名判断，不再为每个目录项分配 String。
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if name.is_empty() || !name.bytes().all(|ch| ch.is_ascii_digit()) {
+        let name = file_name.as_encoded_bytes();
+        if !name.iter().all(u8::is_ascii_digit) {
             continue;
         }
-        let Ok(pid) = name.parse::<i32>() else {
+        let Ok(pid) = i32::from_ascii_bytes(name) else {
             continue;
         };
         // 先读 status 取 uid：/proc 中绝大多数是内核线程与系统进程。

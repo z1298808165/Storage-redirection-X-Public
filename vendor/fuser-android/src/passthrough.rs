@@ -1,5 +1,5 @@
 use std::os::fd::AsFd;
-use std::os::unix::io::AsRawFd;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::Weak;
 
@@ -37,8 +37,7 @@ pub struct BackingId {
 impl BackingId {
     pub(crate) fn create(channel: &Arc<DevFuse>, fd: impl AsFd) -> std::io::Result<Self> {
         if !cfg!(any(target_os = "linux", target_os = "android")) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            return Err(std::io::Error::other(
                 "backing IDs are only supported on Linux-like targets",
             ));
         }

@@ -1,3 +1,4 @@
+#![feature(iter_next_chunk)]
 // 应用访问自身 Android 私有目录判定 harness（由 Python 注入真实函数后 rustc 独立编译运行）。
 //
 // 回归背景（2026-09 真机报障，修复见提交 23388f01）：MediaProvider 非 BPF 模式下

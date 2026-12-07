@@ -162,9 +162,7 @@ pub(super) fn apply_create_metadata(path: &Path, metadata: CreateMetadata) -> Re
 
 /// 路径本身是否为符号链接（不跟随）。
 fn is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false)
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
 pub(super) fn fix_existing_path_metadata(
@@ -182,7 +180,7 @@ pub(super) fn fix_existing_path_metadata(
     let metadata = create_metadata(
         MEDIA_RW_UID,
         MEDIA_RW_GID,
-        owner_uid as u32,
+        owner_uid.cast_unsigned(),
         mode,
         is_shared_public_backend,
         false,
@@ -257,8 +255,8 @@ pub(super) fn chown_path(path: &Path, uid: u32, gid: u32) -> Result<(), Errno> {
 
 pub(super) fn truncate_path(path: &Path, size: u64) -> Result<(), Errno> {
     let c_path = cstring_path(path)?;
-    // SAFETY: c_path 以 NUL 结尾，并在 truncate 调用期间保持有效。
-    if unsafe { libc::truncate(c_path.as_ptr(), size as libc::off_t) } == 0 {
+    // SAFETY: c_path 持有 NUL 结尾的路径到 truncate 返回，文件长度以 off_t 传值。
+    if unsafe { libc::truncate(c_path.as_ptr(), size.cast_signed()) } == 0 {
         Ok(())
     } else {
         Err(errno_from_code(last_errno()))
@@ -285,16 +283,16 @@ pub(super) fn utimens_path(
 
 fn time_or_now_to_timespec(value: Option<TimeOrNow>) -> libc::timespec {
     match value {
-        Some(TimeOrNow::SpecificTime(time)) => match time.duration_since(UNIX_EPOCH) {
-            Ok(duration) => libc::timespec {
-                tv_sec: duration.as_secs() as libc::time_t,
-                tv_nsec: duration.subsec_nanos() as libc::c_long,
-            },
-            Err(_) => libc::timespec {
+        Some(TimeOrNow::SpecificTime(time)) => time.duration_since(UNIX_EPOCH).map_or(
+            libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             },
-        },
+            |duration| libc::timespec {
+                tv_sec: duration.as_secs().cast_signed(),
+                tv_nsec: libc::c_long::from(duration.subsec_nanos()),
+            },
+        ),
         Some(TimeOrNow::Now) => libc::timespec {
             tv_sec: 0,
             tv_nsec: libc::UTIME_NOW as libc::c_long,

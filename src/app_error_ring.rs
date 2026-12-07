@@ -67,15 +67,15 @@ fn resolve_api() -> Option<LogApi> {
     unsafe {
         let open = libc::dlsym(
             libc::RTLD_DEFAULT,
-            c"android_logger_list_open".as_ptr() as *const c_char,
+            c"android_logger_list_open".as_ptr().cast::<c_char>(),
         );
         let read = libc::dlsym(
             libc::RTLD_DEFAULT,
-            c"android_logger_list_read".as_ptr() as *const c_char,
+            c"android_logger_list_read".as_ptr().cast::<c_char>(),
         );
         let free = libc::dlsym(
             libc::RTLD_DEFAULT,
-            c"android_logger_list_free".as_ptr() as *const c_char,
+            c"android_logger_list_free".as_ptr().cast::<c_char>(),
         );
         if open.is_null() || read.is_null() || free.is_null() {
             return None;
@@ -171,7 +171,7 @@ fn stop_stray_collectors() {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|text| text.parse::<i32>().ok()) else {
+        let Some(pid) = i32::from_ascii_bytes(name.as_encoded_bytes()).ok() else {
             continue;
         };
         let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
@@ -210,8 +210,8 @@ fn run(api: LogApi) {
         let mut buf = vec![0u8; READ_BUF_BYTES];
         loop {
             let read =
-                // SAFETY: 调用方已保证指针与长度有效。
-                unsafe { (api.read)(list, buf.as_mut_ptr() as *mut c_void, buf.len() as c_int) };
+                // SAFETY: list 是成功打开的日志句柄，缓冲区及其字节容量在 read 返回前有效。
+                unsafe { (api.read)(list, buf.as_mut_ptr().cast::<c_void>(), buf.len() as c_int) };
             if read <= 0 {
                 break;
             }
@@ -239,22 +239,22 @@ fn log_failure_throttled(last: &mut i64, stage: &str) {
 /// 信号，其余一律丢弃（包括其它 tag 的 E 级噪声）。
 fn format_entry(raw: &[u8]) -> Option<String> {
     let header = raw.get(..std::mem::size_of::<LoggerEntry>())?;
-    // SAFETY: LoggerEntry 是 POD，且上面已确认长度足够；按 unaligned 读取避免对齐假设。
-    let entry = unsafe { std::ptr::read_unaligned(header.as_ptr() as *const LoggerEntry) };
+    // SAFETY: header 已截到一个 LoggerEntry 的长度；字段是整数，读取不要求输入地址对齐。
+    let entry = unsafe { std::ptr::read_unaligned(header.as_ptr().cast::<LoggerEntry>()) };
     let hdr = entry.hdr_size as usize;
     let len = entry.len as usize;
     let payload = raw.get(hdr..hdr.checked_add(len)?)?;
     if payload.is_empty() {
         return None;
     }
-    let priority = payload[0] as i32;
+    let priority = i32::from(payload[0]);
     let rest = &payload[1..];
-    let tag_end = rest.iter().position(|byte| *byte == 0)?;
-    let tag = std::str::from_utf8(&rest[..tag_end]).ok()?;
+    let (tag, message) = rest.split_once(|byte| *byte == 0)?;
+    let tag = std::str::from_utf8(tag).ok()?;
     if !accepted(tag, priority) {
         return None;
     }
-    let message = String::from_utf8_lossy(&rest[tag_end + 1..]);
+    let message = String::from_utf8_lossy(message);
     // logd 的 payload 自带行尾换行；再补一个会让每条记录之间多出空行。旧 logcat 的
     // ring 是每行一条，诊断归档按行读，空行会被当成独立记录。
     let message = message.trim_end_matches(['\0', '\n']);
@@ -289,9 +289,9 @@ fn priority_char(priority: i32) -> char {
 fn format_threadtime(entry: &LoggerEntry, priority: i32, tag: &str, message: &str) -> String {
     // SAFETY: 目标为 POD（C 结构/数组），全零是合法初值。
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let secs = entry.sec as libc::time_t;
-    // SAFETY: localtime_r 写入调用方提供的 tm，不保留指针。
-    let converted = unsafe { libc::localtime_r(&secs, &mut tm) };
+    let secs = libc::time_t::from(entry.sec);
+    // SAFETY: 输入 time_t 与输出 tm 是两个独立的栈变量，均存活至 localtime_r 返回。
+    let converted = unsafe { libc::localtime_r(&raw const secs, &raw mut tm) };
     let millis = entry.nsec / 1_000_000;
     if converted.is_null() {
         return format!(
@@ -331,7 +331,7 @@ struct RingWriter {
 
 impl RingWriter {
     fn new(path: String) -> Self {
-        let bytes = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        let bytes = fs::metadata(&path).map_or(0, |meta| meta.len());
         Self {
             path,
             file: None,
@@ -364,7 +364,7 @@ impl RingWriter {
             .open(&self.path)
         {
             Ok(file) => {
-                self.bytes = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+                self.bytes = file.metadata().map_or(0, |meta| meta.len());
                 self.file = Some(file);
                 true
             }

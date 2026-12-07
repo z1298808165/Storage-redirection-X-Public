@@ -263,7 +263,7 @@ impl InterceptHub {
             return;
         }
 
-        let uid = unsafe { libc::getuid() as i32 };
+        let uid = std::os::unix::process::uid().cast_signed();
         let should_monitor = SettingsHub::instance().should_monitor(&package_name, uid);
         let was_monitoring = self.is_monitor_enabled.load(Ordering::Relaxed);
         if should_monitor && !was_monitoring {

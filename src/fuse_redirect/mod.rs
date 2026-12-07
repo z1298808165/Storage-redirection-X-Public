@@ -369,8 +369,9 @@ fn is_system_reader_uid(uid: u32) -> bool {
         ]
         .iter()
         .any(|package| {
-            policy::package_uid(package)
-                .is_some_and(|app_id| app_id >= 10000 && uid % 100000 == app_id as u32 % 100000)
+            policy::package_uid(package).is_some_and(|app_id| {
+                app_id >= 10000 && uid % 100000 == app_id.cast_unsigned() % 100000
+            })
         })
 }
 
@@ -534,11 +535,10 @@ impl FuseRedirectFs {
     // rename 覆盖或 unlink 后路径已失效，fd 属性仍从打开的后端文件读取。
     fn open_file_for_inode(&self, ino: INodeNo, fh: Option<fuser::FileHandle>) -> Option<OpenFile> {
         let state = self.state.read().unwrap_or_else(|err| err.into_inner());
-        if let Some(fh) = fh {
-            state.files.get(&fh.0).filter(|file| file.ino == ino)
-        } else {
-            state.files.values().find(|file| file.ino == ino)
-        }
+        fh.map_or_else(
+            || state.files.values().find(|file| file.ino == ino),
+            |fh| state.files.get(&fh.0).filter(|file| file.ino == ino),
+        )
         .cloned()
     }
 
@@ -555,8 +555,8 @@ impl FuseRedirectFs {
         if !policy.is_file_monitor_enabled {
             return None;
         }
-        let uid = req.uid() as i32;
-        let pid = req.pid() as i32;
+        let uid = req.uid().cast_signed();
+        let pid = req.pid().cast_signed();
         let task = crate::platform::proc_identity::read_request_task(pid, uid);
         let Some(task) = task else {
             return Some(RequesterIdentity::unresolved(uid, pid));
@@ -603,7 +603,7 @@ impl FuseRedirectFs {
                 log::info!(
                     "fuse policy inode fallback uid=0 pid={} ino={} rel={} app_uid={} pkg={} count={}",
                     req.pid(),
-                    ino.map(|value| value.0).unwrap_or(0),
+                    ino.map_or(0, |value| value.0),
                     rel.unwrap_or(""),
                     cached_uid,
                     cached_policy.package_name,
@@ -630,7 +630,7 @@ impl FuseRedirectFs {
             state.inode_policy_uids.get(&ino.0).copied()?
         };
         let owner_policy = self.policy.for_uid_exact(owner_uid)?;
-        if owner_policy.uid as u32 == requester_uid {
+        if owner_policy.uid.cast_unsigned() == requester_uid {
             return None;
         }
         log::debug!(
@@ -651,7 +651,7 @@ impl FuseRedirectFs {
         // 跨进程 fstat 回退以「应用属主」为唯一可信登记：系统身份（MP/media/root）
         // 的解析晚到、失败（attr ENOENT 时 remember 已先行执行）或视图不同，都不得
         // 覆盖已登记的应用属主；应用属主之间先到者保留。
-        let uid = policy.uid as u32;
+        let uid = policy.uid.cast_unsigned();
         let is_app_uid = uid >= 10000;
         if let Some(&existing) = state.inode_policy_uids.get(&ino.0)
             && (!is_app_uid || (existing >= 10000 && existing != uid))
@@ -707,7 +707,7 @@ impl FuseRedirectFs {
         state.inode_backends.insert(
             ino.0,
             InodeBackendCacheEntry {
-                owner_uid: policy.uid as u32,
+                owner_uid: policy.uid.cast_unsigned(),
                 policy_fingerprint: policy.fingerprint,
                 inode_rel,
                 operation,
@@ -760,7 +760,7 @@ impl FuseRedirectFs {
         {
             let state = self.state.read().unwrap_or_else(|err| err.into_inner());
             if let Some(entry) = state.inode_backends.get(&ino.0)
-                && entry.owner_uid == policy.uid as u32
+                && entry.owner_uid == policy.uid.cast_unsigned()
                 && entry.policy_fingerprint == policy.fingerprint
                 && entry.inode_rel == rel
                 && entry.operation == operation
@@ -828,7 +828,7 @@ impl FuseRedirectFs {
             .backend_for_ino(policy, ino, operation)
             .inspect_err(|&errno| {
                 let rel = self.path_for_ino(ino);
-                self.log_reply_error(op, policy.uid as u32, rel.as_deref(), errno);
+                self.log_reply_error(op, policy.uid.cast_unsigned(), rel.as_deref(), errno);
             })?;
         let c_path = metadata::cstring_path(&backend.path)?;
         action(&c_path)
@@ -944,7 +944,7 @@ impl FuseRedirectFs {
         let metadata = std::fs::symlink_metadata(&backend.path).map_err(errno_from_io)?;
         let mut attr = file_attr_from_metadata(ino, metadata);
         if backend.is_shared_public_backend {
-            attr.uid = policy.uid as u32;
+            attr.uid = policy.uid.cast_unsigned();
             attr.gid = MEDIA_RW_GID;
             // **不改写目录 mode**：这里曾经无条件把目录权限压成 `SHARED_PUBLIC_DIR_MODE`
             // (02770)，但该常量是「我们新建目录时落盘的权限」，用它覆盖**已存在**节点的
@@ -970,7 +970,11 @@ impl FuseRedirectFs {
                 Ok(attr)
             }
             Err(errno) if errno.code() == libc::ENOENT && policy.is_virtual_dir(&backend.rel) => {
-                Ok(synthetic_dir_attr(ino, policy.uid as u32, MEDIA_RW_GID))
+                Ok(synthetic_dir_attr(
+                    ino,
+                    policy.uid.cast_unsigned(),
+                    MEDIA_RW_GID,
+                ))
             }
             Err(errno) => Err(errno),
         }
@@ -1015,7 +1019,7 @@ impl FuseRedirectFs {
         match self.visible_attr_for_backend(policy, ino, &backend) {
             Ok(attr) => reply.entry(&ENTRY_TTL, &attr, Generation(0)),
             Err(errno) => {
-                self.log_reply_error("lookup", policy.uid as u32, Some(rel), errno);
+                self.log_reply_error("lookup", policy.uid.cast_unsigned(), Some(rel), errno);
                 let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
                 Self::remove_lookup_locked(&mut state, ino, 1);
                 reply.error(errno);
@@ -1038,7 +1042,7 @@ impl FuseRedirectFs {
         let owner_uid = if !crate::metadata_repair::enabled() {
             -1
         } else if backend.is_shared_public_backend {
-            MEDIA_RW_UID as i32
+            MEDIA_RW_UID.cast_signed()
         } else {
             policy.uid
         };
@@ -1055,9 +1059,9 @@ impl FuseRedirectFs {
             // 这里只修「本会话刚创建」的层级。
             if !existed {
                 let metadata = create_metadata(
-                    policy.uid as u32,
+                    policy.uid.cast_unsigned(),
                     MEDIA_RW_GID,
-                    policy.uid as u32,
+                    policy.uid.cast_unsigned(),
                     MAPPED_DIR_MODE,
                     backend.is_shared_public_backend,
                     backend.is_app_private_backend,

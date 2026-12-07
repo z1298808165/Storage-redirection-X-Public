@@ -47,7 +47,7 @@ jobs:
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-17
+          toolchain: nightly-2026-12-06
           components: rustfmt, clippy
 
       - name: Run release quality gate
@@ -191,7 +191,7 @@ jobs:
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-17
+          toolchain: nightly-2026-12-06
           targets: aarch64-linux-android
 
       - name: Run build script tests
@@ -451,7 +451,7 @@ jobs:
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-17
+          toolchain: nightly-2026-12-06
           targets: x86_64-linux-android
           components: clippy
 

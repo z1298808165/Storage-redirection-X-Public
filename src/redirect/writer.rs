@@ -731,11 +731,9 @@ fn append_raw_profile_paths(
 ) {
     for raw_path in raw_paths {
         let raw_path = raw_path.trim();
-        let (excluded, body) = if let Some(stripped) = raw_path.strip_prefix('!') {
-            (true, stripped.trim_start())
-        } else {
-            (false, raw_path)
-        };
+        let (excluded, body) = raw_path
+            .strip_prefix('!')
+            .map_or((false, raw_path), |stripped| (true, stripped.trim_start()));
         if excluded && !allow_wildcards {
             continue;
         }
@@ -776,11 +774,10 @@ fn expand_wildcard_mount_fallback_rules(
         if trimmed.is_empty() {
             continue;
         }
-        let (excluded, body) = if let Some(stripped) = trimmed.strip_prefix('!') {
-            (true, stripped.trim_start().to_string())
-        } else {
-            (false, trimmed.to_string())
-        };
+        let (excluded, body) = trimmed.strip_prefix('!').map_or_else(
+            || (false, trimmed.to_string()),
+            |stripped| (true, stripped.trim_start().to_string()),
+        );
         append_real_path_rule(&mut expanded, body, excluded, &storage_root, !excluded);
     }
     paths::sort_dedup_paths_case_insensitive(&mut expanded);

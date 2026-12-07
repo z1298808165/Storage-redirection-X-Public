@@ -22,7 +22,7 @@ class ElfImgMappingTest(unittest.TestCase):
                 "find_zip_stored_elf", "find_eocd", "read_u16", "read_u32",
             )
         ).replace("std::fs::", "fs::")
-        harness = r'''
+        harness = r'''#![feature(iter_next_chunk)]
 use std::sync::Mutex;
 extern crate self as log;
 #[macro_export] macro_rules! warn { ($($arg:tt)*) => {}; }

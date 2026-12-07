@@ -1,4 +1,5 @@
 #![cfg(any(target_os = "android", target_os = "linux"))]
+#![feature(unix_process_user_group_ids)]
 
 use native_config_fixtures::hyos_request;
 use native_config_fixtures::platform::companion_socket;
@@ -25,7 +26,7 @@ fn inherited_and_invalid_mount_namespaces_are_rejected() {
     use native_config_fixtures::platform::mount_namespace::private_mount_namespace;
     assert!(private_mount_namespace(-1).is_none());
     assert!(private_mount_namespace(i32::MAX).is_none());
-    assert!(private_mount_namespace(std::process::id() as i32).is_none());
+    assert!(private_mount_namespace(std::process::id().cast_signed()).is_none());
 }
 
 #[test]
@@ -137,7 +138,7 @@ fn credentials_survive_sending_before_receiver_configuration() {
         companion_socket::receive(server.as_raw_fd(), &mut [0; 1]).unwrap();
     assert_eq!(length, 1);
     assert_eq!(credentials.pid, unsafe { libc::getpid() });
-    assert_eq!(credentials.uid, unsafe { libc::geteuid() });
+    assert_eq!(credentials.uid, std::os::unix::process::effective_uid());
     assert!(fd.is_none());
 }
 
@@ -148,14 +149,14 @@ fn credentials_identify_sender_instead_of_socket_creator() {
     assert!(child >= 0);
     if child == 0 {
         let ok = companion_socket::send(client.as_raw_fd(), b"H", None);
-        unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        unsafe { libc::_exit(i32::from(!ok)) };
     }
     drop(client);
     assert!(companion_socket::configure(server.as_raw_fd(), 1));
     let (_, credentials, _) = companion_socket::receive(server.as_raw_fd(), &mut [0; 1]).unwrap();
     assert_eq!(credentials.pid, child);
     let mut status = 0;
-    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
     assert_eq!(status, 0);
 }
 
@@ -211,15 +212,15 @@ fn extra_and_truncated_rights_are_rejected_without_fd_leaks() {
             let mut control = [0usize; 128];
             let mut byte = b'F';
             let mut iov = libc::iovec {
-                iov_base: (&mut byte as *mut u8).cast(),
+                iov_base: (&raw mut byte).cast(),
                 iov_len: 1,
             };
             let mut msg: libc::msghdr = std::mem::zeroed();
-            msg.msg_iov = &mut iov;
+            msg.msg_iov = &raw mut iov;
             msg.msg_iovlen = 1;
             msg.msg_control = control.as_mut_ptr().cast();
             msg.msg_controllen = libc::CMSG_SPACE((fd_count * size_of::<i32>()) as _) as _;
-            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             (*cmsg).cmsg_len = libc::CMSG_LEN((fd_count * size_of::<i32>()) as _) as _;
@@ -230,7 +231,7 @@ fn extra_and_truncated_rights_are_rejected_without_fd_leaks() {
                     .write_unaligned(read.as_raw_fd());
             }
             assert_eq!(
-                libc::sendmsg(client.as_raw_fd(), &msg, libc::MSG_NOSIGNAL),
+                libc::sendmsg(client.as_raw_fd(), &raw const msg, libc::MSG_NOSIGNAL),
                 1
             );
         }
@@ -266,7 +267,7 @@ fn short_stream_writes_complete_without_retransferring_the_descriptor() {
                 client.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_SNDBUF,
-                (&capacity as *const libc::c_int).cast(),
+                (&raw const capacity).cast(),
                 std::mem::size_of_val(&capacity) as _,
             )
         },

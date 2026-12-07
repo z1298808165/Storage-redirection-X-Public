@@ -200,7 +200,7 @@ pub unsafe extern "C" fn hooked_chmod(pathname: *const c_char, mode: mode_t) -> 
                     op_name: "chmod",
                     dirfd: AT_FDCWD,
                     pathname,
-                    log_flags: mode as i32,
+                    log_flags: mode.cast_signed(),
                     extra_tail: Some(format!("mode=0{:o}", mode)),
                     redirect_mutation: hub.is_redirect_via_hook(),
                 },
@@ -1576,8 +1576,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or_default()
+                .map_or_default(|value| value.as_nanos())
         ));
         test_require!(std::fs::write(&path, b"x"), "write");
         let c_path = test_require!(

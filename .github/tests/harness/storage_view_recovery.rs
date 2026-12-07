@@ -1,3 +1,5 @@
+#![feature(iter_next_chunk)]
+#![feature(lock_value_accessors)]
 // 只替换内核观测输入，身份、用户路径、恢复优先级均执行抽取的生产代码。
 #![allow(dead_code, unused_variables)]
 use std::sync::Mutex;
@@ -20,25 +22,25 @@ mod mount_identity {
     pub use crate::{LiveMount, topmost_live_mount, is_system_storage_view, classify_mount, namespace_identity};
     pub fn load(_: &str, _: i32) -> Option<crate::MountLedger> {
         Some(crate::MountLedger { namespace: crate::NamespaceIdentity { dev: 4, ino: 99 }, target_pid: 40,
-            mounts: vec![crate::MountIdentity { mount_point: crate::REQUEST_TARGET.lock().unwrap().clone(), mount_id: 200, dev: "0:38".into() }] })
+            mounts: vec![crate::MountIdentity { mount_point: crate::REQUEST_TARGET.get_cloned().unwrap(), mount_id: 200, dev: "0:38".into() }] })
     }
     pub fn remove(_: &str, _: i32) -> bool { true }
     pub fn try_visible_mount_at(_: i32, _: &str) -> std::io::Result<Option<(String, LiveMount)>> {
-        if *crate::OBSERVATION_FAILED.lock().unwrap() { return Err(std::io::Error::from_raw_os_error(13)); }
+        if crate::OBSERVATION_FAILED.get_cloned().unwrap() { return Err(std::io::Error::from_raw_os_error(13)); }
         Ok(crate::LIVE.lock().unwrap().clone().map(|live| (crate::VISIBLE_POINT.lock().unwrap().clone(), live)))
     }
     pub fn try_topmost_live_mount(pid: i32, target: &str) -> std::io::Result<Option<LiveMount>> {
-        if *crate::OBSERVATION_FAILED.lock().unwrap() { return Err(std::io::Error::from_raw_os_error(13)); }
+        if crate::OBSERVATION_FAILED.get_cloned().unwrap() { return Err(std::io::Error::from_raw_os_error(13)); }
         Ok(topmost_live_mount(pid, target))
     }
     pub fn system_storage_view_anchor(_: i32) -> Option<LiveMount> { Some(crate::layer(9, "0:95", "/")) }
 }
 unsafe fn umount2(_: *const std::ffi::c_char, _: i32) -> i32 {
-    if *UNMOUNT_ERRNO.lock().unwrap() != 0 { return -1; }
-    *LIVE.lock().unwrap() = None;
+    if UNMOUNT_ERRNO.get_cloned().unwrap() != 0 { return -1; }
+    LIVE.set(None).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     0
 }
-fn last_errno() -> i32 { *UNMOUNT_ERRNO.lock().unwrap() }
+fn last_errno() -> i32 { UNMOUNT_ERRNO.get_cloned().unwrap() }
 fn errno_text(_: i32) -> &'static str { "denied" }
 pub mod paths {
     const STORAGE_EMULATED_PREFIX: &str = "/storage/emulated/";
@@ -92,12 +94,12 @@ static OBSERVATION_FAILED: Mutex<bool> = Mutex::new(false);
 static POISONED: Mutex<bool> = Mutex::new(false);
 static UNMOUNT_ERRNO: Mutex<i32> = Mutex::new(0);
 impl MountLedger {
-    fn target_is_current(&self) -> bool { *ALIVE.lock().unwrap() }
-    fn is_poisoned(&self) -> bool { *POISONED.lock().unwrap() }
+    fn target_is_current(&self) -> bool { ALIVE.get_cloned().unwrap() }
+    fn is_poisoned(&self) -> bool { POISONED.get_cloned().unwrap() }
 }
-pub fn namespace_identity(_: i32) -> Option<NamespaceIdentity> { *NS.lock().unwrap() }
+pub fn namespace_identity(_: i32) -> Option<NamespaceIdentity> { NS.get_cloned().unwrap() }
 pub fn topmost_live_mount(pid: i32, _: &str) -> Option<LiveMount> {
-    if pid == 1 { INIT.lock().unwrap().clone() } else { LIVE.lock().unwrap().clone() }
+    if pid == 1 { INIT.get_cloned().unwrap() } else { LIVE.get_cloned().unwrap() }
 }
 #[derive(Debug, PartialEq, Eq)]
 enum MountVerdict { Owned(LiveMount), Detached, Superseded(LiveMount), StaleNamespace }
@@ -146,10 +148,10 @@ fn main() {
     INIT_READ_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
     let namespace = NamespaceIdentity { dev: 4, ino: 99 };
     let target = "/storage/emulated";
-    *REQUEST_TARGET.lock().unwrap() = target.into();
-    *VISIBLE_POINT.lock().unwrap() = target.into();
+    REQUEST_TARGET.set(target.into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    VISIBLE_POINT.set(target.into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     let ledger = MountLedger { namespace, target_pid: 40, mounts: vec![MountIdentity { mount_point: target.into(), mount_id: 3, dev: "0:95".into() }] };
-    *LIVE.lock().unwrap() = Some(layer(200, "0:38", "/"));
+    LIVE.set(Some(layer(200, "0:38", "/"))).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     assert!(!shared_host_children_owned(&[target.to_owned()], &[], Some(&ledger), 0));
     for (live, allowed, retained) in [
         (layer(3, "0:95", "/"), true, false),
@@ -157,21 +159,21 @@ fn main() {
         (layer(1000, "0:37", "/"), true, false),
         (layer(3, "0:999", "/"), false, true),
     ] {
-        *LIVE.lock().unwrap() = Some(live);
+        LIVE.set(Some(live)).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         assert_eq!(clear_mount_target_stack_verified(target, Some(&ledger), 10100), allowed);
         assert_eq!(LIVE.lock().unwrap().is_some(), retained);
     }
-    *LIVE.lock().unwrap() = Some(layer(3, "0:95", "/"));
-    *OBSERVATION_FAILED.lock().unwrap() = true;
+    LIVE.set(Some(layer(3, "0:95", "/"))).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    OBSERVATION_FAILED.set(true).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     assert!(!clear_mount_target_stack_verified(target, Some(&ledger), 10100));
     assert!(LIVE.lock().unwrap().is_some(), "观测失败不能授权摘除");
-    *OBSERVATION_FAILED.lock().unwrap() = false;
+    OBSERVATION_FAILED.set(false).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     for errno in [libc::EINVAL, libc::ENOENT, 13] {
-        *UNMOUNT_ERRNO.lock().unwrap() = errno;
+        UNMOUNT_ERRNO.set(errno).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         assert!(!clear_mount_target_stack_verified(target, Some(&ledger), 10100));
         assert!(LIVE.lock().unwrap().is_some(), "路径错误不能证明账本层已清空");
     }
-    *UNMOUNT_ERRNO.lock().unwrap() = 0;
+    UNMOUNT_ERRNO.set(0).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     assert_eq!(known_devs_for_boot("boot_id=current\n0:38\n", "current\n"), vec!["0:38"]);
     for (content, boot) in [("0:38\n", "current"), ("boot_id=old\n0:38\n", "current"), ("boot_id=\n0:38\n", "")] {
         assert!(known_devs_for_boot(content, boot).is_empty(), "旧开机设备号不得授权清理");
@@ -183,8 +185,8 @@ fn main() {
         assert_eq!(storage_alias_relative_path(&format!("/storage/emulated/{}/Download", user + 1), user), None);
         let anchor = layer(10, "0:95", "/");
         let namespace = NamespaceIdentity { dev: 4, ino: 99 };
-        *NS.lock().unwrap() = Some(namespace);
-        *ALIVE.lock().unwrap() = true;
+        NS.set(Some(namespace)).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+        ALIVE.set(true).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         let targets = [
             format!("/storage/emulated"),
             format!("/mnt/user/{user}/emulated"),
@@ -211,9 +213,9 @@ fn main() {
             assert!(!is_system_storage_view(&target, &foreign, user, Some(&anchor)));
             let own = layer(200, "0:38", "/");
             let ledger = MountLedger { target_pid: 40, namespace, mounts: vec![MountIdentity { mount_point: target.clone(), mount_id: own.mount_id, dev: own.dev.clone() }] };
-            *LIVE.lock().unwrap() = Some(own.clone());
+            LIVE.set(Some(own.clone())).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
             assert!(recorded_mounts_current(&ledger));
-            *LIVE.lock().unwrap() = Some(system.clone());
+            LIVE.set(Some(system.clone())).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
             assert!(!recorded_mounts_current(&ledger));
             let covered = classify_mount(&ledger, &target, Some(&system), Some(namespace), true);
             for health in [EndpointHealth::Healthy, EndpointHealth::DeadConnection(107), EndpointHealth::Unprobed(13)] {
@@ -224,15 +226,15 @@ fn main() {
                 assert_eq!(plan_recovery(&covered, health, true, true), RecoveryAction::RefusePoisoned);
             }
             assert_eq!(plan_recovery(&MountVerdict::StaleNamespace, EndpointHealth::Healthy, false, true), RecoveryAction::DropStale);
-            *LIVE.lock().unwrap() = None;
+            LIVE.set(None).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
             assert!(!recorded_mounts_current(&ledger));
-            *LIVE.lock().unwrap() = Some(own);
-            *ALIVE.lock().unwrap() = false;
+            LIVE.set(Some(own)).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+            ALIVE.set(false).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
             assert!(!recorded_mounts_current(&ledger));
-            *ALIVE.lock().unwrap() = true;
-            *NS.lock().unwrap() = None;
+            ALIVE.set(true).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+            NS.set(None).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
             assert!(!recorded_mounts_current(&ledger));
-            *NS.lock().unwrap() = Some(namespace);
+            NS.set(Some(namespace)).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         }
         let other_user = layer(20, "0:95", &format!("/{}/Download", user + 1));
         assert!(!is_system_storage_view(&format!("/storage/emulated/{user}/Download"), &other_user, user, Some(&anchor)));
@@ -241,17 +243,17 @@ fn main() {
     assert_eq!(aggregate_actions([RecoveryAction::DetachThenReinject, RecoveryAction::SkipSuperseded]), RecoveryAction::SkipSuperseded);
     assert_eq!(aggregate_actions([RecoveryAction::DetachThenReinject, RecoveryAction::RefusePoisoned]), RecoveryAction::RefusePoisoned);
     let request = MountRequest { pid: 40, uid: 10100, package_name: "test".into() };
-    *ALIVE.lock().unwrap() = true;
-    *POISONED.lock().unwrap() = true;
+    ALIVE.set(true).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    POISONED.set(true).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     for (device, expected) in [
         ("0:95", RecoveryAction::DetachThenReinject),
         ("0:999", RecoveryAction::RefusePoisoned),
         ("0:38", RecoveryAction::RefusePoisoned),
     ] {
-        *LIVE.lock().unwrap() = Some(layer(201, device, "/"));
+        LIVE.set(Some(layer(201, device, "/"))).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         assert_eq!(supervise_mount_request(&request).unwrap().last_action, expected);
     }
-    *POISONED.lock().unwrap() = false;
+    POISONED.set(false).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     for (live, current, expected, probes) in [
         (layer(200, "0:38", "/"), true, RecoveryAction::DetachThenReinject, 1),
         (layer(201, "0:38", "/"), true, RecoveryAction::DetachThenReinject, 0),
@@ -261,27 +263,27 @@ fn main() {
         (layer(5, "0:999", "/"), true, RecoveryAction::SkipSuperseded, 0),
         (layer(200, "0:38", "/"), false, RecoveryAction::DropStale, 0),
     ] {
-        *LIVE.lock().unwrap() = Some(live);
-        *VISIBLE_POINT.lock().unwrap() = target.into();
-        *ALIVE.lock().unwrap() = current;
+        LIVE.set(Some(live)).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+        VISIBLE_POINT.set(target.into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+        ALIVE.set(current).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         fuse_supervisor::PROBES.store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(supervise_mount_request(&request).unwrap().last_action, expected);
         assert_eq!(fuse_supervisor::PROBES.load(std::sync::atomic::Ordering::Relaxed), probes, "归属已变的路径不得发起可能阻塞的端点 I/O");
     }
 
-    *REQUEST_TARGET.lock().unwrap() = "/unmanaged".into();
-    *VISIBLE_POINT.lock().unwrap() = "/unmanaged".into();
-    *LIVE.lock().unwrap() = Some(layer(201, "0:38", "/"));
-    *ALIVE.lock().unwrap() = true;
+    REQUEST_TARGET.set("/unmanaged".into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    VISIBLE_POINT.set("/unmanaged".into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    LIVE.set(Some(layer(201, "0:38", "/"))).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    ALIVE.set(true).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     assert_eq!(supervise_mount_request(&request).unwrap().last_action, RecoveryAction::SkipSuperseded, "当前宿主设备号不能授权非存储入口");
 
     let init_backing = LiveMount { mount_id: 299, parent_mount_id: 1, dev: "0:23".into(), source: "tmpfs".into(), fs_type: "tmpfs".into(), root: "/user/0".into() };
     let backing = LiveMount { root: "/user/0/emulated".into(), ..init_backing.clone() };
-    *REQUEST_TARGET.lock().unwrap() = target.into();
-    *VISIBLE_POINT.lock().unwrap() = "/storage".into();
-    *LIVE.lock().unwrap() = Some(backing.clone());
-    *INIT.lock().unwrap() = Some(init_backing.clone());
-    *ALIVE.lock().unwrap() = true;
+    REQUEST_TARGET.set(target.into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    VISIBLE_POINT.set("/storage".into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    LIVE.set(Some(backing.clone())).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    INIT.set(Some(init_backing.clone())).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    ALIVE.set(true).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     fuse_supervisor::PROBES.store(0, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(supervise_mount_request(&request).unwrap().last_action, RecoveryAction::ReinjectOnly, "init-namespace backing beneath a removed target is detached, not a takeover");
     assert_eq!(fuse_supervisor::PROBES.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -293,34 +295,34 @@ fn main() {
         ("/user/100/emulated", "0:23", RecoveryAction::SkipSuperseded),
         ("/user/10/emulated", "0:99", RecoveryAction::SkipSuperseded),
     ] {
-        *LIVE.lock().unwrap() = Some(LiveMount { root: root.into(), dev: dev.into(), ..backing.clone() });
+        LIVE.set(Some(LiveMount { root: root.into(), dev: dev.into(), ..backing.clone() })).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         assert_eq!(supervise_mount_request(&secondary).unwrap().last_action, expected, "{root} on {dev}");
     }
 
-    *REQUEST_TARGET.lock().unwrap() = "/mnt/user/0/emulated".into();
-    *VISIBLE_POINT.lock().unwrap() = "/mnt".into();
-    *LIVE.lock().unwrap() = Some(LiveMount { root: "/user/0/emulated".into(), ..layer(305, "0:23", "/") });
-    *INIT.lock().unwrap() = Some(layer(306, "0:23", "/"));
+    REQUEST_TARGET.set("/mnt/user/0/emulated".into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    VISIBLE_POINT.set("/mnt".into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    LIVE.set(Some(LiveMount { root: "/user/0/emulated".into(), ..layer(305, "0:23", "/") })).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    INIT.set(Some(layer(306, "0:23", "/"))).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     assert_eq!(supervise_mount_request(&request).unwrap().last_action, RecoveryAction::ReinjectOnly, "init mount roots are translated through the missing target suffix");
 
-    *REQUEST_TARGET.lock().unwrap() = target.into();
-    *VISIBLE_POINT.lock().unwrap() = "/storage".into();
-    *LIVE.lock().unwrap() = Some(LiveMount { root: "/unrelated".into(), ..init_backing.clone() });
-    *INIT.lock().unwrap() = Some(init_backing);
+    REQUEST_TARGET.set(target.into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    VISIBLE_POINT.set("/storage".into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    LIVE.set(Some(LiveMount { root: "/unrelated".into(), ..init_backing.clone() })).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    INIT.set(Some(init_backing)).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     fuse_supervisor::PROBES.store(0, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(supervise_mount_request(&request).unwrap().last_action, RecoveryAction::SkipSuperseded, "matching init device with an unrelated translated root remains a takeover");
     assert_eq!(fuse_supervisor::PROBES.load(std::sync::atomic::Ordering::Relaxed), 0);
 
-    *LIVE.lock().unwrap() = Some(LiveMount { mount_id: 301, parent_mount_id: 1, dev: "0:99".into(), source: "tmpfs".into(), fs_type: "tmpfs".into(), root: "/foreign".into() });
-    *REQUEST_TARGET.lock().unwrap() = target.into();
-    *VISIBLE_POINT.lock().unwrap() = "/storage".into();
+    LIVE.set(Some(LiveMount { mount_id: 301, parent_mount_id: 1, dev: "0:99".into(), source: "tmpfs".into(), fs_type: "tmpfs".into(), root: "/foreign".into() })).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    REQUEST_TARGET.set(target.into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    VISIBLE_POINT.set("/storage".into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     fuse_supervisor::PROBES.store(0, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(supervise_mount_request(&request).unwrap().last_action, RecoveryAction::SkipSuperseded, "an unrecognized ancestor remains protected");
     assert_eq!(fuse_supervisor::PROBES.load(std::sync::atomic::Ordering::Relaxed), 0);
 
-    *REQUEST_TARGET.lock().unwrap() = "/storage/emulated/0".into();
-    *VISIBLE_POINT.lock().unwrap() = "/storage/emulated".into();
-    *LIVE.lock().unwrap() = Some(layer(302, "0:38", "/0"));
+    REQUEST_TARGET.set("/storage/emulated/0".into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    VISIBLE_POINT.set("/storage/emulated".into()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    LIVE.set(Some(layer(302, "0:38", "/0"))).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     fuse_supervisor::PROBES.store(0, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(supervise_mount_request(&request).unwrap().last_action, RecoveryAction::ReinjectOnly, "a missing child beneath the current SRX host is detached");
 
@@ -329,14 +331,14 @@ fn main() {
         LiveMount { source: "other".into(), ..layer(302, "0:38", "/0") },
         LiveMount { fs_type: "tmpfs".into(), ..layer(302, "0:38", "/0") },
     ] {
-        *LIVE.lock().unwrap() = Some(altered);
+        LIVE.set(Some(altered)).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         fuse_supervisor::PROBES.store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(supervise_mount_request(&request).unwrap().last_action, RecoveryAction::SkipSuperseded, "a matching host device cannot authorize another root or mount type");
         assert_eq!(fuse_supervisor::PROBES.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
-    *LIVE.lock().unwrap() = Some(layer(303, "0:95", "/0"));
-    *INIT.lock().unwrap() = Some(layer(304, "0:95", "/"));
+    LIVE.set(Some(layer(303, "0:95", "/0"))).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
+    INIT.set(Some(layer(304, "0:95", "/"))).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     fuse_supervisor::PROBES.store(0, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(supervise_mount_request(&request).unwrap().last_action, RecoveryAction::DetachThenReinject, "the anchored system FUSE ancestor remains recoverable");
     assert_eq!(fuse_supervisor::PROBES.load(std::sync::atomic::Ordering::Relaxed), 0);

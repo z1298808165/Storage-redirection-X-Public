@@ -146,15 +146,15 @@ fn add_file_stat(mut hash: u64, path: &str) -> u64 {
     hash = fnv_update_str(hash, path);
     hash = fnv_update_u64(hash, st.st_dev);
     hash = fnv_update_u64(hash, st.st_ino);
-    hash = fnv_update_u64(hash, st.st_mtime as u64);
+    hash = fnv_update_u64(hash, st.st_mtime.cast_unsigned());
     hash = fnv_update_u64(hash, stat_mtime_nsec(&st));
-    hash = fnv_update_u64(hash, st.st_size as u64);
+    hash = fnv_update_u64(hash, st.st_size.cast_unsigned());
     hash
 }
 
 #[cfg(target_os = "android")]
 fn stat_mtime_nsec(st: &stat) -> u64 {
-    st.st_mtime_nsec as u64
+    st.st_mtime_nsec.cast_unsigned()
 }
 
 #[cfg(not(target_os = "android"))]
@@ -173,7 +173,7 @@ fn fnv_update_u64(hash: u64, value: u64) -> u64 {
 
 fn fnv_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
-        hash ^= b as u64;
+        hash ^= u64::from(b);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash

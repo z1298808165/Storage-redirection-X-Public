@@ -6,7 +6,7 @@ pub fn infer_component_from_thread_name() -> Option<SourceIdentity> {
     let ret = unsafe {
         libc::prctl(
             libc::PR_GET_NAME,
-            name_buf.as_mut_ptr() as *mut libc::c_void,
+            name_buf.as_mut_ptr().cast::<libc::c_void>(),
             0,
             0,
             0,

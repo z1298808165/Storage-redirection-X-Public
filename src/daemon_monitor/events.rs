@@ -3,9 +3,7 @@ use crate::config::SettingsHub;
 use crate::monitor::{infer_public_path_package_name, infer_recent_path_caller_identity};
 use crate::platform::paths;
 use crate::redirect::policy;
-use libc::{
-    IN_ATTRIB, IN_CLOSE_WRITE, IN_DELETE, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, mode_t, time, tm,
-};
+use libc::{IN_ATTRIB, IN_CLOSE_WRITE, IN_DELETE, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO, mode_t};
 use std::os::unix::fs::MetadataExt;
 
 const LOGCAT_OP_TAG: &str = "FileMonitorOp";
@@ -328,7 +326,7 @@ pub(super) fn emit_monitor_event(
     };
     let mut line = format!(
         "{}|{}|{}|{}|{}|field_encoding=percent|{}|identify_method={}|identify_reliability={}|event_role=observation|op={}|source={}|mask=0x{:x}|backend={}{}",
-        build_timestamp(),
+        crate::logging::monitor_timestamp(),
         identity.package_name,
         identity.package_name,
         event_kind,
@@ -456,7 +454,7 @@ fn watch_package_identity(
 }
 
 fn resolve_package_by_owner_uid(path: &str) -> Option<String> {
-    let uid = std::fs::metadata(path).ok()?.uid() as i32;
+    let uid = std::fs::metadata(path).ok()?.uid().cast_signed();
     if uid < ANDROID_APP_UID_START {
         return None;
     }
@@ -585,7 +583,7 @@ fn repair_public_directory_owner(display_path: &str, backend_path: &str) {
         // 原生结果而非漂移，不再强制归一到 media_rw——eBPF 接管后公共归一链不
         // 运行，回退路径必须与其语义一致，否则同一台设备在两种后端下表现分裂。
         let native_mp_owner = st.st_gid == MEDIA_RW_GID
-            && policy::get_media_provider_uid_in_user(user_id) == st.st_uid as i32;
+            && policy::get_media_provider_uid_in_user(user_id) == st.st_uid.cast_signed();
         if !native_mp_owner {
             // SAFETY: c_path 在调用期间保持有效，并指向已验证的公共目录。
             let ret = unsafe { libc::lchown(c_path.as_ptr(), MEDIA_RW_UID, MEDIA_RW_GID) };
@@ -650,30 +648,4 @@ pub(super) fn monitor_operation_from_mask(mask: u32) -> &'static str {
     } else {
         "inotify"
     }
-}
-
-fn build_timestamp() -> String {
-    let mut now: libc::time_t = 0;
-    unsafe { time(&mut now as *mut _) };
-
-    let mut tm_value: tm = unsafe { std::mem::zeroed() };
-    let tm_ptr = unsafe { libc::localtime_r(&now as *const _, &mut tm_value as *mut _) };
-    if tm_ptr.is_null() {
-        return String::new();
-    }
-
-    let mut buffer = [0u8; 32];
-    let format = b"%Y-%m-%d %H:%M:%S\0";
-    let written = unsafe {
-        libc::strftime(
-            buffer.as_mut_ptr() as *mut _,
-            buffer.len(),
-            format.as_ptr() as *const _,
-            &tm_value as *const _,
-        )
-    };
-    if written == 0 {
-        return String::new();
-    }
-    String::from_utf8_lossy(&buffer[..written]).to_string()
 }

@@ -77,7 +77,7 @@ pub(crate) fn retry_after_late_load() {
             let spawned = std::thread::Builder::new()
                 .name("srx-fuse-patch-retry".to_string())
                 .spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms as u64));
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms.cast_unsigned()));
                     let _guard = LATE_LOAD_RETRY_LOCK
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
@@ -287,7 +287,7 @@ unsafe extern "C" fn hooked_read_chk_fuse(
 const FUSE_OPCODE_MAX: u32 = 45;
 
 unsafe fn parse_fuse_header_after_read(_fd: c_int, buf: *mut c_void, result: isize) {
-    if result < std::mem::size_of::<FuseInHeader>() as isize || buf.is_null() {
+    if result < std::mem::size_of::<FuseInHeader>().cast_signed() || buf.is_null() {
         return;
     }
     // SAFETY: read 成功返回至少 FuseInHeader 大小的字节，buf 指向可读缓冲。
@@ -299,9 +299,9 @@ unsafe fn parse_fuse_header_after_read(_fd: c_int, buf: *mut c_void, result: isi
     if header.len as isize != result || header.unique == 0 || header.opcode > FUSE_OPCODE_MAX {
         return;
     }
-    context::set_fuse_caller_uid(header.uid as i32);
+    context::set_fuse_caller_uid(header.uid.cast_signed());
     if header.pid > 0 && header.pid <= i32::MAX as u32 {
-        context::set_fuse_caller_pid(header.pid as i32);
+        context::set_fuse_caller_pid(header.pid.cast_signed());
     }
 }
 
@@ -329,7 +329,7 @@ pub unsafe extern "C" fn hooked_read(fd: c_int, buf: *mut c_void, count: usize) 
         },
     );
 
-    if result < std::mem::size_of::<FuseInHeader>() as isize || buf.is_null() {
+    if result < std::mem::size_of::<FuseInHeader>().cast_signed() || buf.is_null() {
         return result;
     }
 
@@ -355,14 +355,14 @@ pub unsafe extern "C" fn hooked_read(fd: c_int, buf: *mut c_void, count: usize) 
     fuse_fix::retry_if_target_enabled();
 
     let header = unsafe { std::ptr::read_unaligned(buf as *const FuseInHeader) };
-    if !is_valid_fuse_header(&header, result as usize) {
+    if !is_valid_fuse_header(&header, result.cast_unsigned()) {
         invalidate_fuse_cache(fd, "invalid_header");
         return result;
     }
 
-    context::set_fuse_caller_uid(header.uid as i32);
+    context::set_fuse_caller_uid(header.uid.cast_signed());
     if header.pid > 0 && header.pid <= i32::MAX as u32 {
-        context::set_fuse_caller_pid(header.pid as i32);
+        context::set_fuse_caller_pid(header.pid.cast_signed());
     }
 
     result
@@ -432,15 +432,15 @@ fn is_fuse_fd(fd: c_int) -> bool {
     let len = unsafe {
         readlink(
             c_path.as_ptr(),
-            link_buf.as_mut_ptr() as *mut _,
+            link_buf.as_mut_ptr().cast(),
             link_buf.len() - 1,
         )
     };
     if len <= 0 {
         return false;
     }
-    link_buf[len as usize] = 0;
-    let text = String::from_utf8_lossy(&link_buf[..len as usize]);
+    link_buf[len.cast_unsigned()] = 0;
+    let text = String::from_utf8_lossy(&link_buf[..len.cast_unsigned()]);
     text == "/dev/fuse"
 }
 

@@ -152,6 +152,8 @@ pub(crate) fn write_mount_state(
     targets: &[String],
     fuse_children: &[FuseMountState],
 ) -> bool {
+    use std::fmt::Write as _;
+
     if pid <= 0 || package_name.is_empty() {
         return false;
     }
@@ -167,21 +169,22 @@ pub(crate) fn write_mount_state(
         return false;
     };
     let mut content = String::new();
-    content.push_str(&format!("version={}\n", config_version));
-    content.push_str(&format!(
-        "fingerprint={}\n",
+    let _ = writeln!(content, "version={}", config_version);
+    let _ = writeln!(
+        content,
+        "fingerprint={}",
         crate::config::SettingsHub::instance().config_fingerprint()
-    ));
+    );
     // 包级策略指纹：只随本应用的规则与后端模式变化。幂等判定用它而不是全局目录指纹——
     // 全局指纹覆盖整个配置目录，任何单个应用配置新增/变更都会让**所有**应用的状态失效，
     // 触发全量重挂扫（真机实测：单个新应用被自动启用 → 59 应用全部重挂一轮，反复发生）。
     // 该指纹由 request_policy_fingerprint 按请求内容算出，daemon 与 companion 对同一份
     // 配置得到同一个值，跨进程可比性不变。
-    content.push_str(&format!("policy_fp={}\n", policy_fingerprint));
-    content.push_str(&format!("package={}\n", package_name));
-    content.push_str(&format!("uid={}\n", uid));
+    let _ = writeln!(content, "policy_fp={}", policy_fingerprint);
+    let _ = writeln!(content, "package={}", package_name);
+    let _ = writeln!(content, "uid={}", uid);
     if let Some(start_time_ticks) = crate::platform::process_start_time_ticks(pid) {
-        content.push_str(&format!("app_start_time={}\n", start_time_ticks));
+        let _ = writeln!(content, "app_start_time={}", start_time_ticks);
     }
     for state in fuse_children {
         if state.host_session.is_some() {
@@ -189,16 +192,17 @@ pub(crate) fn write_mount_state(
             // 而宿主会话承载着所有接入应用的挂载。
             continue;
         }
-        content.push_str(&format!(
-            "fuse_child={}:{}\n",
+        let _ = writeln!(
+            content,
+            "fuse_child={}:{}",
             state.child, state.child_start_time_ticks
-        ));
+        );
     }
     // 宿主会话单独记一行：它不参与终止，但会话死亡后本应用的挂载会变成 ENOTCONN 死挂载，
     // 必须让健康判定能据此把这份状态视为失效并重挂。
     if let Some((host_pid, host_start)) = fuse_children.iter().find_map(|state| state.host_session)
     {
-        content.push_str(&format!("fuse_host={}:{}\n", host_pid, host_start));
+        let _ = writeln!(content, "fuse_host={}:{}", host_pid, host_start);
     }
     let mut all_targets = targets.to_vec();
     all_targets.extend(fuse_children.iter().map(|state| state.target.clone()));
@@ -348,7 +352,7 @@ pub(crate) fn set_recv_timeout(sock: c_int, child: i32, seconds: i64) {
             sock,
             SOL_SOCKET,
             SO_RCVTIMEO,
-            &tv as *const _ as *const c_void,
+            (&raw const tv).cast::<c_void>(),
             std::mem::size_of::<libc::timeval>() as u32,
         )
     };
@@ -370,7 +374,7 @@ pub(crate) fn recv_result(sock: c_int, result: &mut i32) -> isize {
     unsafe {
         recv(
             sock,
-            result as *mut _ as *mut c_void,
+            std::ptr::from_mut(result).cast::<c_void>(),
             std::mem::size_of::<i32>(),
             0,
         )
@@ -379,12 +383,12 @@ pub(crate) fn recv_result(sock: c_int, result: &mut i32) -> isize {
 
 /// 把挂载结果写回父进程；失败（errno 或短写）记告警并返回 false，成功记 debug。
 pub(crate) fn send_mount_result(sock: c_int, result: i32) -> bool {
-    let expected_size = std::mem::size_of::<i32>() as isize;
+    let expected_size = std::mem::size_of::<i32>().cast_signed();
     // SAFETY: send 只接收整型参数与栈上缓冲指针，不涉及借用指针。
     let sent = unsafe {
         send(
             sock,
-            &result as *const _ as *const c_void,
+            (&raw const result).cast::<c_void>(),
             std::mem::size_of::<i32>(),
             0,
         )

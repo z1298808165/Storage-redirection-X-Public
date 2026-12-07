@@ -120,8 +120,7 @@ pub(super) fn read_cached_hint_file<T>(
     let Ok(mut cached) = cache.lock() else {
         return std::fs::read_to_string(path)
             .ok()
-            .map(|content| Arc::new(parse(&content)))
-            .unwrap_or_else(|| Arc::new(Vec::new()));
+            .map_or_else(|| Arc::new(Vec::new()), |content| Arc::new(parse(&content)));
     };
 
     if cached.fingerprint == fingerprint {
@@ -130,8 +129,7 @@ pub(super) fn read_cached_hint_file<T>(
 
     let values = std::fs::read_to_string(path)
         .ok()
-        .map(|content| parse(&content))
-        .unwrap_or_default();
+        .map_or_default(|content| parse(&content));
     cached.fingerprint = fingerprint;
     cached.values = Arc::new(values);
     Arc::clone(&cached.values)

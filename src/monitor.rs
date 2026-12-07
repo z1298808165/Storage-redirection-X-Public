@@ -27,7 +27,6 @@ use crate::platform::log_fields::encode;
 use crate::platform::paths::monotonic_ms;
 use crate::platform::{self, paths};
 use crate::redirect::{policy, writer, writer::ANDROID_APP_UID_START};
-use libc::{time, tm};
 use stack_owner::infer_package_from_java_stack;
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -323,8 +322,8 @@ impl AuditTrail {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
             remember_query_access_locked(
                 &mut state,
-                normalized.clone(),
-                package_name.clone(),
+                normalized,
+                package_name,
                 caller_uid,
                 "provider_mkdir",
                 "high",
@@ -376,6 +375,8 @@ impl AuditTrail {
         caller_package: &str,
         op_filter: &str,
     ) -> bool {
+        use std::fmt::Write as _;
+
         if !self.is_enabled() || !SettingsHub::instance().is_file_monitor_enabled() {
             return false;
         }
@@ -404,7 +405,7 @@ impl AuditTrail {
         );
         let mut line = format!(
             "{}|{}|{}|OPEN|{}|field_encoding=percent|ret=0|errno=0|identify_method=saf_provider|identify_reliability=high|event_role=request|correlation_id={}|op=provider_open|op_filter={}|source=saf_provider",
-            build_timestamp_locked(),
+            crate::logging::monitor_timestamp(),
             self.package_name(),
             package_name,
             encode(&normalized),
@@ -416,7 +417,7 @@ impl AuditTrail {
         {
             line.push_str(&identity.log_fields());
         } else {
-            line.push_str(&format!("|caller_uid={caller_uid}"));
+            let _ = write!(line, "|caller_uid={caller_uid}");
         }
         append_line_locked(&line);
         true
@@ -582,27 +583,30 @@ impl AuditTrail {
         } else {
             String::new()
         };
-        let source_identity = if let Some(identity) = request_identity
+        let source_identity = request_identity
             .as_ref()
             .filter(|identity| identity.is_terminal())
-        {
-            let (label, method, reliability) = identity.monitor_identity();
-            SourceIdentity::new(label.to_owned(), method, reliability)
-        } else {
-            resolve_caller_info_for_path(
-                &resolve_snapshot,
-                caller_package,
-                CallerRequestIdentity {
-                    uid: caller_uid,
-                    shared_user_id: &shared_user_id,
-                    task: request_identity.as_ref(),
+            .map_or_else(
+                || {
+                    resolve_caller_info_for_path(
+                        &resolve_snapshot,
+                        caller_package,
+                        CallerRequestIdentity {
+                            uid: caller_uid,
+                            shared_user_id: &shared_user_id,
+                            task: request_identity.as_ref(),
+                        },
+                        &normalized,
+                        is_mkdir_like_extra(extra),
+                        should_use_recent_private_owner_hint(kind, &normalized, &operation_name),
+                        query_access_identity,
+                    )
                 },
-                &normalized,
-                is_mkdir_like_extra(extra),
-                should_use_recent_private_owner_hint(kind, &normalized, &operation_name),
-                query_access_identity,
-            )
-        };
+                |identity| {
+                    let (label, method, reliability) = identity.monitor_identity();
+                    SourceIdentity::new(label.to_owned(), method, reliability)
+                },
+            );
 
         // 终止边界不补包名；无请求任务的异步记录仍可按唯一 UID 补齐显示。
         let native_identity;
@@ -664,7 +668,7 @@ impl AuditTrail {
         );
 
         // 预分配缓冲区以减少字符串重分配
-        let timestamp = build_timestamp_locked();
+        let timestamp = crate::logging::monitor_timestamp();
         let caller_pkg = if source_identity.package_name.is_empty() {
             "-"
         } else {
@@ -854,33 +858,6 @@ fn is_storage_root_or_android_probe_path(path: &str) -> bool {
         (parts.next(), parts.next()),
         (None, None) | (Some("Android"), None) | (Some(".xlDownload"), None)
     )
-}
-
-// 本地时间 YYYY-MM-DD HH:MM:SS
-fn build_timestamp_locked() -> String {
-    let mut now: libc::time_t = 0;
-    unsafe { time(&mut now as *mut _) };
-
-    let mut tm_value: tm = unsafe { std::mem::zeroed() };
-    let tm_ptr = unsafe { libc::localtime_r(&now as *const _, &mut tm_value as *mut _) };
-    if tm_ptr.is_null() {
-        return String::new();
-    }
-
-    let mut buffer = [0u8; 32];
-    let format = b"%Y-%m-%d %H:%M:%S\0";
-    let written = unsafe {
-        libc::strftime(
-            buffer.as_mut_ptr() as *mut _,
-            buffer.len(),
-            format.as_ptr() as *const _,
-            &tm_value as *const _,
-        )
-    };
-    if written == 0 {
-        return String::new();
-    }
-    String::from_utf8_lossy(&buffer[..written]).to_string()
 }
 
 fn append_line_locked(line: &str) {
@@ -1466,8 +1443,7 @@ fn resolve_system_caller_package(caller_uid: i32, caller_pid: i32, caller_packag
     }
     crate::daemon_identity_query::query_process_identity(caller_pid, caller_uid)
         .filter(|identity| !identity.is_terminal())
-        .map(|identity| identity.package)
-        .unwrap_or_default()
+        .map_or_default(|identity| identity.package)
 }
 
 fn resolve_recent_path_caller_package(caller_uid: i32, explicit_package: &str) -> Option<String> {
@@ -1746,9 +1722,7 @@ fn build_event_key_locked(
         normalized_path,
         result.0,
         result.1,
-        identity
-            .map(|identity| identity.log_fields())
-            .unwrap_or_default()
+        identity.map_or_default(|identity| identity.log_fields())
     )
 }
 

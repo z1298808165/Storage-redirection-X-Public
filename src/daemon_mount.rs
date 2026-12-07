@@ -159,21 +159,8 @@ pub fn has_current_mount_state(request: &MountRequest) -> bool {
     // 全局目录指纹的耦合粒度是错的——任何单个应用配置新增/变更都会让所有应用的
     // 状态失效，触发全量重挂扫（真机实测单应用自动启用 → 59 应用全部重挂）。
     // 旧格式状态文件没有 policy_fp 字段：回退全局指纹比较，升级后首轮按需收敛。
-    match mount_state_policy_fingerprint(request) {
-        Some(recorded) => {
-            let current = request.policy_fingerprint;
-            if recorded == current {
-                true
-            } else {
-                log_remount_reason(
-                    request,
-                    MountStateCheck::FingerprintMismatch,
-                    Some((recorded, current)),
-                );
-                false
-            }
-        }
-        None => {
+    mount_state_policy_fingerprint(request).map_or_else(
+        || {
             let current = crate::config::SettingsHub::instance().config_fingerprint();
             match mount_state_fingerprint(request) {
                 Some(recorded) if recorded == current => true,
@@ -191,8 +178,21 @@ pub fn has_current_mount_state(request: &MountRequest) -> bool {
                     false
                 }
             }
-        }
-    }
+        },
+        |recorded| {
+            let current = request.policy_fingerprint;
+            if recorded == current {
+                true
+            } else {
+                log_remount_reason(
+                    request,
+                    MountStateCheck::FingerprintMismatch,
+                    Some((recorded, current)),
+                );
+                false
+            }
+        },
+    )
 }
 
 /// 挂载状态判定的结论分类。
@@ -642,10 +642,7 @@ pub(crate) fn package_processes(package_name: &str) -> Vec<(i32, String)> {
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let Ok(pid) = name.parse::<i32>() else {
+        let Ok(pid) = i32::from_ascii_bytes(name.as_encoded_bytes()) else {
             continue;
         };
         let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
@@ -814,8 +811,7 @@ fn refresh_mount_state_fingerprint(request: &MountRequest, path: &str, content: 
         let position = lines
             .iter()
             .position(|line| line.starts_with("fingerprint="))
-            .map(|index| index + 1)
-            .unwrap_or(0);
+            .map_or(0, |index| index + 1);
         lines.insert(position, format!("policy_fp={policy_fingerprint}"));
     }
     if !replaced {
@@ -883,7 +879,8 @@ pub(crate) fn shared_host_ready_for_fallback(request: &MountRequest) -> bool {
     let target = crate::fuse_redirect::config::host_attach_root_for_user(user);
     crate::fuse_host::can_attach_app(request.uid, &target)
         && crate::fuse_host::read_host_session_view().is_some_and(|host| {
-            host.policy_fingerprints.get(&(request.uid as u32)) == Some(&request.policy_fingerprint)
+            host.policy_fingerprints.get(&request.uid.cast_unsigned())
+                == Some(&request.policy_fingerprint)
         })
 }
 
@@ -1099,7 +1096,8 @@ fn run_mount_in_forked_child(request: &MountRequest, start: Option<u64>) -> bool
 
     unsafe { close(sockets[0]) };
     let ok = handle_child_process(request, &plan, sockets[1], start);
-    unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+    // SAFETY: 当前分支运行在 fork 的子进程中，_exit 仅传回整数状态并跳过父进程的退出处理。
+    unsafe { libc::_exit(i32::from(!ok)) };
 }
 
 fn handle_child_process(
@@ -1763,7 +1761,8 @@ fn read_passthrough_probe(path: &str, host_dev: &str) -> std::io::Result<bool> {
 
     let inode = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_PATH)
+        .nofollow(true)
         .open(path)?;
     let metadata = inode.metadata()?;
     let dev = metadata.dev();
@@ -1815,7 +1814,7 @@ fn handle_parent_process(
 ) -> bool {
     set_recv_timeout(sock, child, primary_timeout_sec);
     let mut result: i32 = -1;
-    let expected = std::mem::size_of::<i32>() as isize;
+    let expected = std::mem::size_of::<i32>().cast_signed();
     let mut n = recv_result(sock, &mut result);
     let mut should_reap_nonblocking = false;
     if n != expected {
@@ -2349,9 +2348,9 @@ fn is_mount_stack_cleared(mounted_count: usize) -> bool {
 }
 
 pub(crate) fn current_mount_target_count(target: &str) -> usize {
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .map(|content| mount_target_count_from_mountinfo(&content, target, "", &[]))
-        .unwrap_or(0)
+    std::fs::read_to_string("/proc/self/mountinfo").map_or(0, |content| {
+        mount_target_count_from_mountinfo(&content, target, "", &[])
+    })
 }
 
 fn request_overlay_targets(request: &MountRequest) -> Vec<String> {
@@ -2563,8 +2562,7 @@ fn register_app_namespace_ahead(request: &MountRequest) {
     let instance = (request.pid, start_ticks);
     let already_registered = REGISTERED_APP_NAMESPACES
         .lock()
-        .map(|table| table.get(&uid) == Some(&instance))
-        .unwrap_or(false);
+        .is_ok_and(|table| table.get(&uid) == Some(&instance));
     if already_registered {
         return;
     }
@@ -2605,16 +2603,19 @@ pub(crate) fn pre_register_host_policy(request: &MountRequest) -> PreRegisterOut
     // 指纹不匹配（配置变更或宿主换代）时重登记，并在登记获宿主确认后才更新指纹，
     // 登记失败时保持旧指纹（下一轮会再次尝试），绝不把"未登记"误记为"已登记"。
     if let Some(view) = crate::fuse_host::read_host_session_view()
-        && view.policy_fingerprints.contains_key(&(request.uid as u32))
+        && view
+            .policy_fingerprints
+            .contains_key(&request.uid.cast_unsigned())
     {
         let fingerprint = (
             view.child_pid,
             view.child_start_time_ticks,
             request.policy_fingerprint,
         );
-        if view.policy_fingerprints.get(&(request.uid as u32)) == Some(&request.policy_fingerprint)
+        if view.policy_fingerprints.get(&request.uid.cast_unsigned())
+            == Some(&request.policy_fingerprint)
             && let Ok(registered) = PRE_REGISTERED_HOST_POLICIES.lock()
-            && registered.get(&(request.uid as u32)) == Some(&fingerprint)
+            && registered.get(&request.uid.cast_unsigned()) == Some(&fingerprint)
         {
             log::debug!(
                 "fuse host preregister skip uid={} req_fp={:016x}",
@@ -2628,7 +2629,7 @@ pub(crate) fn pre_register_host_policy(request: &MountRequest) -> PreRegisterOut
             request.uid,
             request.policy_fingerprint,
             view.policy_fingerprints
-                .get(&(request.uid as u32))
+                .get(&request.uid.cast_unsigned())
                 .copied()
                 .unwrap_or(0)
         );
@@ -2639,7 +2640,7 @@ pub(crate) fn pre_register_host_policy(request: &MountRequest) -> PreRegisterOut
             crate::fuse_host_control::HOST_POLICY_ACK_BUDGET_MAX_MS,
         ) {
             if let Ok(mut registered) = PRE_REGISTERED_HOST_POLICIES.lock() {
-                registered.insert(request.uid as u32, fingerprint);
+                registered.insert(request.uid.cast_unsigned(), fingerprint);
             }
             return PreRegisterOutcome::Registered;
         }

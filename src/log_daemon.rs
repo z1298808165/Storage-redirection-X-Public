@@ -96,7 +96,7 @@ fn wake_daemon() {
         // 唤醒叠加也只是把计数累加，不存在缓冲区越界。失败时保留既有轮询兜底，
         // 不需要处理返回值。
         unsafe {
-            libc::write(fd, value.as_ptr() as *const libc::c_void, value.len());
+            libc::write(fd, value.as_ptr().cast::<libc::c_void>(), value.len());
         }
     }
 }
@@ -218,10 +218,10 @@ fn send_control_packet(fd: i32, command: &str) -> io::Result<()> {
     let sent = unsafe {
         sendto(
             fd,
-            packet.as_ptr() as *const c_void,
+            packet.as_ptr().cast::<c_void>(),
             packet.len(),
             0,
-            &addr as *const _ as *const sockaddr,
+            (&raw const addr).cast::<sockaddr>(),
             addr_len,
         )
     };
@@ -279,8 +279,9 @@ impl FlushTimer {
             },
             it_value: timespec_from_ms(FLUSH_INTERVAL_MS),
         };
-        // SAFETY: spec 指向本栈帧上已初始化的 itimerspec，fd 由本结构体独占持有。
-        let result = unsafe { libc::timerfd_settime(self.fd, 0, &spec, std::ptr::null_mut()) };
+        // SAFETY: spec 是已初始化的 itimerspec；旧计时值无需写回，因此最后一个参数为空。
+        let result =
+            unsafe { libc::timerfd_settime(self.fd, 0, &raw const spec, std::ptr::null_mut()) };
         if result != 0 {
             // 真机实证：`tv_nsec` 必须 < 1e9，直接把「毫秒 × 1e6」塞进去会拿到 EINVAL。
             // 这条告警限频，否则一次定时器失效就会把日志刷成新的热循环。
@@ -309,8 +310,8 @@ impl FlushTimer {
                 tv_nsec: 0,
             },
         };
-        // SAFETY: 同 arm：fd 有效、spec 指向有效初始化内存。
-        let _ = unsafe { libc::timerfd_settime(self.fd, 0, &spec, std::ptr::null_mut()) };
+        // SAFETY: spec 是已初始化的 itimerspec；旧计时值无需写回，因此最后一个参数为空。
+        let _ = unsafe { libc::timerfd_settime(self.fd, 0, &raw const spec, std::ptr::null_mut()) };
         self.armed = false;
     }
 
@@ -324,7 +325,7 @@ impl FlushTimer {
         unsafe {
             libc::read(
                 self.fd,
-                &mut expirations as *mut u64 as *mut libc::c_void,
+                (&raw mut expirations).cast::<libc::c_void>(),
                 std::mem::size_of::<u64>(),
             );
         }
@@ -341,7 +342,7 @@ impl FlushTimer {
 /// `tv_nsec` 必须落在 `[0, 1e9)`：`FLUSH_INTERVAL_MS` 是 2000 毫秒，直接乘 1e6 得到
 /// 2e9 会被内核以 EINVAL 拒绝（真机实测），定时器于是永远武装不上。
 fn timespec_from_ms(ms: i32) -> libc::timespec {
-    let clamped = ms.max(0) as i64;
+    let clamped = i64::from(ms.max(0));
     libc::timespec {
         tv_sec: clamped / 1_000,
         tv_nsec: (clamped % 1_000) * 1_000_000,
@@ -433,7 +434,7 @@ fn run(fd: i32, mut state: LogState) {
             if size == 0 {
                 continue;
             }
-            let Ok(packet) = std::str::from_utf8(&payload[..size as usize]) else {
+            let Ok(packet) = std::str::from_utf8(&payload[..size.cast_unsigned()]) else {
                 continue;
             };
             // 身份询问包：就地问一次 /proc 并回包给发送方。必须在 state.handle 之前
@@ -480,10 +481,10 @@ fn reply_identity_query(
     unsafe {
         sendto(
             fd,
-            bytes.as_ptr() as *const c_void,
+            bytes.as_ptr().cast::<c_void>(),
             bytes.len(),
             MSG_DONTWAIT,
-            addr as *const _ as *const sockaddr,
+            std::ptr::from_ref(addr).cast::<sockaddr>(),
             *addr_len,
         );
     }
@@ -509,23 +510,23 @@ fn recv_with_credentials(fd: i32, payload: &mut [u8], flags: libc::c_int) -> Rec
     let mut cmsg_buf = CmsgBuf([0u8; 64]);
 
     let mut iov = iovec {
-        iov_base: payload.as_mut_ptr() as *mut c_void,
+        iov_base: payload.as_mut_ptr().cast::<c_void>(),
         iov_len: payload.len(),
     };
     // SAFETY: msghdr 是允许零初始化的普通 C 结构体，各字段在下方逐一赋值。
     let mut msg: msghdr = unsafe { mem::zeroed() };
-    msg.msg_iov = &mut iov;
+    msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.0.as_mut_ptr() as *mut c_void;
+    msg.msg_control = cmsg_buf.0.as_mut_ptr().cast::<c_void>();
     msg.msg_controllen = cmsg_buf.0.len() as _;
     // 来源地址：询问包需要按发送方地址回包。
     // SAFETY: sockaddr_un 是允许零初始化的普通 C 结构体。
     let mut peer: libc::sockaddr_un = unsafe { mem::zeroed() };
-    msg.msg_name = &mut peer as *mut _ as *mut c_void;
+    msg.msg_name = (&raw mut peer).cast::<c_void>();
     msg.msg_namelen = mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
 
-    // SAFETY: msg 已完整初始化，payload 有 payload.len() 字节可写空间，fd 由调用方持有。
-    let size = unsafe { recvmsg(fd, &mut msg, flags) };
+    // SAFETY: msg 中的 iovec 与控制缓冲都在当前栈帧内，长度分别按各自的可写容量设置。
+    let size = unsafe { recvmsg(fd, &raw mut msg, flags) };
     if size <= 0 {
         return (size, None, None);
     }
@@ -536,9 +537,10 @@ fn recv_with_credentials(fd: i32, payload: &mut [u8], flags: libc::c_int) -> Rec
     };
 
     // 提取发送方 UID：查找 SOL_SOCKET / SCM_CREDENTIALS 控制消息。
-    // SAFETY: CMSG_FIRSTHDR 在 msg_controllen > 0 时返回指向已初始化控制缓冲区内的指针，
+    // CMSG_FIRSTHDR 在 msg_controllen > 0 时返回指向已初始化控制缓冲区内的指针，
     //         或在无控制消息时返回 NULL；对 NULL 的检查在下一行完成。
-    let cmsg_ptr = unsafe { CMSG_FIRSTHDR(&msg) };
+    // SAFETY: msg 来自刚完成的 recvmsg，其控制缓冲区仍存活，返回的空指针由后续分支处理。
+    let cmsg_ptr = unsafe { CMSG_FIRSTHDR(&raw const msg) };
     if cmsg_ptr.is_null() {
         return (size, None, peer_addr);
     }
@@ -582,7 +584,7 @@ fn bind_log_socket_fd(fd: i32) -> io::Result<()> {
             fd,
             SOL_SOCKET,
             SO_RCVBUF,
-            &recv_buffer as *const _ as *const _,
+            (&raw const recv_buffer).cast(),
             mem::size_of_val(&recv_buffer) as libc::socklen_t,
         );
     }
@@ -596,14 +598,14 @@ fn bind_log_socket_fd(fd: i32) -> io::Result<()> {
             fd,
             SOL_SOCKET,
             SO_PASSCRED,
-            &passcred as *const _ as *const _,
+            (&raw const passcred).cast(),
             mem::size_of_val(&passcred) as libc::socklen_t,
         );
     }
 
     let (addr, addr_len) = socket_addr()?;
-    // SAFETY: addr 已初始化，addr_len 仅覆盖已初始化的地址字节。
-    if unsafe { bind(fd, &addr as *const _ as *const sockaddr, addr_len) } != 0 {
+    // SAFETY: addr 在 bind 期间存活，addr_len 只覆盖已初始化的地址内容。
+    if unsafe { bind(fd, (&raw const addr).cast::<sockaddr>(), addr_len) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -621,7 +623,7 @@ fn socket_addr() -> io::Result<(sockaddr_un, libc::socklen_t)> {
     }
     addr.sun_path[0] = 0;
     for (index, byte) in SOCKET_NAME.iter().enumerate() {
-        addr.sun_path[index + 1] = *byte as _;
+        addr.sun_path[index + 1] = libc::c_char::from_ne_bytes([*byte]);
     }
     Ok((
         addr,
@@ -722,9 +724,8 @@ impl LogState {
                     let enriched = if trusted {
                         enrich_monitor_record_identity(message)
                     } else {
-                        let (uid, pid) = sender
-                            .map(|(uid, pid)| (uid as i32, pid))
-                            .unwrap_or((-1, -1));
+                        let (uid, pid) =
+                            sender.map_or((-1, -1), |(uid, pid)| (uid.cast_signed(), pid));
                         let identity =
                             crate::platform::proc_identity::RequestIdentity::unresolved(uid, pid);
                         Some(rewrite_monitor_identity(
@@ -925,7 +926,7 @@ impl RollingLog {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         set_log_permissions(&path);
         Ok(Self {
-            persisted_bytes: file.metadata().map(|metadata| metadata.len()).unwrap_or(0),
+            persisted_bytes: file.metadata().map_or(0, |metadata| metadata.len()),
             path,
             max_bytes,
             pending_bytes: 0,
@@ -943,7 +944,7 @@ impl RollingLog {
                 .open(&self.path)
                 .ok()?;
             set_log_permissions(&self.path);
-            self.persisted_bytes = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            self.persisted_bytes = file.metadata().map_or(0, |metadata| metadata.len());
             self.pending_bytes = 0;
             self.pending_lines = 0;
             self.writer = Some(BufWriter::new(file));
@@ -986,9 +987,8 @@ impl RollingLog {
             self.pending_bytes = 0;
             self.pending_lines = 0;
         }
-        self.persisted_bytes = fs::metadata(&self.path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(self.persisted_bytes);
+        self.persisted_bytes =
+            fs::metadata(&self.path).map_or(self.persisted_bytes, |metadata| metadata.len());
         if self.persisted_bytes > self.max_bytes {
             self.rotate();
         }
@@ -1012,9 +1012,8 @@ impl RollingLog {
         }
         if fs::rename(&self.path, backup_path(&self.path, 1)).is_err() {
             // 重命名失败说明原文件仍然可用，重新打开继续写入。
-            self.persisted_bytes = fs::metadata(&self.path)
-                .map(|metadata| metadata.len())
-                .unwrap_or(self.persisted_bytes);
+            self.persisted_bytes =
+                fs::metadata(&self.path).map_or(self.persisted_bytes, |metadata| metadata.len());
             let _ = self.writer_mut();
             return;
         }
@@ -1091,9 +1090,7 @@ fn set_log_permissions(path: &Path) {
 
 fn parse_packet(packet: &str) -> Option<(&str, &str, &str)> {
     let mut parts = packet.splitn(3, '\t');
-    let level = parts.next()?;
-    let tag = parts.next()?;
-    let message = parts.next()?;
+    let [level, tag, message] = parts.next_chunk().ok()?;
     (!level.is_empty() && !tag.is_empty() && !message.is_empty()).then_some((level, tag, message))
 }
 
@@ -1129,7 +1126,8 @@ fn write_hot_reload_ack(pid: &str, request_id: &str) {
 }
 
 fn format_running_line(level: &str, tag: &str, message: &str) -> String {
-    let timestamp = timestamp_text();
+    let timestamp = crate::logging::local_timestamp(c"%m/%d %H:%M:%S")
+        .unwrap_or_else(|| "00/00 00:00:00".to_owned());
     if message.starts_with("[Rs") || message.starts_with("[Kt") || message.starts_with("[Jv") {
         return format!("{timestamp} {message}");
     }
@@ -1146,33 +1144,6 @@ fn level_text(level: &str) -> &'static str {
         Some(b'E') => "Error",
         _ => "Info",
     }
-}
-
-fn timestamp_text() -> String {
-    let mut now: libc::time_t = 0;
-    // SAFETY: now 指向可写入一个 time_t 值的存储空间。
-    let _ = unsafe { libc::time(&mut now) };
-    // SAFETY: libc::tm 是允许零初始化的普通 C 结构体。
-    let mut value: libc::tm = unsafe { mem::zeroed() };
-    // SAFETY: now 和 value 均为有效指针，localtime_r 只写入一个 tm 值。
-    if unsafe { libc::localtime_r(&now, &mut value) }.is_null() {
-        return "00/00 00:00:00".to_string();
-    }
-    let mut buffer = [0u8; 32];
-    let format = b"%m/%d %H:%M:%S\0";
-    // SAFETY: buffer、format 和 value 在调用期间保持有效，且长度正确。
-    let written = unsafe {
-        libc::strftime(
-            buffer.as_mut_ptr() as *mut _,
-            buffer.len(),
-            format.as_ptr() as *const _,
-            &value,
-        )
-    };
-    if written == 0 {
-        return "00/00 00:00:00".to_string();
-    }
-    String::from_utf8_lossy(&buffer[..written]).into_owned()
 }
 
 /// 启动时读取已累计的生效次数。

@@ -65,10 +65,9 @@ pub fn has_unsafe_segments(path: &str) -> bool {
     let mut start = 0usize;
     let bytes = path.as_bytes();
     while start <= bytes.len() {
-        let end = match path[start..].find('/') {
-            Some(idx) => start + idx,
-            None => path.len(),
-        };
+        let end = path[start..]
+            .find('/')
+            .map_or(path.len(), |idx| start + idx);
         let segment = &path[start..end];
         if segment == "." || segment == ".." {
             return true;
@@ -120,8 +119,7 @@ pub fn is_application_private_root(path: &str) -> bool {
     }
 
     let mut parts = normalized
-        .strip_prefix('/')
-        .unwrap_or(normalized)
+        .trim_prefix('/')
         .split('/')
         .filter(|part| !part.is_empty());
     match (parts.next(), parts.next(), parts.next(), parts.next()) {

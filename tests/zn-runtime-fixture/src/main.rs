@@ -30,7 +30,7 @@ unsafe extern "C" fn runtime() -> *const ZygiskNextRuntime {
         api_version: ZYGISK_NEXT_HYOS_API_VERSION,
         register_module: Some(register),
     };
-    &RUNTIME
+    &raw const RUNTIME
 }
 
 unsafe extern "C" fn connect(handle: *mut c_void) -> i32 {
@@ -42,7 +42,7 @@ unsafe extern "C" fn connect(handle: *mut c_void) -> i32 {
 
 fn wait(child: i32) -> i32 {
     let mut status = 0;
-    assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+    assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else {
@@ -72,8 +72,7 @@ fn main() {
     let private = matches!(mode, "private" | "disconnected");
     let delay_ms = std::env::var("SRX_ZN_FIXTURE_DELAY_MS")
         .ok()
-        .map(|value| value.parse::<u32>().unwrap())
-        .unwrap_or(0);
+        .map_or(0, |value| value.parse::<u32>().unwrap());
     assert!(delay_ms <= 30_000);
     let path = args.get(5).map(|s| CString::new(s.as_str()).unwrap());
     let module = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -105,7 +104,7 @@ fn main() {
         connect_companion: Some(connect),
         get_runtime: Some(runtime),
     };
-    unsafe { entry.on_module_loaded.unwrap()(SELF_HANDLE, &api) };
+    unsafe { entry.on_module_loaded.unwrap()(SELF_HANDLE, &raw const api) };
     let callback = CALLBACK.load(Ordering::Acquire);
     assert!(!callback.is_null(), "Hyos callback registration");
     const DISABLED: &str = "/data/adb/modules/storage.redirect.x/.runtime_disabled";

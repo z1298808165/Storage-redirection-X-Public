@@ -220,8 +220,8 @@ where
         // SAFETY: pathname 已判空；c_str_to_string 按 NUL 结尾读取，指针有效期由
         // hook 调用方保证。
         let raw_path = unsafe { crate::hook::util::c_str_to_string(pathname) };
-        // SAFETY: getuid 无参数、无副作用，只读取当前进程的实际 uid。
-        let self_uid = unsafe { libc::getuid() };
+
+        let self_uid = std::os::unix::process::uid();
         log::debug!(
             "{} entry pkg={} dirfd={} self_uid={} path={}",
             op_name,
@@ -239,7 +239,8 @@ where
     // SAFETY: pathname 已在上方判空，prepare_relevant_path 会按 NUL 结尾读取该 C 字符串并解析路径，指针有效性由 hook 调用方保证。
     let PreparedPath::Ready {
         path_for_decision, ..
-    } = (unsafe { prepare_relevant_path(hub, op_name, dirfd, pathname, mode as i32, true) })
+    // SAFETY: pathname 已判空；hook 调用者提供的 NUL 结尾路径在本次解析期间有效。
+    } = (unsafe { prepare_relevant_path(hub, op_name, dirfd, pathname, mode.cast_signed(), true) })
     else {
         return call_original(pathname);
     };
@@ -249,7 +250,7 @@ where
         op_name,
         "input",
         path_for_decision.as_ref(),
-        mode as i32,
+        mode.cast_signed(),
     );
 
     if hub.effective_monitor_only() && !should_enforce_monitor_only_writer_policy(hub) {
@@ -516,9 +517,9 @@ fn is_public_default_sandbox_redirect(source_path: &str, target_path: &str) -> b
         return false;
     };
     let mut parts = target_suffix.splitn(3, '/');
-    let package_name = parts.next().unwrap_or("");
-    let sdcard_segment = parts.next().unwrap_or("");
-    let redirected_suffix = parts.next().unwrap_or("");
+    let Ok([package_name, sdcard_segment, redirected_suffix]) = parts.next_chunk() else {
+        return false;
+    };
     !package_name.is_empty()
         && sdcard_segment == "sdcard"
         && !redirected_suffix.is_empty()

@@ -98,173 +98,209 @@ pub fn init(env: *mut JNIEnv, hooker_class: jclass) -> bool {
 
     let methods = [
         JNINativeMethod {
-            name: c"isVerifiedMediaFd".as_ptr() as *mut _,
-            signature: c"(Ljava/lang/String;I)Z".as_ptr() as *mut _,
+            name: c"isVerifiedMediaFd".as_ptr().cast_mut(),
+            signature: c"(Ljava/lang/String;I)Z".as_ptr().cast_mut(),
             fnPtr: is_verified_media_fd as *mut _,
         },
         JNINativeMethod {
-            name: c"pushScannedFile".as_ptr() as *mut _,
-            signature: c"(Ljava/lang/String;I)V".as_ptr() as *mut _,
+            name: c"pushScannedFile".as_ptr().cast_mut(),
+            signature: c"(Ljava/lang/String;I)V".as_ptr().cast_mut(),
             fnPtr: push_scanned_file as *mut _,
         },
         JNINativeMethod {
-            name: c"popScannedFile".as_ptr() as *mut _,
-            signature: c"()V".as_ptr() as *mut _,
+            name: c"popScannedFile".as_ptr().cast_mut(),
+            signature: c"()V".as_ptr().cast_mut(),
             fnPtr: pop_scanned_file as *mut _,
         },
         JNINativeMethod {
-            name: DO_HOOK_NAME.as_ptr() as *mut _,
-            signature: DO_HOOK_SIG.as_ptr() as *mut _,
+            name: DO_HOOK_NAME.as_ptr().cast_mut().cast(),
+            signature: DO_HOOK_SIG.as_ptr().cast_mut().cast(),
             fnPtr: do_hook as *mut _,
         },
         JNINativeMethod {
-            name: DO_HOOK_FILE_SYSTEM_DIRECTORY_NAME.as_ptr() as *mut _,
-            signature: DO_HOOK_FILE_SYSTEM_DIRECTORY_SIG.as_ptr() as *mut _,
+            name: DO_HOOK_FILE_SYSTEM_DIRECTORY_NAME
+                .as_ptr()
+                .cast_mut()
+                .cast(),
+            signature: DO_HOOK_FILE_SYSTEM_DIRECTORY_SIG.as_ptr().cast_mut().cast(),
             fnPtr: do_hook_file_system_create_directory as *mut _,
         },
         JNINativeMethod {
-            name: DO_UNHOOK_NAME.as_ptr() as *mut _,
-            signature: DO_UNHOOK_SIG.as_ptr() as *mut _,
+            name: DO_UNHOOK_NAME.as_ptr().cast_mut().cast(),
+            signature: DO_UNHOOK_SIG.as_ptr().cast_mut().cast(),
             fnPtr: do_unhook as *mut _,
         },
         JNINativeMethod {
-            name: FILTER_PATH_NAME.as_ptr() as *mut _,
-            signature: FILTER_PATH_SIG.as_ptr() as *mut _,
+            name: FILTER_PATH_NAME.as_ptr().cast_mut().cast(),
+            signature: FILTER_PATH_SIG.as_ptr().cast_mut().cast(),
             fnPtr: filter_path as *mut _,
         },
         JNINativeMethod {
-            name: SHOULD_HIDE_CURSOR_PATH_NAME.as_ptr() as *mut _,
-            signature: SHOULD_HIDE_CURSOR_PATH_SIG.as_ptr() as *mut _,
+            name: SHOULD_HIDE_CURSOR_PATH_NAME.as_ptr().cast_mut().cast(),
+            signature: SHOULD_HIDE_CURSOR_PATH_SIG.as_ptr().cast_mut().cast(),
             fnPtr: should_hide_cursor_path as *mut _,
         },
         JNINativeMethod {
-            name: RESOLVE_OPEN_PATH_NAME.as_ptr() as *mut _,
-            signature: RESOLVE_OPEN_PATH_SIG.as_ptr() as *mut _,
+            name: RESOLVE_OPEN_PATH_NAME.as_ptr().cast_mut().cast(),
+            signature: RESOLVE_OPEN_PATH_SIG.as_ptr().cast_mut().cast(),
             fnPtr: resolve_open_path as *mut _,
         },
         JNINativeMethod {
-            name: STORAGE_PATH_EXISTS_NAME.as_ptr() as *mut _,
-            signature: STORAGE_PATH_EXISTS_SIG.as_ptr() as *mut _,
+            name: STORAGE_PATH_EXISTS_NAME.as_ptr().cast_mut().cast(),
+            signature: STORAGE_PATH_EXISTS_SIG.as_ptr().cast_mut().cast(),
             fnPtr: storage_path_exists as *mut _,
         },
         JNINativeMethod {
-            name: CURSOR_ROW_PATH_EXISTS_NAME.as_ptr() as *mut _,
-            signature: CURSOR_ROW_PATH_EXISTS_SIG.as_ptr() as *mut _,
+            name: CURSOR_ROW_PATH_EXISTS_NAME.as_ptr().cast_mut().cast(),
+            signature: CURSOR_ROW_PATH_EXISTS_SIG.as_ptr().cast_mut().cast(),
             fnPtr: cursor_row_path_exists as *mut _,
         },
         JNINativeMethod {
-            name: CURSOR_ROW_ACTION_NAME.as_ptr() as *mut _,
-            signature: CURSOR_ROW_ACTION_SIG.as_ptr() as *mut _,
+            name: CURSOR_ROW_ACTION_NAME.as_ptr().cast_mut().cast(),
+            signature: CURSOR_ROW_ACTION_SIG.as_ptr().cast_mut().cast(),
             fnPtr: cursor_row_action as *mut _,
         },
         JNINativeMethod {
-            name: PROVIDER_VIRTUAL_PATH_VISIBLE_NAME.as_ptr() as *mut _,
-            signature: PROVIDER_VIRTUAL_PATH_VISIBLE_SIG.as_ptr() as *mut _,
+            name: PROVIDER_VIRTUAL_PATH_VISIBLE_NAME
+                .as_ptr()
+                .cast_mut()
+                .cast(),
+            signature: PROVIDER_VIRTUAL_PATH_VISIBLE_SIG.as_ptr().cast_mut().cast(),
             fnPtr: is_provider_virtual_path_visible as *mut _,
         },
         JNINativeMethod {
-            name: REMEMBER_PROVIDER_REDIRECT_SOURCE_NAME.as_ptr() as *mut _,
-            signature: REMEMBER_PROVIDER_REDIRECT_SOURCE_SIG.as_ptr() as *mut _,
+            name: REMEMBER_PROVIDER_REDIRECT_SOURCE_NAME
+                .as_ptr()
+                .cast_mut()
+                .cast(),
+            signature: REMEMBER_PROVIDER_REDIRECT_SOURCE_SIG
+                .as_ptr()
+                .cast_mut()
+                .cast(),
             fnPtr: remember_provider_redirect_source_directory as *mut _,
         },
         JNINativeMethod {
-            name: REWRITE_MEDIA_STORE_PATH_NAME.as_ptr() as *mut _,
-            signature: REWRITE_MEDIA_STORE_PATH_SIG.as_ptr() as *mut _,
+            name: REWRITE_MEDIA_STORE_PATH_NAME.as_ptr().cast_mut().cast(),
+            signature: REWRITE_MEDIA_STORE_PATH_SIG.as_ptr().cast_mut().cast(),
             fnPtr: rewrite_media_store_path as *mut _,
         },
         JNINativeMethod {
-            name: RESOLVE_MEDIA_STORE_DIRECT_PATH_NAME.as_ptr() as *mut _,
-            signature: RESOLVE_MEDIA_STORE_DIRECT_PATH_SIG.as_ptr() as *mut _,
+            name: RESOLVE_MEDIA_STORE_DIRECT_PATH_NAME
+                .as_ptr()
+                .cast_mut()
+                .cast(),
+            signature: RESOLVE_MEDIA_STORE_DIRECT_PATH_SIG
+                .as_ptr()
+                .cast_mut()
+                .cast(),
             fnPtr: resolve_media_store_direct_path as *mut _,
         },
         JNINativeMethod {
-            name: RESOLVE_DOWNLOAD_PLACEHOLDER_NAME.as_ptr() as *mut _,
-            signature: RESOLVE_DOWNLOAD_PLACEHOLDER_SIG.as_ptr() as *mut _,
+            name: RESOLVE_DOWNLOAD_PLACEHOLDER_NAME.as_ptr().cast_mut().cast(),
+            signature: RESOLVE_DOWNLOAD_PLACEHOLDER_SIG.as_ptr().cast_mut().cast(),
             fnPtr: resolve_download_placeholder as *mut _,
         },
         JNINativeMethod {
-            name: REWRITE_BUCKET_ID_NAME.as_ptr() as *mut _,
-            signature: REWRITE_BUCKET_ID_SIG.as_ptr() as *mut _,
+            name: REWRITE_BUCKET_ID_NAME.as_ptr().cast_mut().cast(),
+            signature: REWRITE_BUCKET_ID_SIG.as_ptr().cast_mut().cast(),
             fnPtr: rewrite_media_store_bucket_id as *mut _,
         },
         JNINativeMethod {
-            name: RECORD_QUERY_ACCESS_PATH_NAME.as_ptr() as *mut _,
-            signature: RECORD_QUERY_ACCESS_PATH_SIG.as_ptr() as *mut _,
+            name: RECORD_QUERY_ACCESS_PATH_NAME.as_ptr().cast_mut().cast(),
+            signature: RECORD_QUERY_ACCESS_PATH_SIG.as_ptr().cast_mut().cast(),
             fnPtr: record_query_access_path as *mut _,
         },
         JNINativeMethod {
-            name: RECORD_PROVIDER_OPEN_PATH_NAME.as_ptr() as *mut _,
-            signature: RECORD_PROVIDER_OPEN_PATH_SIG.as_ptr() as *mut _,
+            name: RECORD_PROVIDER_OPEN_PATH_NAME.as_ptr().cast_mut().cast(),
+            signature: RECORD_PROVIDER_OPEN_PATH_SIG.as_ptr().cast_mut().cast(),
             fnPtr: record_provider_open_path as *mut _,
         },
         JNINativeMethod {
-            name: EMIT_MONITOR_RECORD_NAME.as_ptr() as *mut _,
-            signature: EMIT_MONITOR_RECORD_SIG.as_ptr() as *mut _,
+            name: EMIT_MONITOR_RECORD_NAME.as_ptr().cast_mut().cast(),
+            signature: EMIT_MONITOR_RECORD_SIG.as_ptr().cast_mut().cast(),
             fnPtr: emit_monitor_record as *mut _,
         },
         JNINativeMethod {
-            name: RECORD_PROVIDER_DIRECTORY_PATH_NAME.as_ptr() as *mut _,
-            signature: RECORD_PROVIDER_DIRECTORY_PATH_SIG.as_ptr() as *mut _,
+            name: RECORD_PROVIDER_DIRECTORY_PATH_NAME
+                .as_ptr()
+                .cast_mut()
+                .cast(),
+            signature: RECORD_PROVIDER_DIRECTORY_PATH_SIG
+                .as_ptr()
+                .cast_mut()
+                .cast(),
             fnPtr: record_provider_directory_path as *mut _,
         },
         JNINativeMethod {
-            name: RECORD_PROVIDER_OPEN_SUCCESS_NAME.as_ptr() as *mut _,
-            signature: RECORD_PROVIDER_OPEN_SUCCESS_SIG.as_ptr() as *mut _,
+            name: RECORD_PROVIDER_OPEN_SUCCESS_NAME.as_ptr().cast_mut().cast(),
+            signature: RECORD_PROVIDER_OPEN_SUCCESS_SIG.as_ptr().cast_mut().cast(),
             fnPtr: record_provider_open_success as *mut _,
         },
         JNINativeMethod {
-            name: RECORD_READ_ONLY_FUSE_OPERATION_NAME.as_ptr() as *mut _,
-            signature: RECORD_READ_ONLY_FUSE_OPERATION_SIG.as_ptr() as *mut _,
+            name: RECORD_READ_ONLY_FUSE_OPERATION_NAME
+                .as_ptr()
+                .cast_mut()
+                .cast(),
+            signature: RECORD_READ_ONLY_FUSE_OPERATION_SIG
+                .as_ptr()
+                .cast_mut()
+                .cast(),
             fnPtr: record_read_only_fuse_operation as *mut _,
         },
         JNINativeMethod {
-            name: ALLOW_PUBLIC_MAPPING_TARGET_NAME.as_ptr() as *mut _,
-            signature: ALLOW_PUBLIC_MAPPING_TARGET_SIG.as_ptr() as *mut _,
+            name: ALLOW_PUBLIC_MAPPING_TARGET_NAME.as_ptr().cast_mut().cast(),
+            signature: ALLOW_PUBLIC_MAPPING_TARGET_SIG.as_ptr().cast_mut().cast(),
             fnPtr: allows_public_mapping_target as *mut _,
         },
         JNINativeMethod {
-            name: ALLOW_OWN_ANDROID_PRIVATE_PATH_NAME.as_ptr() as *mut _,
-            signature: ALLOW_OWN_ANDROID_PRIVATE_PATH_SIG.as_ptr() as *mut _,
+            name: ALLOW_OWN_ANDROID_PRIVATE_PATH_NAME
+                .as_ptr()
+                .cast_mut()
+                .cast(),
+            signature: ALLOW_OWN_ANDROID_PRIVATE_PATH_SIG
+                .as_ptr()
+                .cast_mut()
+                .cast(),
             fnPtr: allows_own_android_private_path as *mut _,
         },
         JNINativeMethod {
-            name: ENTER_CALLER_SCOPE_NAME.as_ptr() as *mut _,
-            signature: ENTER_CALLER_SCOPE_SIG.as_ptr() as *mut _,
+            name: ENTER_CALLER_SCOPE_NAME.as_ptr().cast_mut().cast(),
+            signature: ENTER_CALLER_SCOPE_SIG.as_ptr().cast_mut().cast(),
             fnPtr: enter_caller_scope as *mut _,
         },
         JNINativeMethod {
-            name: EXIT_CALLER_SCOPE_NAME.as_ptr() as *mut _,
-            signature: EXIT_CALLER_SCOPE_SIG.as_ptr() as *mut _,
+            name: EXIT_CALLER_SCOPE_NAME.as_ptr().cast_mut().cast(),
+            signature: EXIT_CALLER_SCOPE_SIG.as_ptr().cast_mut().cast(),
             fnPtr: exit_caller_scope as *mut _,
         },
         JNINativeMethod {
-            name: ENTER_PROVIDER_PASSTHROUGH_NAME.as_ptr() as *mut _,
-            signature: PROVIDER_PASSTHROUGH_SIG.as_ptr() as *mut _,
+            name: ENTER_PROVIDER_PASSTHROUGH_NAME.as_ptr().cast_mut().cast(),
+            signature: PROVIDER_PASSTHROUGH_SIG.as_ptr().cast_mut().cast(),
             fnPtr: enter_provider_passthrough as *mut _,
         },
         JNINativeMethod {
-            name: EXIT_PROVIDER_PASSTHROUGH_NAME.as_ptr() as *mut _,
-            signature: PROVIDER_PASSTHROUGH_SIG.as_ptr() as *mut _,
+            name: EXIT_PROVIDER_PASSTHROUGH_NAME.as_ptr().cast_mut().cast(),
+            signature: PROVIDER_PASSTHROUGH_SIG.as_ptr().cast_mut().cast(),
             fnPtr: exit_provider_passthrough as *mut _,
         },
         JNINativeMethod {
-            name: ENTER_PROVIDER_VIRTUAL_SCOPE_NAME.as_ptr() as *mut _,
-            signature: PROVIDER_VIRTUAL_SCOPE_SIG.as_ptr() as *mut _,
+            name: ENTER_PROVIDER_VIRTUAL_SCOPE_NAME.as_ptr().cast_mut().cast(),
+            signature: PROVIDER_VIRTUAL_SCOPE_SIG.as_ptr().cast_mut().cast(),
             fnPtr: enter_provider_virtual_scope as *mut _,
         },
         JNINativeMethod {
-            name: EXIT_PROVIDER_VIRTUAL_SCOPE_NAME.as_ptr() as *mut _,
-            signature: PROVIDER_VIRTUAL_SCOPE_SIG.as_ptr() as *mut _,
+            name: EXIT_PROVIDER_VIRTUAL_SCOPE_NAME.as_ptr().cast_mut().cast(),
+            signature: PROVIDER_VIRTUAL_SCOPE_SIG.as_ptr().cast_mut().cast(),
             fnPtr: exit_provider_virtual_scope as *mut _,
         },
         JNINativeMethod {
-            name: DEBUG_LOGGING_ENABLED_NAME.as_ptr() as *mut _,
-            signature: DEBUG_LOGGING_ENABLED_SIG.as_ptr() as *mut _,
+            name: DEBUG_LOGGING_ENABLED_NAME.as_ptr().cast_mut().cast(),
+            signature: DEBUG_LOGGING_ENABLED_SIG.as_ptr().cast_mut().cast(),
             fnPtr: is_debug_logging_enabled as *mut _,
         },
         JNINativeMethod {
-            name: IS_REDIRECT_ENABLED_NAME.as_ptr() as *mut _,
-            signature: IS_REDIRECT_ENABLED_SIG.as_ptr() as *mut _,
+            name: IS_REDIRECT_ENABLED_NAME.as_ptr().cast_mut().cast(),
+            signature: IS_REDIRECT_ENABLED_SIG.as_ptr().cast_mut().cast(),
             fnPtr: is_redirect_enabled_for_caller_uid as *mut _,
         },
     ];
@@ -607,10 +643,9 @@ unsafe extern "C" fn resolve_open_path(
     if crate::zygisk::jni::clear_pending_exception(env) {
         return std::ptr::null_mut();
     }
-    match rewritten {
-        Some(rewritten) => new_jstring_utf8(env, &rewritten),
-        None => std::ptr::null_mut(),
-    }
+    rewritten.map_or(std::ptr::null_mut(), |rewritten| {
+        new_jstring_utf8(env, &rewritten)
+    })
 }
 
 unsafe extern "C" fn storage_path_exists(
@@ -666,10 +701,10 @@ unsafe extern "C" fn cursor_row_action(
     }
     let original = crate::zygisk::jni::get_jstring_utf8(env, path);
     let allow_missing = allow_missing != jni_sys::JNI_FALSE;
-    match crate::hook::cursor_row_action(&original, caller_uid, allow_missing) {
-        Some(action) => new_jstring_utf8(env, &action),
-        None => std::ptr::null_mut(),
-    }
+    crate::hook::cursor_row_action(&original, caller_uid, allow_missing)
+        .map_or(std::ptr::null_mut(), |action| {
+            new_jstring_utf8(env, &action)
+        })
 }
 
 unsafe extern "C" fn is_provider_virtual_path_visible(

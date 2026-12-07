@@ -12,22 +12,16 @@ fn full_identity_reply_queue_does_not_stall_the_logger() {
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as _;
     for (dest, source) in address.sun_path[1..].iter_mut().zip(name.bytes()) {
-        *dest = source as _;
+        *dest = libc::c_char::from_ne_bytes([source]);
     }
     let length = (std::mem::size_of::<libc::sa_family_t>() + 1 + name.len()) as libc::socklen_t;
     // SAFETY: address 与 length 覆盖同一已初始化地址，receiver 持有有效 fd。
     assert_eq!(
-        unsafe {
-            libc::bind(
-                receiver.as_raw_fd(),
-                (&address as *const libc::sockaddr_un).cast(),
-                length,
-            )
-        },
+        unsafe { libc::bind(receiver.as_raw_fd(), (&raw const address).cast(), length,) },
         0
     );
-    // SAFETY: getuid 无参数，只读取当前任务的真实 UID。
-    let uid = unsafe { libc::getuid() };
+
+    let uid = std::os::unix::process::uid();
     let query = format!("Q\t{}\t{uid}\t1", std::process::id());
     let target = (address, length);
     receiver
@@ -36,7 +30,7 @@ fn full_identity_reply_queue_does_not_stall_the_logger() {
     reply_identity_query(
         sender.as_raw_fd(),
         &query,
-        Some((uid, std::process::id() as i32)),
+        Some((uid, std::process::id().cast_signed())),
         Some(&target),
     );
     let mut payload = [0; 2048];
@@ -55,7 +49,7 @@ fn full_identity_reply_queue_does_not_stall_the_logger() {
                 b"queued".as_ptr().cast(),
                 6,
                 libc::MSG_DONTWAIT,
-                (&target.0 as *const libc::sockaddr_un).cast(),
+                (&raw const target.0).cast(),
                 target.1,
             )
         };
@@ -74,7 +68,7 @@ fn full_identity_reply_queue_does_not_stall_the_logger() {
         reply_identity_query(
             sender.as_raw_fd(),
             &query,
-            Some((uid, std::process::id() as i32)),
+            Some((uid, std::process::id().cast_signed())),
             Some(&target),
         );
         send.send(()).unwrap();

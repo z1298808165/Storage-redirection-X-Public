@@ -16,23 +16,13 @@ impl RouteConfigSnapshot {
     pub(super) fn from_resolved_profile(profile: Option<&ResolvedUserProfile>) -> Self {
         Self {
             allowed_real_paths: profile
-                .map(|profile| profile.allowed_real_paths.clone())
-                .unwrap_or_default(),
+                .map_or_default(|profile| profile.allowed_real_paths.clone()),
             excluded_real_paths: profile
-                .map(|profile| profile.excluded_real_paths.clone())
-                .unwrap_or_default(),
-            sandboxed_paths: profile
-                .map(|profile| profile.sandboxed_paths.clone())
-                .unwrap_or_default(),
-            read_only_paths: profile
-                .map(|profile| profile.read_only_paths.clone())
-                .unwrap_or_default(),
-            path_mappings: profile
-                .map(|profile| profile.path_mappings.clone())
-                .unwrap_or_default(),
-            is_mapping_mode_only: profile
-                .map(|profile| profile.is_mapping_mode_only)
-                .unwrap_or(false),
+                .map_or_default(|profile| profile.excluded_real_paths.clone()),
+            sandboxed_paths: profile.map_or_default(|profile| profile.sandboxed_paths.clone()),
+            read_only_paths: profile.map_or_default(|profile| profile.read_only_paths.clone()),
+            path_mappings: profile.map_or_default(|profile| profile.path_mappings.clone()),
+            is_mapping_mode_only: profile.is_some_and(|profile| profile.is_mapping_mode_only),
         }
     }
 

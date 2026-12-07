@@ -1,3 +1,5 @@
+#![feature(iter_next_chunk)]
+#![feature(lock_value_accessors)]
 // 挂载身份边界 harness；Python 抽取生产函数，桩只替换外部观测与清理动作。
 // 验证存储别名保留、身份格式往返、旧进程拒绝清理、清理顺序与父树可达性。
 // 故障变体分别去掉别名保留与可达父链校验，验证边界用例确实能检出回归。
@@ -86,7 +88,7 @@ mod mount_identity {
     pub fn is_system_storage_view(_: &str, _: &crate::LiveMount, _: i32, _: Option<&crate::LiveMount>) -> bool { false }
     pub fn namespace_identity(_: i32) -> Option<crate::NamespaceIdentity> { Some(crate::NamespaceIdentity { dev: 1, ino: 1 }) }
     pub fn load(_pkg: &str, _pid: i32) -> Option<crate::MountLedger> {
-        crate::CLEANUP_LEDGER.lock().unwrap().clone()
+        crate::CLEANUP_LEDGER.get_cloned().unwrap()
     }
 
     pub fn topmost_live_mount(_pid: i32, _target: &str) -> Option<crate::LiveMount> {
@@ -104,7 +106,7 @@ mod fuse_host {
     }
     pub fn restore_saved_view(target: &str, _: i32) -> Result<bool, ()> {
         assert_eq!(target, "/storage/emulated");
-        match *PARKED.lock().unwrap() {
+        match PARKED.get_cloned().unwrap() {
             Some(true) => Ok(true),
             _ => Err(()),
         }
@@ -115,7 +117,7 @@ mod fuse_host {
 mod __harness_fs {
     use super::MOUNTINFO;
     pub fn read_to_string(_p: impl AsRef<std::path::Path>) -> Result<String, std::io::Error> {
-        Ok(MOUNTINFO.lock().unwrap().clone())
+        Ok(MOUNTINFO.get_cloned().unwrap())
     }
 }
 
@@ -274,7 +276,7 @@ fn read_fuse_children(_state_path: &str) -> Vec<String> {
 }
 
 fn read_mount_targets(_state_path: &str) -> Vec<String> {
-    READ_TARGETS.lock().unwrap().clone()
+    READ_TARGETS.get_cloned().unwrap()
 }
 
 fn shared_host_children_owned(_: &[String], _: &[String], _: Option<&MountLedger>, _: i32) -> bool { true }
@@ -308,7 +310,7 @@ mod libc {
 }
 
 unsafe fn umount2(_target: *const std::ffi::c_char, _flags: i32) -> i32 {
-    let _ = UNRECORDED_LAYERS.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |count| count.checked_sub(1));
+    let _ = UNRECORDED_LAYERS.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |count| count.checked_sub(1));
     0
 }
 
@@ -335,7 +337,7 @@ use crate::__harness_fs as fs;
 
 fn set_mountinfo(s: &str) {
     // quality-allow(chinese-language): 解引用赋值是测试桩代码，不是英文自然语言。
-    *MOUNTINFO.lock().unwrap() = s.to_string();
+    MOUNTINFO.set(s.to_string()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
 }
 
 fn mk_live(mount_id: u64, source: &str, root: &str) -> LiveMount {
@@ -575,10 +577,10 @@ fn main() {
 
     // --- 用例 7：cleanup 按已降序列表正向遍历（排序不反转） ---
     // quality-allow(chinese-language): 解引用赋值用于准备清理目标测试数据。
-    *READ_TARGETS.lock().unwrap() = vec![
+    READ_TARGETS.set(vec![
         "/storage/emulated/0/Download/A".to_string(),
         "/storage/emulated/0/Download/A/Sub".to_string(),
-    ];
+    ]).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     CLEARED_TARGETS.lock().unwrap().clear();
     let request = MountRequest {
         operation: MountOperation::Reload,
@@ -594,7 +596,7 @@ fn main() {
         scoped_fuse_roots: Vec::new(),
     };
     let outcome = clear_previous_mounts(&request, &plan);
-    let cleared = CLEARED_TARGETS.lock().unwrap().clone();
+    let cleared = CLEARED_TARGETS.get_cloned().unwrap();
     // normalize_mount_targets 按长度降序 => [Sub, A]；正向遍历应保持 [Sub, A]。
     // 若修复被回退成 .rev()，会变成 [A, Sub]。
     if outcome != ClearOutcome::Cleared {
@@ -614,20 +616,20 @@ fn main() {
     for (current, same_namespace) in [(false, true), (true, false), (true, true)] {
         let mut recorded = ledger_main_record.clone();
         if !same_namespace { recorded.namespace.ino = 2; }
-        *CLEANUP_LEDGER.lock().unwrap() = Some(recorded);
+        CLEANUP_LEDGER.set(Some(recorded)).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         TARGET_CURRENT.store(current, std::sync::atomic::Ordering::Relaxed);
         CLEARED_TARGETS.lock().unwrap().clear();
         clear_previous_mounts(&request, &plan);
         assert_eq!(!CLEARED_TARGETS.lock().unwrap().is_empty(), current && same_namespace, "旧进程或旧 namespace 的账本不能授权清理");
     }
-    *CLEANUP_LEDGER.lock().unwrap() = None;
+    CLEANUP_LEDGER.set(None).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     for restored in [false, true] {
-        *fuse_host::PARKED.lock().unwrap() = Some(restored);
+        fuse_host::PARKED.set(Some(restored)).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         std::fs::write(&plan.state_path, "state").unwrap();
         assert_eq!(clear_previous_mounts(&request, &plan).is_cleared(), restored);
         assert_eq!(std::path::Path::new(&plan.state_path).exists(), !restored);
     }
-    *fuse_host::PARKED.lock().unwrap() = None;
+    fuse_host::PARKED.set(None).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
     UNRECORDED_LAYERS.store(2, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(clear_previous_mounts(&request, &plan), ClearOutcome::Unverified, "摘掉可达层后新露出的残留不能被误报为已清空");
     assert_eq!(UNRECORDED_LAYERS.load(std::sync::atomic::Ordering::Relaxed), 1);

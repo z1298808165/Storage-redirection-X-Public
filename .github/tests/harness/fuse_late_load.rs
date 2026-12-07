@@ -1,3 +1,4 @@
+#![feature(lock_value_accessors)]
 #![allow(dead_code, unused_variables)]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
@@ -22,7 +23,7 @@ mod scheduler {
     }
     pub fn sleep(_: std::time::Duration) {}
     pub fn drain() {
-        let jobs = std::mem::take(&mut *QUEUE.lock().unwrap());
+        let jobs = QUEUE.replace(Vec::new()).unwrap_or_else(|_| panic!("poisoned fixture mutex"));
         assert_eq!(jobs.len(), 1, "一批晚加载只能排一次任务");
         for job in jobs { job(); }
     }

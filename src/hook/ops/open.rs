@@ -146,7 +146,8 @@ fn final_component_is_symlink(dirfd: c_int, pathname: *const c_char) -> bool {
     // SAFETY: stat 是 POD；pathname 由调用方保证为 NUL 结尾。
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // fstatat 自身也在 hook 表里；当前处于 ReentryGuard 内，会直接走原函数。
-    let ret = unsafe { libc::fstatat(dirfd, pathname, &mut stat, libc::AT_SYMLINK_NOFOLLOW) };
+    // SAFETY: pathname 是调用者提供的 NUL 结尾路径；stat 在 fstatat 返回前独占可写。
+    let ret = unsafe { libc::fstatat(dirfd, pathname, &raw mut stat, libc::AT_SYMLINK_NOFOLLOW) };
     ret == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
 }
 const RESOLVE_BENEATH: u64 = 0x08;
@@ -321,13 +322,7 @@ where
         existed_before,
         result,
         error_no,
-        || {
-            if let Ok(c_path) = CString::new(final_path.as_ref()) {
-                call_original(c_path.as_ptr())
-            } else {
-                -1
-            }
-        },
+        || CString::new(final_path.as_ref()).map_or(-1, |c_path| call_original(c_path.as_ptr())),
     )
 }
 // openat/openat2 共用主体
@@ -522,8 +517,7 @@ impl OpenCallTarget {
         let path_owner = CString::new(final_path).ok();
         let path = path_owner
             .as_ref()
-            .map(|path| path.as_ptr())
-            .unwrap_or(fallback_path);
+            .map_or(fallback_path, |path| path.as_ptr());
         Self {
             dirfd,
             path,
@@ -962,14 +956,14 @@ fn resolve_fd_path(fd: c_int) -> String {
     let len = unsafe {
         libc::readlink(
             c_path.as_ptr(),
-            link_buf.as_mut_ptr() as *mut c_char,
+            link_buf.as_mut_ptr().cast::<c_char>(),
             link_buf.len() - 1,
         )
     };
     if len <= 0 {
         return String::new();
     }
-    String::from_utf8_lossy(&link_buf[..len as usize]).into_owned()
+    String::from_utf8_lossy(&link_buf[..len.cast_unsigned()]).into_owned()
 }
 
 fn retry_deleted_existing_path(to_path: &str, flags: c_int) -> Option<(c_int, c_int, c_int)> {
@@ -1083,8 +1077,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or_default()
+                .map_or_default(|value| value.as_nanos())
         ));
         test_require!(std::fs::create_dir_all(&base), "create base");
         let file = base.join("file");
@@ -1112,8 +1105,7 @@ mod tests {
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or_default()
+                .map_or_default(|value| value.as_nanos())
         ));
         test_require!(std::fs::create_dir_all(base.join("dir")), "create dir");
         let link = base.join("link");

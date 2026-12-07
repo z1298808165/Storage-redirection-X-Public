@@ -12,7 +12,7 @@ fn timed_out_child_is_reaped_after_it_exits_without_touching_live_children() {
         unsafe {
             libc::close(pipe[1]);
             let mut byte = 0u8;
-            libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+            libc::read(pipe[0], (&raw mut byte).cast(), 1);
             libc::_exit(0);
         }
     }
@@ -61,7 +61,7 @@ fn timed_out_child_is_reaped_after_it_exits_without_touching_live_children() {
     let mut status = 0;
     // SAFETY: child 是本测试的子进程；非阻塞等待确认它已经被回收。
     assert_eq!(
-        unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) },
+        unsafe { libc::waitpid(child, &raw mut status, libc::WNOHANG) },
         -1
     );
     assert_eq!(crate::platform::errno::last(), libc::ECHILD);

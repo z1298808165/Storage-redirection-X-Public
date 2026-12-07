@@ -42,9 +42,9 @@ pub(super) fn fuse_setattr_operation_name(
 }
 
 pub(super) fn elapsed_ns(started: Option<std::time::Instant>) -> u64 {
-    started
-        .map(|value| value.elapsed().as_nanos().min(u64::MAX as u128) as u64)
-        .unwrap_or(0)
+    started.map_or(0, |value| {
+        value.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+    })
 }
 
 pub(super) fn paths_eq(left: &Path, right: &Path) -> bool {

@@ -43,7 +43,7 @@ pub(super) fn normalize_public_storage_path(
     if path.is_empty() || user_id < 0 {
         return None;
     }
-    let path_text = path.strip_prefix(FILE_SCHEME_PREFIX).unwrap_or(path);
+    let path_text = path.trim_prefix(FILE_SCHEME_PREFIX);
     let normalized = paths::resolve_user_path(&paths::normalize(path_text), user_id);
     if normalized.is_empty() || paths::has_unsafe_segments(&normalized) {
         return None;
@@ -69,8 +69,7 @@ pub(super) fn relative_path_from_public_storage_path(path: &str, user_id: i32) -
     let storage_root = format!("/storage/emulated/{}/", user_id);
     public
         .strip_prefix(&storage_root)
-        .map(normalize_relative_path)
-        .unwrap_or_default()
+        .map_or_default(normalize_relative_path)
 }
 
 pub(super) fn normalize_relative_path(path: &str) -> String {
@@ -139,7 +138,7 @@ pub(super) fn java_bucket_id(path: &str) -> i32 {
     let lower = path.to_lowercase();
     let mut hash = 0i32;
     for unit in lower.encode_utf16() {
-        hash = hash.wrapping_mul(31).wrapping_add(unit as i32);
+        hash = hash.wrapping_mul(31).wrapping_add(i32::from(unit));
     }
     hash
 }
@@ -195,7 +194,7 @@ pub(super) fn is_probe_path(path: &str) -> bool {
 }
 
 pub(super) fn is_media_store_pending_path(path: &str) -> bool {
-    let path_text = path.strip_prefix(FILE_SCHEME_PREFIX).unwrap_or(path);
+    let path_text = path.trim_prefix(FILE_SCHEME_PREFIX);
     path_text
         .rsplit('/')
         .next()
@@ -215,7 +214,7 @@ pub(super) fn normalize_media_store_relative_value_path(
     if text.is_empty() || text.starts_with(FILE_SCHEME_PREFIX) || text.contains('\\') {
         return None;
     }
-    let relative = text.strip_prefix('/').unwrap_or(text);
+    let relative = text.trim_prefix('/');
     if relative.is_empty() || relative.starts_with('/') {
         return None;
     }

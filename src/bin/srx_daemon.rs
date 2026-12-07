@@ -1,3 +1,14 @@
+#![cfg_attr(
+    target_os = "android",
+    feature(
+        file_nonblocking,
+        is_ok_err_or,
+        iter_map_windows,
+        iter_next_chunk,
+        open_options_nofollow,
+        unix_process_user_group_ids
+    )
+)]
 #![allow(unsafe_op_in_unsafe_fn)]
 #![allow(dead_code)]
 #![allow(clippy::missing_const_for_thread_local)]
@@ -66,7 +77,6 @@ mod metadata_repair;
 #[path = "../module_mount_source.rs"]
 mod module_mount_source;
 #[cfg(target_os = "android")]
-#[path = "monitor/mod.rs"]
 mod monitor;
 #[cfg(target_os = "android")]
 #[path = "../mount.rs"]
@@ -194,8 +204,8 @@ fn main() {
                 // 都留不下，失败只能靠猜。命令行进程平时不初始化日志，这里显式接上既有
                 // 通道（root 侧发往 daemon 私有 socket → running.log）。
                 logging::Logger::init(Some("srx_daemon"));
-                // SAFETY: geteuid 不读写调用方内存。
-                let euid = unsafe { libc::geteuid() };
+
+                let euid = std::os::unix::process::effective_uid();
                 log::warn!(
                     "package query failed request={} error={} euid={euid} budget_ms={}",
                     request.replace('\t', " "),
@@ -209,11 +219,7 @@ fn main() {
         return;
     }
     if command.as_deref() == Some("cleanup-mounts") {
-        std::process::exit(if daemon_mount::cleanup_all_mount_states() {
-            0
-        } else {
-            1
-        });
+        std::process::exit(i32::from(!daemon_mount::cleanup_all_mount_states()));
     }
     if command.as_deref() == Some("doctor") {
         let doctor_args: Vec<String> = args.collect();
@@ -230,11 +236,7 @@ fn main() {
             eprintln!("usage: srx_daemon control <command>");
             std::process::exit(2);
         };
-        std::process::exit(if log_daemon::send_control(&command).is_ok() {
-            0
-        } else {
-            1
-        });
+        std::process::exit(i32::from(!log_daemon::send_control(&command).is_ok()));
     }
     std::process::exit(daemon::main_entry());
 }

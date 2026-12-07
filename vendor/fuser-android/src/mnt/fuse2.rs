@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
-use std::os::unix::prelude::FromRawFd;
+use std::os::fd::FromRawFd;
 use std::os::unix::prelude::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use crate::mnt::with_fuse_args;
 fn ensure_last_os_error() -> io::Error {
     let err = io::Error::last_os_error();
     match err.raw_os_error() {
-        Some(0) => io::Error::new(io::ErrorKind::Other, "Unspecified Error"),
+        Some(0) => io::Error::other("Unspecified Error"),
         _ => err,
     }
 }

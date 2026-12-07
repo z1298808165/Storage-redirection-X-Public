@@ -111,7 +111,10 @@ where
     // SAFETY: pathname 已在上方判空，prepare_relevant_path 会按 NUL 结尾读取该 C 字符串并解析路径，指针有效性由 hook 调用方保证。
     let PreparedPath::Ready {
         path_for_decision, ..
-    } = (unsafe { prepare_relevant_path(hub, op_name, dirfd, pathname, mode as i32, false) })
+    // SAFETY: pathname 已判空；hook 调用者提供的 NUL 结尾路径在本次解析期间有效。
+    } = (unsafe {
+        prepare_relevant_path(hub, op_name, dirfd, pathname, mode.cast_signed(), false)
+    })
     else {
         return call_original(pathname);
     };
@@ -121,7 +124,7 @@ where
         op_name,
         "input",
         path_for_decision.as_ref(),
-        mode as i32,
+        mode.cast_signed(),
     );
 
     if hub.effective_monitor_only() && !should_enforce_monitor_only_writer_policy(hub) {
@@ -242,7 +245,7 @@ pub unsafe extern "C" fn hooked_mkfifo(pathname: *const c_char, mode: mode_t) ->
                     op_name: "mkfifo",
                     dirfd: AT_FDCWD,
                     pathname,
-                    log_flags: mode as i32,
+                    log_flags: mode.cast_signed(),
                     extra_tail: Some(format!("mode=0{:o}", mode)),
                     redirect_mutation: hub.is_redirect_via_hook(),
                 },

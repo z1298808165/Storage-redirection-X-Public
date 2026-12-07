@@ -465,7 +465,7 @@ fn main() {
         # 指纹必须由两个写入点都写进状态文件，否则一侧写的状态永远判为「需要重挂」。
         # 写入已下沉到 fuse_session 共享模块，两侧经委托调用共享同一写入点。
         session = read("src/fuse_session.rs")
-        self.assertIn('"fingerprint={}\\n"', session)
+        self.assertRegex(session, r'writeln!\(\s*content,\s*"fingerprint=\{\}",\s*crate::config::SettingsHub::instance\(\)\.config_fingerprint\(\)')
         self.assertIn("crate::fuse_session::write_mount_state(", mount)
         mount_state = read("src/lifecycle/companion_mount/mount_state.rs")
         self.assertIn("crate::fuse_session::write_mount_state(", mount_state)
@@ -881,7 +881,7 @@ fn main() {
         # （空闲零唤醒），结论发布到待取槽，热路径只做一次原子判断再取走。这里是每次
         # 被拦截操作都会走到的路径，任何「每次操作读一次 fd」的实现都会按流量放大。
         self.assertIn("fn event_reader_loop(", watcher)
-        self.assertIn("libc::poll(&mut poll_fd, 1, -1)", watcher)
+        self.assertIn("libc::poll(&raw mut poll_fd, 1, -1)", watcher)
         self.assertNotIn("CHANGE_DEBOUNCE_MS", watcher)
         self.assertIn("static PENDING_READY: AtomicBool", watcher)
         hot = watcher[
@@ -1024,7 +1024,7 @@ fn main() {
         self.assertNotIn("public_path_package_alias_paths", source_hint)
         self.assertIn("不把 `.gs/<包名>/...` 的证据向上投射", source_hint)
         self.assertIn("RECENT_PUBLIC_PATH_PACKAGE_ALIAS_WINDOW_MS", source_hint)
-        self.assertIn('if window[0] != ".gs"', source_hint)
+        self.assertIn('parent == ".gs" && is_valid_public_path_package(package, user_id)', source_hint)
         self.assertIn("uid >= ANDROID_APP_UID_START", source_hint)
         self.assertIn('if op == "inotify"', monitor)
         self.assertIn('"public_path_package", "medium"', monitor)
@@ -1055,7 +1055,7 @@ fn main() {
         daemon = read("src/bin/srx_daemon.rs")
         monitor = read("src/bin/monitor/mod.rs")
 
-        self.assertIn('#[path = "monitor/mod.rs"]', daemon)
+        self.assertIn('#[cfg(target_os = "android")]\nmod monitor;', daemon)
         self.assertNotIn("mod monitor {", daemon)
         self.assertIn('#[path = "../../monitor/hint_file.rs"]', monitor)
         self.assertIn('#[path = "../../monitor/source_hint.rs"]', monitor)

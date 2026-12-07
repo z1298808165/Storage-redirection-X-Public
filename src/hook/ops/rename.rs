@@ -131,7 +131,7 @@ pub unsafe extern "C" fn hooked_renameat2(
                     oldpath,
                     newdirfd,
                     newpath,
-                    flags: flags as i32,
+                    flags: flags.cast_signed(),
                 },
                 call_original,
             )
@@ -161,7 +161,7 @@ fn rename_cross_boundary_needs_exdev(
     if flags < 0 || old_redirected == new_redirected {
         return false;
     }
-    let flags = flags as u32;
+    let flags = flags.cast_unsigned();
     flags & (RENAME_EXCHANGE_FLAG | RENAME_WHITEOUT_FLAG) != 0
 }
 fn handle_rename_like<F>(
@@ -440,22 +440,22 @@ mod tests {
     #[test]
     fn exchange_or_whiteout_across_boundary_is_exdev() {
         assert!(rename_cross_boundary_needs_exdev(
-            RENAME_EXCHANGE_FLAG as i32,
+            RENAME_EXCHANGE_FLAG.cast_signed(),
             true,
             false
         ));
         assert!(rename_cross_boundary_needs_exdev(
-            RENAME_WHITEOUT_FLAG as i32,
+            RENAME_WHITEOUT_FLAG.cast_signed(),
             false,
             true
         ));
         assert!(!rename_cross_boundary_needs_exdev(
-            RENAME_EXCHANGE_FLAG as i32,
+            RENAME_EXCHANGE_FLAG.cast_signed(),
             true,
             true
         ));
         assert!(!rename_cross_boundary_needs_exdev(
-            (RENAME_EXCHANGE_FLAG | RENAME_WHITEOUT_FLAG) as i32,
+            (RENAME_EXCHANGE_FLAG | RENAME_WHITEOUT_FLAG).cast_signed(),
             false,
             false
         ));

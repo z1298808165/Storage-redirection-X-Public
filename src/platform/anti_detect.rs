@@ -24,9 +24,8 @@ fn should_log_step(count: u64, step: u64) -> bool {
 // 扫描 /proc/self/maps 给无名的可执行匿名内存命名，返回命名成功数量
 pub fn name_anonymous_executable_regions() -> usize {
     let mut count = 0;
-    let file = match File::open("/proc/self/maps") {
-        Ok(f) => f,
-        Err(_) => return 0,
+    let Ok(file) = File::open("/proc/self/maps") else {
+        return 0;
     };
     let reader = BufReader::new(file);
     let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
@@ -62,21 +61,17 @@ pub fn name_anonymous_executable_regions() -> usize {
         }
 
         let mut range_parts = range.split('-');
-        let start_str = match range_parts.next() {
-            Some(s) => s,
-            None => continue,
+        let Some(start_str) = range_parts.next() else {
+            continue;
         };
-        let end_str = match range_parts.next() {
-            Some(s) => s,
-            None => continue,
+        let Some(end_str) = range_parts.next() else {
+            continue;
         };
-        let start = match usize::from_str_radix(start_str, 16) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(start) = usize::from_str_radix(start_str, 16) else {
+            continue;
         };
-        let end = match usize::from_str_radix(end_str, 16) {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Ok(end) = usize::from_str_radix(end_str, 16) else {
+            continue;
         };
         let len = end.saturating_sub(start);
         if len == 0 {

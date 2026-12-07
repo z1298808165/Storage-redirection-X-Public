@@ -16,219 +16,43 @@ pub(crate) fn has_potential_storage_alias(path: &str) -> bool {
 // 各别名解析分支内部只需借用，因此这里收 &str：调用方在无需折叠斜杠时可以直接
 // 传入原始路径，不必先复制一份仅为满足所有权。
 pub(crate) fn resolve_storage_alias(path: &str) -> String {
-    if path.starts_with("/sdcard") {
-        return resolve_sdcard_alias(path);
+    if let Some(suffix) = path
+        .strip_prefix("/sdcard")
+        .or_else(|| path.strip_prefix("/storage/self/primary"))
+    {
+        return format!("/storage/emulated/0{suffix}");
     }
-    if path.starts_with("/storage/self/primary") {
-        return resolve_self_primary_alias(path);
-    }
-    if path.starts_with("/mnt/runtime/") {
-        return resolve_mnt_runtime_alias(path);
-    }
-    if path.starts_with("/mnt/user/") {
-        let primary = resolve_mnt_user_primary_alias(path);
-        if primary != path {
-            return primary;
+
+    let tail = if let Some(rest) = path.strip_prefix(DATA_MEDIA_PREFIX) {
+        Some(rest)
+    } else if let Some(mount) = path.strip_prefix("/mnt/") {
+        let Ok([kind, owner, rest]) = mount.splitn(3, '/').next_chunk() else {
+            return path.to_owned();
+        };
+        match kind {
+            "runtime" if matches!(owner, "default" | "read" | "write" | "full") => {}
+            "user" | "installer" | "androidwritable" | "pass_through" if is_numeric_user(owner) => {
+                if kind == "user"
+                    && let Some(suffix) = rest.strip_prefix("primary")
+                {
+                    return format!("/storage/emulated/{owner}{suffix}");
+                }
+            }
+            _ => return path.to_owned(),
         }
-        return resolve_mnt_emulated_alias(path);
-    }
-    if path.starts_with("/mnt/installer/")
-        || path.starts_with("/mnt/androidwritable/")
-        || path.starts_with("/mnt/pass_through/")
+        rest.strip_prefix("emulated/")
+    } else {
+        None
+    };
+
+    if let Some(tail) = tail
+        && is_numeric_user(tail.split('/').next().unwrap_or_default())
     {
-        return resolve_mnt_emulated_alias(path);
+        return format!("/storage/emulated/{tail}");
     }
-    if path.starts_with(DATA_MEDIA_PREFIX) {
-        return resolve_data_media_alias(path);
-    }
-    path.to_string()
+    path.to_owned()
 }
 
-// quality-allow(chinese-language): 该行是 Android 存储别名的实际路径形态，改写会失去可比对的原样。
-// /sdcard -> /storage/emulated/0
-fn resolve_sdcard_alias(path: &str) -> String {
-    if let Some(suffix) = path.strip_prefix("/sdcard") {
-        return format!("/storage/emulated/0{}", suffix);
-    }
-    path.to_string()
-}
-
-// quality-allow(chinese-language): 该行是 Android 存储别名的实际路径形态，改写会失去可比对的原样。
-// /storage/self/primary -> /storage/emulated/0
-fn resolve_self_primary_alias(path: &str) -> String {
-    const PREFIX: &str = "/storage/self/primary";
-    if let Some(suffix) = path.strip_prefix(PREFIX) {
-        return format!("/storage/emulated/0{}", suffix);
-    }
-    path.to_string()
-}
-
-// quality-allow(chinese-language): 该行是 Android 存储别名的实际路径形态，改写会失去可比对的原样。
-// /mnt/user/N/primary -> /storage/emulated/N
-fn resolve_mnt_user_primary_alias(path: &str) -> String {
-    const PREFIX: &str = "/mnt/user/";
-    if !path.starts_with(PREFIX) {
-        return path.to_string();
-    }
-
-    let user_start = PREFIX.len();
-    let user_end = match path[user_start..].find('/') {
-        Some(idx) => user_start + idx,
-        None => return path.to_string(),
-    };
-    if user_start >= user_end {
-        return path.to_string();
-    }
-
-    if !path[user_start..user_end]
-        .chars()
-        .all(|c| c.is_ascii_digit())
-    {
-        return path.to_string();
-    }
-
-    const PRIMARY_SEGMENT: &str = "/primary";
-    if !path[user_end..].starts_with(PRIMARY_SEGMENT) {
-        return path.to_string();
-    }
-
-    let user_id = &path[user_start..user_end];
-    format!(
-        "/storage/emulated/{}{}",
-        user_id,
-        &path[user_end + PRIMARY_SEGMENT.len()..]
-    )
-}
-
-// quality-allow(chinese-language): 该行是 Android 存储别名的实际路径形态，改写会失去可比对的原样。
-// /mnt/runtime/{default,read,write,full}/emulated/N -> /storage/emulated/N
-fn resolve_mnt_runtime_alias(path: &str) -> String {
-    const PREFIX: &str = "/mnt/runtime/";
-    if !path.starts_with(PREFIX) {
-        return path.to_string();
-    }
-
-    let tier_start = PREFIX.len();
-    let tier_end = match path[tier_start..].find('/') {
-        Some(idx) => tier_start + idx,
-        None => return path.to_string(),
-    };
-    let tier = &path[tier_start..tier_end];
-    if tier != "default" && tier != "read" && tier != "write" && tier != "full" {
-        return path.to_string();
-    }
-
-    const EMULATED_SEGMENT: &str = "/emulated/";
-    if !path[tier_end..].starts_with(EMULATED_SEGMENT) {
-        return path.to_string();
-    }
-
-    let user_start = tier_end + EMULATED_SEGMENT.len();
-    let user_end = match path[user_start..].find('/') {
-        Some(idx) => user_start + idx,
-        None => path.len(),
-    };
-    if user_start >= user_end {
-        return path.to_string();
-    }
-    if !path[user_start..user_end]
-        .chars()
-        .all(|c| c.is_ascii_digit())
-    {
-        return path.to_string();
-    }
-
-    let user_id = &path[user_start..user_end];
-    if user_end == path.len() {
-        return format!("/storage/emulated/{}", user_id);
-    }
-    format!("/storage/emulated/{}{}", user_id, &path[user_end..])
-}
-
-// quality-allow(chinese-language): 该行是 Android 存储别名的实际路径形态，改写会失去可比对的原样。
-// /mnt/{user,installer,androidwritable,pass_through}/OWNER/emulated/N -> /storage/emulated/N
-fn resolve_mnt_emulated_alias(path: &str) -> String {
-    const PREFIXES: [&str; 4] = [
-        "/mnt/user/",
-        "/mnt/installer/",
-        "/mnt/androidwritable/",
-        "/mnt/pass_through/",
-    ];
-
-    let matched_prefix = PREFIXES.iter().find(|prefix| path.starts_with(*prefix));
-    let Some(prefix) = matched_prefix else {
-        return path.to_string();
-    };
-
-    let prefix_len = prefix.len();
-    let owner_start = prefix_len;
-    let owner_end = match path[owner_start..].find('/') {
-        Some(idx) => owner_start + idx,
-        None => return path.to_string(),
-    };
-    if owner_start >= owner_end {
-        return path.to_string();
-    }
-    if !path[owner_start..owner_end]
-        .chars()
-        .all(|c| c.is_ascii_digit())
-    {
-        return path.to_string();
-    }
-
-    const EMULATED_SEGMENT: &str = "/emulated/";
-    if !path[owner_end..].starts_with(EMULATED_SEGMENT) {
-        return path.to_string();
-    }
-
-    let user_start = owner_end + EMULATED_SEGMENT.len();
-    let user_end = match path[user_start..].find('/') {
-        Some(idx) => user_start + idx,
-        None => path.len(),
-    };
-    if user_start >= user_end {
-        return path.to_string();
-    }
-    if !path[user_start..user_end]
-        .chars()
-        .all(|c| c.is_ascii_digit())
-    {
-        return path.to_string();
-    }
-
-    let user_id = &path[user_start..user_end];
-    if user_end == path.len() {
-        return format!("/storage/emulated/{}", user_id);
-    }
-    format!("/storage/emulated/{}{}", user_id, &path[user_end..])
-}
-
-// quality-allow(chinese-language): 该行是 Android 存储别名的实际路径形态，改写会失去可比对的原样。
-// /data/media/N -> /storage/emulated/N
-fn resolve_data_media_alias(path: &str) -> String {
-    const PREFIX: &str = "/data/media/";
-    if !path.starts_with(PREFIX) {
-        return path.to_string();
-    }
-
-    let user_start = PREFIX.len();
-    let user_end = match path[user_start..].find('/') {
-        Some(idx) => user_start + idx,
-        None => path.len(),
-    };
-    if user_start >= user_end {
-        return path.to_string();
-    }
-    if !path[user_start..user_end]
-        .chars()
-        .all(|c| c.is_ascii_digit())
-    {
-        return path.to_string();
-    }
-
-    let user_id = &path[user_start..user_end];
-    if user_end == path.len() {
-        return format!("/storage/emulated/{}", user_id);
-    }
-    format!("/storage/emulated/{}{}", user_id, &path[user_end..])
+fn is_numeric_user(user: &str) -> bool {
+    !user.is_empty() && user.bytes().all(|byte| byte.is_ascii_digit())
 }

@@ -105,8 +105,7 @@ fn file_fingerprint(path: &str) -> u64 {
         .modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
+        .map_or(0, |duration| duration.as_nanos() as u64);
     let mut hasher = DefaultHasher::new();
     metadata.ino().hash(&mut hasher);
     metadata.len().hash(&mut hasher);

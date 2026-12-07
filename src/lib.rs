@@ -1,7 +1,14 @@
+#![cfg(target_os = "android")]
+#![feature(
+    file_nonblocking,
+    is_ok_err_or,
+    iter_map_windows,
+    iter_next_chunk,
+    unix_process_user_group_ids
+)]
 //! Android 专用 native core，包含 Zygisk 入口和存储 hook。
 //!
 //! 模块图把生命周期回调连接到配置、重定向、挂载、监视和 Java/JNI hook 组件。
-#![cfg(target_os = "android")]
 #![allow(clippy::missing_safety_doc)]
 #![allow(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::missing_const_for_thread_local)]
@@ -9,7 +16,6 @@
 mod config;
 // quality-allow(lint-suppression): 该模块的 daemon 侧回包函数只被 srx_daemon 二进制使用，lib 目标共享编译。
 #[allow(dead_code)]
-#[path = "daemon_identity_query.rs"]
 mod daemon_identity_query;
 mod domain;
 mod zn_api;

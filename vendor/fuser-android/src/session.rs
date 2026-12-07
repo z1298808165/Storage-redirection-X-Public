@@ -289,8 +289,7 @@ impl<FS: Filesystem> Session<FS> {
                     let _ = mount.umount();
                 }
                 let _ = guard.join();
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
+                Err(io::Error::other(
                     "FUSE background thread exited before startup confirmation",
                 ))
             }
@@ -761,10 +760,7 @@ impl BackgroundSession {
         self.guard
             .join()
             .map_err(|_panic: Box<dyn std::any::Any + Send>| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    "filesystem background thread panicked",
-                )
+                io::Error::other("filesystem background thread panicked")
             })?
     }
 }

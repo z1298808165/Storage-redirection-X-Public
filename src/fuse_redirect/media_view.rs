@@ -151,9 +151,10 @@ fn pending_child_alive() -> bool {
         return false;
     }
     let mut status: libc::c_int = 0;
-    // SAFETY: pid 是此前记录的本进程子进程；WNOHANG 不阻塞，ECHILD 表示已不是我们的
+    // pid 是此前记录的本进程子进程；WNOHANG 不阻塞，ECHILD 表示已不是我们的
     // 子进程（被 init 收养），两种情况都不影响下面的存在性判断。
-    let _ = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+    // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+    let _ = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
     if std::path::Path::new(&format!("/proc/{pid}")).exists() {
         return true;
     }
@@ -316,7 +317,7 @@ fn run_view_unlink(job: &ViewUnlinkJob<'_>) -> ChildOutcome {
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return ChildOutcome::Failed;
     }
-    let (read_fd, write_fd) = (fds[0], fds[1]);
+    let [read_fd, write_fd] = fds;
 
     // SAFETY: fork 前已完成日志准备；子进程只做系统调用，且以 _exit 结束。
     let supervisor = unsafe { libc::fork() };
@@ -444,8 +445,8 @@ fn read_payload_bounded(
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: pfd 是本地初始化的单个 pollfd，poll 只写入其 revents。
-        let ready = unsafe { libc::poll(&mut pfd, 1, remaining as libc::c_int) };
+        // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, remaining as libc::c_int) };
         if ready < 0 {
             if crate::platform::errno::last() == libc::EINTR {
                 continue;
@@ -472,7 +473,7 @@ fn read_payload_bounded(
             }
             return PayloadRead::Timeout;
         }
-        filled += read as usize;
+        filled += read.cast_unsigned();
     }
     PayloadRead::Full
 }
@@ -502,7 +503,7 @@ unsafe fn write_payload(write_fd: libc::c_int, conclusion: i32, pending_pid: i32
             }
             return;
         }
-        written += n as usize;
+        written += n.cast_unsigned();
     }
 }
 
@@ -648,9 +649,10 @@ fn wait_exit_by_pidfd(child: i32, timeout_ms: i32) -> ExitWait {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: pfd 是本地初始化的单个 pollfd，poll 只写入其 revents；剩余预算已
+        // pfd 是本地初始化的单个 pollfd，poll 只写入其 revents；剩余预算已
         // 收敛到非负，作为毫秒超时传入是合法的。
-        let ready = unsafe { libc::poll(&mut pfd, 1, remaining as libc::c_int) };
+        // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, remaining as libc::c_int) };
         if ready > 0 {
             break reap_exited(child);
         }
@@ -675,21 +677,22 @@ fn wait_exit_by_sigchld(child: i32, timeout_ms: i32) -> ExitWait {
     let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
     // SAFETY: block / previous 都是本地栈上的 sigset_t，仅由内核读写。
     unsafe {
-        libc::sigemptyset(&mut block);
-        libc::sigaddset(&mut block, libc::SIGCHLD);
+        libc::sigemptyset(&raw mut block);
+        libc::sigaddset(&raw mut block, libc::SIGCHLD);
     }
     // 先屏蔽再复查：屏蔽之后到达的 SIGCHLD 会排队，不会像默认动作那样被丢弃。
-    // SAFETY: block 已初始化，previous 是本地可写 sigset_t；pthread_sigmask 只作用于
+    // block 已初始化，previous 是本地可写 sigset_t；pthread_sigmask 只作用于
     // 当前线程的屏蔽字，不影响宿主其它线程。
-    if unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut previous) } != 0 {
+    // SAFETY: block 已初始化，previous 是独立可写的 sigset_t，用来保存本线程原来的屏蔽字。
+    if unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const block, &raw mut previous) } != 0 {
         return ExitWait::Unsupported;
     }
     let deadline = crate::platform::paths::monotonic_ms() + i64::from(timeout_ms);
     let outcome = loop {
         // 每轮先看一次内核状态：覆盖「屏蔽前就已退出」的窗口，也覆盖「信号已被本轮消费」。
         let mut status: libc::c_int = 0;
-        // SAFETY: child 是本进程子进程；WNOHANG 不阻塞。
-        let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+        // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+        let waited = unsafe { libc::waitpid(child, &raw mut status, libc::WNOHANG) };
         if waited == child {
             break exit_wait_from_status(status);
         }
@@ -706,8 +709,9 @@ fn wait_exit_by_sigchld(child: i32, timeout_ms: i32) -> ExitWait {
         };
         // SAFETY: siginfo_t 是 POD，全零只是占位初值，sigtimedwait 会整体写入。
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: info 是本地 siginfo_t 供内核写入，timeout 是本地 timespec 只读。
-        let received = unsafe { libc::sigtimedwait(&block, &mut info, &timeout) };
+        // SAFETY: block 与 timeout 在等待期间保持有效，info 独占一块 siginfo_t 输出空间。
+        let received =
+            unsafe { libc::sigtimedwait(&raw const block, &raw mut info, &raw const timeout) };
         if received == libc::SIGCHLD {
             continue;
         }
@@ -723,16 +727,16 @@ fn wait_exit_by_sigchld(child: i32, timeout_ms: i32) -> ExitWait {
             break ExitWait::Unsupported;
         }
     };
-    // SAFETY: previous 由上面的 pthread_sigmask 填好，此处恢复原屏蔽字。
-    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) };
+    // SAFETY: previous 来自本线程之前成功的 SIG_BLOCK 调用，空输出指针表示无需再次保存屏蔽字。
+    unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const previous, std::ptr::null_mut()) };
     outcome
 }
 
 /// 内核报告子进程已退出后做阻塞回收（此时是僵尸，立即返回）。
 fn reap_exited(child: i32) -> ExitWait {
     let mut status: libc::c_int = 0;
-    // SAFETY: child 已由 pidfd 事件确认退出，waitpid 不会阻塞。
-    let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+    // SAFETY: waitpid 的状态输出指向独立的本地 c_int，系统调用返回前始终可写。
+    let waited = unsafe { libc::waitpid(child, &raw mut status, 0) };
     if waited != child {
         return ExitWait::Signaled;
     }

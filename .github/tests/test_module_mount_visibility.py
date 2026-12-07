@@ -14,7 +14,7 @@ class ModuleMountVisibilityTest(unittest.TestCase):
         rustc = shutil.which("rustc")
         self.assertIsNotNone(rustc, "需要 rustc 执行模块挂载枚举")
         source = (ROOT / "src/module_mount_source.rs").read_text(encoding="utf8")
-        harness = r'''
+        harness = r'''#![feature(iter_next_chunk)]
 #![allow(dead_code)]
 static TABLE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static READ_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
