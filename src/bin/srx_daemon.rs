@@ -87,6 +87,9 @@ mod owner_migration;
 #[path = "../platform.rs"]
 mod platform;
 #[cfg(target_os = "android")]
+#[path = "../profile_lifecycle.rs"]
+mod profile_lifecycle;
+#[cfg(target_os = "android")]
 #[path = "../redirect/policy.rs"]
 mod redirect_policy;
 #[cfg(target_os = "android")]
@@ -121,6 +124,26 @@ fn main() {
     let mut args = std::env::args();
     let _ = args.next();
     let command = args.next();
+    if command.as_deref() == Some("profile-lifecycle") {
+        std::process::exit(
+            match profile_lifecycle::filter(&args.next().unwrap_or_default(), |user| {
+                match platform::packages::query(&format!("serial\t{user}"))?.trim() {
+                    "absent" => Ok(None),
+                    value => value
+                        .parse()
+                        .map(Some)
+                        .map_err(|_| std::io::ErrorKind::InvalidData.into()),
+                }
+            }) {
+                Ok(true) => 0,
+                Ok(false) => 3,
+                Err(error) => {
+                    eprintln!("配置生命周期更新失败：{error}");
+                    1
+                }
+            },
+        );
+    }
     if command.as_deref() == Some("package-query") {
         let mut fields: Vec<String> = args.collect();
         // WebUI 的文本通道会把输出当 URL 解码一次，清单必须走 base64url 才能保真；

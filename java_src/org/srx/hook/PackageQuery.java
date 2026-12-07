@@ -101,6 +101,7 @@ public final class PackageQuery {
   private static String cachedQuery(String request, Object pm) throws Exception {
     // 用户增删不保证推进 PM 代次或触发包广播，全用户清单必须实时查询。
     if ("T".equals(request) || "L".equals(request)) return queryPackageManager(request, pm);
+    if (request.startsWith("serial\t")) return queryPackageManager(request, pm);
     Object before = generation(pm);
     long events = EVENTS.get();
     if (before == null) {
@@ -368,6 +369,16 @@ public final class PackageQuery {
             .append('\n');
       }
       return result.toString();
+    } else if (fields.length == 2 && fields[0].equals("serial")) {
+      int id = nonnegative(fields[1]);
+      for (Object user : users(service("user", "android.os.IUserManager$Stub"))) {
+        if (user.getClass().getField("id").getInt(user) == id) {
+          int serial = user.getClass().getField("serialNumber").getInt(user);
+          if (serial < 0) throw new IllegalStateException("用户序号无效");
+          return Integer.toString(serial);
+        }
+      }
+      return "absent";
     } else if (fields.length == 1 && fields[0].equals("T")) {
       Object manager = service("user", "android.os.IUserManager$Stub");
       TreeSet<Integer> ids = new TreeSet<>();

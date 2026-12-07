@@ -592,13 +592,13 @@ write_template_enabled_app_config() {
   package_name="$1"
   user_id="$2"
   template_id=$(get_auto_enable_new_apps_template_id)
-  [ -n "$template_id" ] || return 1
+  [ -n "$template_id" ] || return 3
 
   profile_file="$LOGS_DIR/.auto_new_app_template_profile.$$"
   if ! extract_template_user_profile "$template_id" "$user_id" > "$profile_file"; then
     rm -f "$profile_file"
     log -p w -t Boot "auto-enable template unavailable, fallback default: template=$template_id user=$user_id pkg=$package_name"
-    return 1
+    return 3
   fi
 
   if write_user_profile_app_config "$package_name" "$user_id" "$profile_file"; then
@@ -684,12 +684,17 @@ EOF
   return 0
 }
 
-write_auto_enabled_app_config() {
+write_auto_enabled_app_config() (
   package_name="$1"
   user_id="$2"
-  write_template_enabled_app_config "$package_name" "$user_id" && return 0
+  exec 9>"$CONFIG_DIR/.srx-restore.lock" || return 1
+  flock -x 0 <&9 || return 1
+  [ ! -d "$CONFIG_DIR/.srx-restore" ] || return 1
+  if write_template_enabled_app_config "$package_name" "$user_id"; then return 0; else
+    [ "$?" -eq 3 ] || return 1
+  fi
   write_default_enabled_app_config "$package_name" "$user_id"
-}
+)
 
 sync_auto_new_apps_startup_state() {
   if ! is_package_query_ready; then
@@ -746,7 +751,10 @@ handle_auto_new_app_added_for_user() {
     echo "$package_name" >> "$changed_file"
     log -p i -t Boot "auto enable redirect for new app: user=$user_id pkg=$package_name"
   else
-    log -p i -t Boot "skip new app auto-enable: config already exists or cannot write user=$user_id pkg=$package_name"
+    if ! grep -Eq "\"$user_id\"[[:space:]]*:[[:space:]]*\{" "$APPS_CONFIG_DIR/$package_name.json" 2>/dev/null; then
+      log -p w -t Boot "retry new app auto-enable: config not written user=$user_id pkg=$package_name"
+      return 1
+    fi
   fi
 
   update_auto_new_apps_baseline_entry "$user_id" "$package_name" >/dev/null 2>&1 || true
@@ -765,13 +773,6 @@ handle_package_added_event() {
   changed_file="$LOGS_DIR/.new_app_config_packages.tmp"
   : > "$changed_file"
 
-  # 卸载流程会把配置置回 disabled 并留标记（文件保留以免丢用户自定义规则）。
-  # 重装时先恢复这类配置，否则 auto-enable 会因「profile 已存在」跳过写入，
-  # 开关永远停在关闭态——这正是「卸载重装后不自动开启」的根因。
-  if restore_uninstall_disabled_config "$package_name"; then
-    echo "$package_name" >> "$changed_file"
-  fi
-
   user_ids=$(resolve_package_event_user_ids "$event_user_id" "$package_name")
   if [ -z "$user_ids" ]; then
     log -p w -t Boot "skip package added event: no user resolved pkg=$package_name"
@@ -785,6 +786,14 @@ handle_package_added_event() {
       continue
     fi
 
+    if is_user_third_party_package_installed "$user_id" "$package_name" && [ -f "$APPS_CONFIG_DIR/$package_name.json" ]; then
+      if update_package_lifecycle "$package_name" "$user_id"; then
+        echo "$package_name" >> "$changed_file"
+      elif [ "$?" -ne 3 ]; then
+        rm -f "$changed_file"
+        return 1
+      fi
+    fi
     if ! is_auto_enable_new_apps_enabled; then
       update_auto_new_apps_baseline_entry "$user_id" "$package_name" >/dev/null 2>&1 || true
       continue
@@ -798,7 +807,7 @@ handle_package_added_event() {
       remove_auto_new_apps_baseline_entry "$user_id" "$package_name" >/dev/null 2>&1 || true
     fi
 
-    handle_auto_new_app_added_for_user "$user_id" "$package_name" "$changed_file"
+    handle_auto_new_app_added_for_user "$user_id" "$package_name" "$changed_file" || { rm -f "$changed_file"; return 1; }
   done
 
   log_hot_reload_packages_from_file "$changed_file" "new-app-auto-enable"
@@ -882,7 +891,7 @@ process_package_event_log_delta() {
     dd if="$PACKAGE_EVENT_LOG_FILE" bs=1 skip="$offset" 2>/dev/null > "$delta_file"
   fi
   while IFS= read -r event_line; do
-    handle_package_event_line "$event_line"
+    handle_package_event_line "$event_line" || { rm -f "$delta_file"; return 1; }
   done < "$delta_file"
   rm -f "$delta_file"
 
@@ -924,51 +933,18 @@ get_package_install_state() {
   echo "missing"
 }
 
-disable_package_config() {
-  package_name="$1"
+update_package_lifecycle() (
+  package_name=$1 operation=$2
   config_file="$APPS_CONFIG_DIR/$package_name.json"
-  tmp_file="$config_file.tmp"
   [ -f "$config_file" ] || return 1
-  grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true' "$config_file" 2>/dev/null || return 1
-
-  sed 's/"enabled"[[:space:]]*:[[:space:]]*true/"enabled": false/g' "$config_file" > "$tmp_file" 2>/dev/null || {
-    rm -f "$tmp_file"
-    return 1
-  }
-  mv "$tmp_file" "$config_file" || {
-    rm -f "$tmp_file"
-    return 1
-  }
-  chmod 644 "$config_file" 2>/dev/null
-  # 卸载禁用标记：配置文件保留（用户自定义规则不丢），但重装时需要据此区分
-  # 「卸载流程关的」与「用户手工关的」——前者在 added 事件时恢复 enabled，
-  # 后者保持 disabled 不受打扰。只有卸载流程会产生这个标记（唯一调用点）。
-  : > "$config_file.uninstall_disabled"
-  return 0
-}
-
-restore_uninstall_disabled_config() {
-  package_name="$1"
-  config_file="$APPS_CONFIG_DIR/$package_name.json"
-  marker_file="$config_file.uninstall_disabled"
-  [ -f "$marker_file" ] || return 1
-  rm -f "$marker_file"
-  [ -f "$config_file" ] || return 1
-  grep -Eq '"enabled"[[:space:]]*:[[:space:]]*false' "$config_file" 2>/dev/null || return 0
-
-  tmp_file="$config_file.tmp"
-  sed 's/"enabled"[[:space:]]*:[[:space:]]*false/"enabled": true/g' "$config_file" > "$tmp_file" 2>/dev/null || {
-    rm -f "$tmp_file"
-    return 1
-  }
-  mv "$tmp_file" "$config_file" || {
-    rm -f "$tmp_file"
-    return 1
-  }
-  chmod 644 "$config_file" 2>/dev/null
-  log -p i -t Boot "restored config disabled by uninstall: pkg=$package_name"
-  return 0
-}
+  exec 9>"$CONFIG_DIR/.srx-restore.lock" || return 1
+  flock -x 0 <&9 || return 1
+  [ ! -e "$CONFIG_DIR/.srx-restore/prepared" ] || return 1
+  tmp_file=$(mktemp "$APPS_CONFIG_DIR/.srx-profile.XXXXXXXX") || return 1
+  trap 'rm -f "$tmp_file"' EXIT
+  "$MODDIR/bin/srx_daemon" profile-lifecycle "$operation" < "$config_file" > "$tmp_file" || return $?
+  chmod 644 "$tmp_file" && mv "$tmp_file" "$config_file"
+)
 
 sync_uninstalled_app_configs() {
   [ -d "$APPS_CONFIG_DIR" ] || return 0
@@ -994,9 +970,12 @@ sync_uninstalled_app_configs() {
       continue
     fi
 
-    if disable_package_config "$package_name"; then
+    if update_package_lifecycle "$package_name" uninstall; then
       echo "$package_name" >> "$changed_file"
       log -p i -t Boot "disable config for uninstalled package: pkg=$package_name"
+    elif [ "$?" -ne 3 ]; then
+      rm -f "$changed_file"
+      return 1
     fi
   done
 
