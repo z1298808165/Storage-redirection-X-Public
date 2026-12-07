@@ -440,7 +440,8 @@ pub(crate) fn infer_recent_saf_caller_identity(
 #[allow(dead_code)]
 const RECENT_REQUEST_RECORD_WINDOW_MS: i64 = 10_000;
 
-/// 判断路径是否存在窗口内的请求侧写记录（mkdir / 创建或写入类 provider open）。
+/// 判断路径是否存在窗口内的请求侧写记录（mkdir / 创建或写入类 provider open /
+/// 选择器确认的 saf_select，见 [`is_write_request_hint_op_filter`]）。
 ///
 /// 同时查内存 hint 队列与持久化 hint 文件：hint 登记方（daemon 日志线程）先更新
 /// 内存队列再落盘文件，监视线程处理 inotify 事件时查内存可以消除「请求行已送达
@@ -482,12 +483,24 @@ fn is_recent_write_request_hint(
         && (0..=RECENT_REQUEST_RECORD_WINDOW_MS).contains(&now_ms.saturating_sub(hint.updated_ms))
 }
 
+/// 写请求的 op_filter 形态：命中即视为「这次写入已经有请求侧台账」。
+///
+/// `saf_select` 单独列入的原因：SAF 保存流程里，选择器确认目标路径的那一刻是
+/// **写入之前唯一可知的信号**——此时 MediaProvider 侧还没有任何请求行（create/open
+/// 要等应用真正落笔才出现，而且往往是 `caller_pid`/medium 可靠度，按
+/// [`can_register_request_path_hint`] 的 high 门槛登不上 hint）。2026-12-07 真机实录：
+/// documentsui 的 SELECT 行登记了 `saf_select` hint，同秒到达的 eBPF 观察行因为找不到
+/// 写形态 hint 而多发一条，直到约 1 秒后中间层代写请求行才补上 `provider_open:write`
+/// （已超出 250ms 驻留窗）。
+///
+/// 安全性：公共目录的写入必经 MediaProvider 的 FUSE，所以被抑制的观察行不会丢记录——
+/// 同一路径的写入一定对应一条请求行（哪怕是 medium 可靠度的 create-open）。
 // quality-allow(lint-suppression): 与 has_recent_public_path_request 同组，仅 bin 侧 daemon_monitor 消费。
 #[allow(dead_code)]
 fn is_write_request_hint_op_filter(op_filter: &str) -> bool {
     matches!(
         op_filter,
-        "mkdir" | "provider_open" | "provider_open:create" | "provider_open:write"
+        "mkdir" | "provider_open" | "provider_open:create" | "provider_open:write" | "saf_select"
     )
 }
 

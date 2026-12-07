@@ -283,3 +283,30 @@ fn identity_rewrite_upgrades_legacy_literals_and_encodes_executor_columns() {
         rewritten
     );
 }
+
+/// 中间层改写行的 label 是真实发起方、caller_uid 是代写执行者，两者按设计不等。
+/// `attribution=rerouted` 是 daemon 改写时留下的标记，登记侧据此放行——不放行的话
+/// 这一行的 `provider_open:write` 形态永远登记不上 hint，同路径观察行的 10 秒抑制
+/// 就永远不命中（2026-12-07 SAF 保存真机实录）。
+#[test]
+fn rerouted_intermediate_request_may_register_a_hint_for_its_initiator() {
+    let rerouted = "time|com.android.providers.media.module|org.srx.manager|OPEN|/storage/emulated/0/Download/srx-rerouted/export.zip|op_filter=open:write|caller_uid=10080|attribution=rerouted";
+    assert!(request_hint_label_follows_caller(
+        "org.srx.manager",
+        10080,
+        rerouted
+    ));
+    // 同一行去掉改写标记就必须拒绝：写进 10 秒窗口的错误归属，比多一条重复记录更糟。
+    let unmarked = rerouted.replace("|attribution=rerouted", "");
+    assert!(!request_hint_label_follows_caller(
+        "org.srx.manager",
+        10080,
+        &unmarked
+    ));
+    // 标记不能救回没有 uid 的行：caller_uid 无效时登记出的 hint 没有意义。
+    assert!(!request_hint_label_follows_caller(
+        "org.srx.manager",
+        -1,
+        rerouted
+    ));
+}

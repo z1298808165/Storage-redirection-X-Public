@@ -192,13 +192,7 @@ pub(super) fn enrich_monitor_record_identity(message: &str) -> Option<String> {
     if crate::redirect::policy::is_attribution_intermediate_package(&identity.package)
         && let Some(hint) = monitor_path_hint_identity(message, uid)
     {
-        return Some(rewrite_monitor_identity(
-            message,
-            &hint.package_name,
-            hint.source,
-            hint.confidence,
-            Some(&identity),
-        ));
+        return Some(rewrite_rerouted_identity(message, &hint, &identity));
     }
     let cross_thread = monitor_field(message, "caller_evidence") == Some("cross_thread");
     let reliability = if cross_thread { "medium" } else { "high" };
@@ -216,6 +210,26 @@ pub(super) fn enrich_monitor_record_identity(message: &str) -> Option<String> {
         reliability,
         Some(&identity),
     ))
+}
+
+/// 中间层改写的请求行打上 `attribution=rerouted`。改写后的 label 是 hint 回查出的
+/// 真实发起方，caller_uid 仍是代写执行者，两者按设计不相等；请求 hint 登记
+/// （[`register_request_path_hint`]）的 label↔caller_uid 一致性校验据此放行——否则
+/// 这类行的 `provider_open:write` 形态永远登记不上 hint，同路径观察行的 10 秒抑制
+/// 失效（2026-12-07 SAF 保存：请求行已归属发起方，观察行仍照发一条）。
+fn rewrite_rerouted_identity(
+    message: &str,
+    hint: &RecentPrivateOwnerIdentity,
+    identity: &crate::platform::proc_identity::RequestIdentity,
+) -> String {
+    let rewritten = rewrite_monitor_identity(
+        message,
+        &hint.package_name,
+        hint.source,
+        hint.confidence,
+        Some(identity),
+    );
+    format!("{rewritten}|attribution=rerouted")
 }
 
 /// 中间层代写进程的请求行按同路径 hint 链回查登记的发起方；数据源与观察行的
@@ -307,6 +321,19 @@ fn can_register_request_path_hint(message: &str) -> bool {
         || monitor_field(message, "caller_boundary").is_some_and(|value| !value.is_empty()))
 }
 
+/// 请求 hint 的归属一致性判定：label 必须能映射回 caller_uid，否则登记出去的 hint
+/// 会把归属固定到一个无法解释的包名上。中间层改写行（`attribution=rerouted`）是例外：
+/// 它的 label 是 hint 回查出的真实发起方、caller_uid 是代写执行者，按设计不相等；
+/// 不放行的话这类行的 `provider_open:write` 形态永远登记不上 hint，同路径观察行的
+/// 10 秒抑制随之失效（2026-12-07 SAF 保存真机实录：请求行已归属发起方，观察行照发）。
+fn request_hint_label_follows_caller(label: &str, caller_uid: i32, message: &str) -> bool {
+    if caller_uid < 0 {
+        return false;
+    }
+    crate::redirect::policy::get_uid_for_package_in_user(label, caller_uid / 100000) == caller_uid
+        || monitor_field(message, "attribution") == Some("rerouted")
+}
+
 pub(super) fn register_request_path_hint(message: &str) {
     if !can_register_request_path_hint(message) {
         return;
@@ -344,10 +371,10 @@ pub(super) fn register_request_path_hint(message: &str) {
         .find_map(|field| field.strip_prefix("caller_uid="))
         .and_then(|value| value.parse::<i32>().ok())
         .unwrap_or(-1);
-    if caller_uid < 0
-        || crate::redirect::policy::get_uid_for_package_in_user(fields[2], caller_uid / 100000)
-            != caller_uid
-    {
+    if caller_uid < 0 {
+        return;
+    }
+    if !request_hint_label_follows_caller(fields[2], caller_uid, message) {
         return;
     }
     let correlation_id = fields
