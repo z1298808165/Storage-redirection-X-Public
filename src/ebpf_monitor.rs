@@ -1148,9 +1148,21 @@ fn consume_loop(
         }
         // 等新事件：ringbuf fd 可 poll，有数据立即返回；超时用于周期性刷新。
         // 不能用固定节拍轮询——项目里所有常驻循环都要求事件驱动。
+        // 驻留复判先于 poll：写入类观察在窗口内等请求 hint 落位后裁决（与 inotify
+        // 侧 pending_observations 同构）；poll 超时据此收紧到最近到期点，无事件时
+        // 也只等到下一个复判时刻，不引入固定节拍。
+        crate::daemon_monitor::flush_due_ebpf_observations();
+        let poll_timeout = match crate::daemon_monitor::ebpf_pending_flush_delay_ms() {
+            Some(delay) => delay
+                .min(i64::from(POLL_TIMEOUT_MS))
+                .max(1)
+                .min(i64::from(libc::c_int::MAX)) as libc::c_int,
+            None => POLL_TIMEOUT_MS,
+        };
         if use_poll {
-            // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回 revents。
-            let rc = unsafe { libc::poll(&raw mut poll_fd, 1, POLL_TIMEOUT_MS) };
+            // SAFETY: 传给 poll 的地址指向一个已初始化的 pollfd，数量为 1，内核可写回
+            // revents；超时值已收敛到 c_int 范围内，不会因截断变成负值而无限等待。
+            let rc = unsafe { libc::poll(&raw mut poll_fd, 1, poll_timeout) };
             if rc < 0 {
                 let error = std::io::Error::last_os_error();
                 if error.raw_os_error() == Some(libc::EINTR) {

@@ -67,9 +67,10 @@ const DRIFT_PRUNE_RETRY_MS: i64 = 60_000;
 /// 公共 owner 修复扫描在目录数没有变化时的记录间隔（建树与事件驱动轮次，约 5 分钟）。
 const PUBLIC_OWNER_REPAIR_LOG_HEARTBEAT: u64 = 300;
 /// 创建/写入观察事件的延迟裁决窗口：请求行（hook→socket→日志线程登记 hint）
-/// 晚于 inotify 事件到达是固有顺序，窗口内等 hint 落位后再裁决是否抑制。
+/// 晚于观察事件到达是固有顺序，窗口内等 hint 落位后再裁决是否抑制。
 /// 只影响台账时序（至多数百毫秒），不影响文件系统路径。
-const OBSERVATION_PARK_WINDOW_MS: i64 = 250;
+/// inotify 与 eBPF 两个后端共用同一窗口（2026-12-07 eBPF 侧补齐抑制时定案）。
+pub(crate) const OBSERVATION_PARK_WINDOW_MS: i64 = 250;
 /// 待裁决观察事件队列上限；风暴期超过上限时放弃延迟，按原行为立即发射。
 const MAX_PENDING_OBSERVATIONS: usize = 4096;
 /// 递归展开监视树时最多访问的目录数，与 [`MAX_PUBLIC_OWNER_REPAIR_DIRS`] 对齐。
@@ -337,7 +338,38 @@ struct WatchStart {
     display_dir: String,
 }
 
+/// eBPF 观察事件的驻留队列：与 inotify 侧 pending_observations 同判据的延迟裁决。
+/// 请求行（hook→socket→日志线程登记 hint）与内核 kprobe 事件（ringbuf→消费线程）
+/// 是两条独立异步链，谁先到判据点不定；未命中 hint 的事件驻留一个窗口再复判，
+/// 覆盖 hint 迟到的形态（inotify 侧真机实测同类竞态"首批 CREATE 必漏"的教训）。
+/// 单消费者线程访问，Mutex 只防跨模块误用。
+struct ParkedEbpfObservation {
+    package_name: String,
+    display_path: String,
+    backend_path: String,
+    operation_name: String,
+    mask: u32,
+    tgid: u32,
+    uid: i32,
+    ret: i32,
+    ret_verified: bool,
+    parked_at_ms: i64,
+}
+
+static EBPF_PENDING_OBSERVATIONS: std::sync::Mutex<Vec<ParkedEbpfObservation>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// 写入类观察才参与请求台账抑制：delete/rename/attrib 不涉该重复形态
+/// （与 inotify 侧 is_create_or_modify 的范围一致）。
+fn is_ebpf_write_observation(operation_name: &str) -> bool {
+    matches!(operation_name, "mkdir" | "create" | "open:write")
+}
+
 /// 供 `ebpf_monitor` 调用：把一条内核侧采集的事件按监视记录格式落盘。
+/// 写入类观察先过请求台账抑制：命中近期请求记录（10 秒窗口）直接跳过——
+/// 请求行已是这次写入的台账记录，再发一条观察只会在监视列表出现两条；
+/// 未命中不立即发射：驻留 [`OBSERVATION_PARK_WINDOW_MS`] 后复判。队列满时
+/// 放弃延迟按原行为立即发射，与 inotify 侧同策略，不丢事件。
 // quality-allow(lint-suppression): 参数随真实结果透传增长，打包重构波及两个后端调用链。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_ebpf_observation(
@@ -351,6 +383,31 @@ pub(crate) fn emit_ebpf_observation(
     ret: i32,
     ret_verified: bool,
 ) {
+    let user_id = paths::extract_user_id_from_storage_path(display_path);
+    if is_ebpf_write_observation(operation_name) && user_id >= 0 {
+        if crate::monitor::has_recent_public_path_request(display_path, user_id) {
+            return;
+        }
+        let parked = ParkedEbpfObservation {
+            package_name: package_name.to_owned(),
+            display_path: display_path.to_owned(),
+            backend_path: backend_path.to_owned(),
+            operation_name: operation_name.to_owned(),
+            mask,
+            tgid,
+            uid,
+            ret,
+            ret_verified,
+            parked_at_ms: paths::monotonic_ms(),
+        };
+        let mut pending = EBPF_PENDING_OBSERVATIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if pending.len() < MAX_PENDING_OBSERVATIONS {
+            pending.push(parked);
+            return;
+        }
+    }
     events::emit_ebpf_observation(
         package_name,
         display_path,
@@ -362,6 +419,56 @@ pub(crate) fn emit_ebpf_observation(
         ret,
         ret_verified,
     );
+}
+
+/// eBPF 驻留队列最早到期时刻距现在的毫秒数；队列空返回 None。
+/// `ebpf_monitor` 消费循环据此收紧 poll 超时，让到期复判保持事件驱动
+/// （poll 有事件立即返回，无事件时只等到下一个到期点），不引入固定节拍。
+pub(crate) fn ebpf_pending_flush_delay_ms() -> Option<i64> {
+    let now = paths::monotonic_ms();
+    let pending = EBPF_PENDING_OBSERVATIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    pending
+        .iter()
+        .map(|item| (item.parked_at_ms + OBSERVATION_PARK_WINDOW_MS - now).max(0))
+        .min()
+}
+
+/// 复判到期的驻留观察：命中请求台账 hint 的事件就此丢弃；仍未命中的按原行为
+/// 发射（宿主直写没有请求行，本就是观察行的独有价值形态）。直接走 events 层，
+/// 不回到上面的抑制入口，避免复判未命中又被重新驻留。
+pub(crate) fn flush_due_ebpf_observations() {
+    let now = paths::monotonic_ms();
+    let due = {
+        let mut pending = EBPF_PENDING_OBSERVATIONS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pending
+            .extract_if(.., |item| {
+                now.saturating_sub(item.parked_at_ms) >= OBSERVATION_PARK_WINDOW_MS
+            })
+            .collect::<Vec<_>>()
+    };
+    for item in due {
+        let user_id = paths::extract_user_id_from_storage_path(&item.display_path);
+        if user_id >= 0
+            && crate::monitor::has_recent_public_path_request(&item.display_path, user_id)
+        {
+            continue;
+        }
+        events::emit_ebpf_observation(
+            &item.package_name,
+            &item.display_path,
+            &item.backend_path,
+            &item.operation_name,
+            item.mask,
+            item.tgid,
+            item.uid,
+            item.ret,
+            item.ret_verified,
+        );
+    }
 }
 
 pub struct RegularAppMonitor {

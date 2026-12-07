@@ -503,7 +503,18 @@ fn record_mkdir_result_with_extra(
     if result >= 0 && record_saf_bridge_provider_path(hub, pathname, "provider_open:create") {
         return;
     }
-    let mut extra = format!("op={}", op_name);
+    // mkdir 家族的写语义由 op 自身决定（open 才需要按 flags 区分读写），这里把
+    // op_filter 归一成 mkdir/mknod。该字段是 daemon 侧请求 hint 登记
+    // （register_request_path_hint）与观察抑制（is_write_request_hint_op_filter）
+    // 的判据字段：缺了它 FUSE 请求行的 mkdir 永远登记不了 hint，请求行与
+    // 观察行的 10 秒窗口去重随之失效（2026-12-07 真机：com.xiaomi.mirror
+    // MainCache 同秒请求行+观察行重复）。
+    let op_filter = if op_name == "mknod" || op_name == "mknodat" {
+        "mknod"
+    } else {
+        "mkdir"
+    };
+    let mut extra = format!("op={}|op_filter={}", op_name, op_filter);
     append_extra_tail(&mut extra, extra_tail);
     let caller_package = hub.get_current_caller_package();
     let kind = if op_name == "mknod" || op_name == "mknodat" {
