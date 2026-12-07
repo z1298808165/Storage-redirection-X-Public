@@ -258,7 +258,6 @@ public class Hooker {
         logOpenResult("passthrough", result);
         return result;
       }
-      captureMediaSourceFileDescriptor(this, actualArgs, callerUid);
       enterProviderInternalCall();
       try {
         FuseReadOnlyRequest readOnlyRequest =
@@ -268,6 +267,17 @@ public class Hooker {
           closeQuietly(takeRecentMediaSourceFd(callerUid));
           throw readOnlyOpenException(readOnlyRequest.path);
         }
+        OpenRequest open =
+            target instanceof Method
+                ? parseOpenRequest(((Method) target).getName(), actualArgs)
+                : null;
+        if (open != null
+            && "media".equals(open.uri.getAuthority())
+            && isSingleItemMediaUri(open.uri)
+            && !callerOwnsMediaRow(providerReceiver(args), open.uri)) {
+          return callBackupWithProviderPassthrough(args);
+        }
+        captureMediaSourceFileDescriptor(this, actualArgs, callerUid);
         Object mappedResult = tryOpenMappedMediaFile(args, callerUid, callerPid);
         if (mappedResult != null) {
           recordProviderOpenSuccess(this, args, actualArgs, mappedResult, callerUid);
@@ -3225,6 +3235,23 @@ public class Hooker {
     return openMappedFile(method, new File(mappedPath), request.mode);
   }
 
+  private static boolean callerOwnsMediaRow(
+      android.content.ContentProvider provider, android.net.Uri uri) {
+    if (provider == null) return false;
+    String caller = provider.getCallingPackage();
+    if (caller == null || caller.isEmpty()) return false;
+    try (Cursor cursor =
+        provider.query(
+            uri, new String[] {MediaStore.MediaColumns.OWNER_PACKAGE_NAME}, null, null, null)) {
+      return cursor != null
+          && cursor.moveToFirst()
+          && caller.equals(cursor.getString(0))
+          && !cursor.moveToNext();
+    } catch (RuntimeException unavailable) {
+      return false;
+    }
+  }
+
   private static Object openMappedFile(Method method, File file, String openMode)
       throws FileNotFoundException {
     int mode = ParcelFileDescriptor.parseMode(openMode);
@@ -3714,6 +3741,25 @@ public class Hooker {
     boolean directWriteRequested = false;
     String dataKey =
         values.containsKey("_data") ? "_data" : values.containsKey("data") ? "data" : null;
+    if (insertLike && mutationUri != null && "media".equals(mutationUri.getAuthority())) {
+      String explicitPath = dataKey == null ? null : values.getAsString(dataKey);
+      String relative = values.getAsString("relative_path");
+      if (relative == null) relative = relativePathFromDirectoryColumns(values);
+      String logical =
+          buildMediaStoreProbePath(
+              relative, firstString(values, "_display_name", "display_name"), callerUid);
+      if ((explicitPath != null || logical != null)
+          && recordReadOnlyFuseOperation(
+              FUSE_KIND_MKNOD,
+              "providerInsert",
+              "open:create",
+              logical != null ? logical : explicitPath,
+              explicitPath != null && !explicitPath.equals(logical) ? explicitPath : "",
+              callerUid,
+              -1)) {
+        throw readOnlyOpenException(logical != null ? logical : explicitPath);
+      }
+    }
     if (dataKey != null) {
       String originalPath = values.getAsString(dataKey);
       rememberMediaStoreMutationPathHint(originalPath, values, callerUid);
