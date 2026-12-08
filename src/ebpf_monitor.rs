@@ -198,7 +198,11 @@ static START_INFLIGHT: AtomicBool = AtomicBool::new(false);
 /// 不会出现半启动状态。
 pub fn sync_backend(requested: crate::config::MonitorBackendMode) -> bool {
     let mut guard = SESSION.lock().unwrap_or_else(|err| err.into_inner());
-    match requested {
+    // 唤醒只有一处出口：启动与停止两个方向都必须唤醒 daemon（否则监视线程要等
+    // 最长 300 秒空闲超时才收敛），但没必要在两个分支各写一遍、也没必要在持锁
+    // 状态下唤醒。早退分支（已在跑 / 启动在途）不改状态，因此不唤醒。
+    let mut wake = false;
+    let active = match requested {
         crate::config::MonitorBackendMode::Ebpf => {
             if ACTIVE.load(Ordering::Relaxed) {
                 return true;
@@ -223,6 +227,7 @@ pub fn sync_backend(requested: crate::config::MonitorBackendMode) -> bool {
                     "ebpf monitor started reason=config_switch requested={}",
                     requested.as_str()
                 );
+                wake = true;
             }
             started
         }
@@ -231,17 +236,87 @@ pub fn sync_backend(requested: crate::config::MonitorBackendMode) -> bool {
                 drop(session);
                 FALLBACK_REQUESTED.store(true, Ordering::Relaxed);
                 record_state("stopped reason=config_switch");
-                crate::log_daemon::wake_daemon_for_retry();
                 log::info!("ebpf monitor stopped reason=config_switch");
+                wake = true;
             }
             false
         }
+    };
+    drop(guard);
+    if wake {
+        crate::log_daemon::wake_daemon_for_retry();
     }
+    active
 }
 
 /// 取出并清除"需要重建目录树"的请求（由 reconfigure 调用）。
 pub fn take_fallback_request() -> bool {
     FALLBACK_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+/// 消费线程是否仍在运行（会话存在且线程未结束）。
+///
+/// 判据是"线程活着"而不是 [`authoritative`]：degraded 双跑（关键钩子不全，
+/// ACTIVE=false）里消费线程同样在冲刷驻留队列，监视线程不该跟着在每个到期点
+/// 空醒。ACTIVE 在 try_start 尾部、线程 spawn 之前置位，用它判断"有没有人在
+/// 消费"会把 spawn 前后的窄窗口误判成活着——直接看 `is_finished` 才是事实。
+///
+/// 用 `try_lock` 而不是阻塞等待：锁被占着说明有人正在管理会话
+/// （`sync_backend` 持锁做秒级探针加载），按"活着"处理——监视线程不该为了
+/// 算一个等待超时去等秒级的启动；启动在途时驻留队列必然为空，醒来也无事可做。
+pub fn consumer_alive() -> bool {
+    let Ok(guard) = SESSION.try_lock() else {
+        return true;
+    };
+    guard.as_ref().is_some_and(|session| {
+        session
+            .thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    })
+}
+
+/// 拆掉"消费线程已死"的残留会话，由 daemon 主循环在控制唤醒后调用。
+///
+/// 消费线程任何形态的死亡（catch_unwind 接住的 panic、mmap 失败早退、stop 置位
+/// 正常退出）都走过 [`mark_backend_dead`]：ACTIVE 已清、状态文件已写
+/// `thread_exit`、daemon 已被唤醒去重建 inotify 目录树——但会话本身还留在
+/// SESSION 里，18 个 kprobe 与 perf fd 继续挂在全系统的 openat/mkdir/rename
+/// 上，而 ringbuf 无人消费：纯系统级开销，且只有下一次「采集方式」配置变更
+/// （主循环的 sync_backend 会 take 旧会话）才有人来收。死亡不自动重启：没有
+/// 退避的重启会陷入"panic → 重启 → panic"风暴，inotify 树兜底采集，等下一次
+/// 配置变更或重启模块再试 eBPF。
+///
+/// 只拆线程已结束的会话（`is_finished`）：degraded 双跑里活着的会话
+/// （关键钩子不全、ACTIVE=false 但线程仍在消费）不能被误拆。
+/// 本线程不是消费线程，`Drop` 里的 join 对已结束的线程立即返回，不会自等。
+///
+/// 用 `try_lock` 而不是阻塞等待：本函数跑在 daemon 主循环上，而
+/// `sync_backend` 持着同一把锁做秒级探针加载——排队等于把主循环拖住数秒，
+/// 正是启动被后台化（见 daemon 侧 spawn_ebpf_backend_thread 的注释）要避免的
+/// 事。锁被占说明会话正在被管理（启动/停止/替换），本就轮不到拆；错过这一轮
+/// 还有下一轮控制唤醒与配置变更兜底。锁中毒同样跳过：带毒状态下不做任何
+/// 会话操作，交给下一位持有者。
+pub fn teardown_dead_session() {
+    let Ok(mut guard) = SESSION.try_lock() else {
+        return;
+    };
+    let dead = match guard.as_ref() {
+        None => false,
+        Some(session) => session
+            .thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished()),
+    };
+    if !dead {
+        return;
+    }
+    if let Some(session) = guard.take() {
+        drop(session);
+        // 与 release_for_ebpf_authoritative 同理：一次性状态切换是排障锚点
+        //（"eBPF 怎么没的"从这行开始查），WARN 级才在默认 verbose=false 下落盘。
+        log::warn!("ebpf monitor teardown dead session reason=thread_exit");
+    }
 }
 
 /// 消费线程终止后的统一收尾：清 ACTIVE、请求重建目录树、唤醒 daemon。
@@ -334,32 +409,66 @@ impl Drop for Session {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        for hook in self.hooks.drain(..) {
-            detach_hook(&hook);
-        }
-        // SAFETY: 这些 fd 由本会话的 bpf 系统调用创建。
-        unsafe {
-            libc::close(self.ring_fd);
-            libc::close(self.drop_fd);
-            if let Some(fd) = self.inflight_fd {
-                libc::close(fd);
-            }
-        }
+        // 先关掉全部 perf/prog fd，再统一删探针：删除的前提是内核已经不再把这个
+        // 事件当作"正在被 perf 使用"。逐条"关一个删一个"会让每条都落在最不利的
+        // 时序上，而批量删除至少让后排的探针多等一个批次的时间。
+        detach_hooks(&mut self.hooks);
+        // SAFETY: 消费线程已被 join、闭包副本随线程消亡，此刻只有本会话持有这三个 fd。
+        unsafe { close_session_map_fds(self.ring_fd, self.drop_fd, self.inflight_fd) };
         ACTIVE.store(false, Ordering::Relaxed);
     }
 }
 
-/// 摘掉一个已挂上的钩子：关 fd、disable、删 kprobe 事件。
+/// 关闭会话持有的三个 map fd（ringbuf、drop 计数、配对暂存）。
 ///
-/// Session::Drop 与 spawn 失败清理共用。事件仍启用时 tracefs 拒绝删除
-/// （EBUSY），`remove_probe` 内部会先关使能再删。
-fn detach_hook(hook: &Hook) {
-    // SAFETY: fd 均由本会话创建并独占。
+/// 三个会话收尾路径（`Session::Drop`、`try_start` 半途失败、消费线程 spawn 失败）
+/// 共用，避免同一段 unsafe 复制三份。调用方必须保证此刻没有任何线程仍持有这些
+/// fd 的副本：消费线程要么尚未启动、要么已被 join；`move` 闭包拿到的是 `i32`
+/// 副本，随闭包一起消亡。
+///
+/// # Safety
+///
+/// 三个 fd 必须由本进程的 bpf 系统调用创建，且调用时是唯一持有者；重复关闭
+/// 会把别的 fd 当成它们关掉。
+unsafe fn close_session_map_fds(ring_fd: i32, drop_fd: i32, inflight_fd: Option<i32>) {
+    // SAFETY: 由上方 Safety 契约保证 fd 合法且唯一持有。
     unsafe {
-        libc::close(hook.perf_fd);
-        libc::close(hook.prog_fd);
+        libc::close(ring_fd);
+        libc::close(drop_fd);
+        if let Some(fd) = inflight_fd {
+            libc::close(fd);
+        }
     }
-    remove_probe(hook.probe_name);
+}
+
+/// 摘掉一组钩子：先关 fd，再批量删除 kprobe 事件。
+///
+/// Session::Drop 与 spawn 失败清理共用。删除是**尽力而为**：内核在
+/// `trace_probe_is_enabled` / `trace_event_dyn_busy` / `unregister_kprobe_event`
+/// 任一成立时返回 EBUSY（v5.15 `unregister_trace_kprobe`），而 perf 引用的释放
+/// 是异步的——真机实测残留可在 teardown 后存活数十秒到数分钟。删不掉不算错误：
+/// 下次 attach 会通过 `stale_probe_matches` 复用同名残留（见 `attach_hook`），
+/// 这里只把失败的探针名打进 WARN 留证，不再静默吞掉。
+fn detach_hooks(hooks: &mut Vec<Hook>) {
+    for hook in hooks.iter() {
+        // SAFETY: fd 均由本会话创建并独占。
+        unsafe {
+            libc::close(hook.perf_fd);
+            libc::close(hook.prog_fd);
+        }
+    }
+    let mut pending: Vec<String> = hooks
+        .iter()
+        .map(|hook| hook.probe_name.to_string())
+        .collect();
+    hooks.clear();
+    if !remove_probes_with_retry(&mut pending) {
+        log::warn!(
+            "ebpf session detach incomplete pending={} probes={:?}",
+            pending.len(),
+            pending
+        );
+    }
 }
 
 /// 尝试启动 eBPF 采集；不可用时返回 None（调用方继续走 inotify）。
@@ -373,6 +482,10 @@ pub fn start() -> Option<Session> {
         log::warn!("ebpf monitor unavailable reason=no_tracefs");
         return None;
     }
+    // 启动前清一次历史残留。清不干净也继续往下走：attach 会复用规格一致的残留，
+    // 只有"规格不一致且删不掉"才会真正失败——那种情况在下面按 stale_probes 落状态，
+    // 不再伪装成"内核不支持 kprobe"。
+    remove_stale_probes();
     let mut last_errno = 0;
     let mut attempts_done = 0;
     for attempt in 1..=RETRY_ATTEMPTS {
@@ -412,10 +525,17 @@ pub fn start() -> Option<Session> {
             }
         }
     }
+    // EEXIST 与"内核不支持"是两回事：它表示有同名残留探针且规格对不上（复用路径
+    // 走不通），用户需要看到"探针残留"而不是"设备不支持"。其它 errno 原样上报。
+    let reason = if last_errno == libc::EEXIST {
+        "stale_probes".to_string()
+    } else {
+        format!("errno_{last_errno}")
+    };
     record_state(&format!(
-        "unavailable reason=errno_{last_errno} attempts={attempts_done}"
+        "unavailable reason={reason} attempts={attempts_done}"
     ));
-    log::warn!("ebpf monitor unavailable errno={last_errno}");
+    log::warn!("ebpf monitor unavailable reason={reason} errno={last_errno}");
     None
 }
 
@@ -446,13 +566,6 @@ fn try_start() -> Result<Session, i32> {
             last_errno()
         );
     }
-
-    let probe_names: Vec<&'static str> = HOOK_SPECS
-        .iter()
-        .map(|spec| spec.0)
-        .chain(KRET_SPECS.iter().map(|spec| spec.1))
-        .collect();
-    remove_stale_probes(&probe_names);
 
     let mut hooks = Vec::new();
     let mut failed: Vec<&'static str> = Vec::new();
@@ -515,21 +628,18 @@ fn try_start() -> Result<Session, i32> {
                 }
                 failed.push(probe_name);
                 if let Some(ret_hook) = ret_hook {
-                    detach_hook(&ret_hook);
+                    // 入口探针挂不上，返回探针必须一并摘掉：成对探针的契约是
+                    // "整对成功或整对失败"，单独留一半会让采集语义与判据脱节。
+                    // 复用批量摘除以获得同样的短退避与失败留证。
+                    detach_hooks(&mut vec![ret_hook]);
                 }
                 log::warn!("ebpf hook attach failed probe={probe_name} errno={errno}");
             }
         }
     }
     if hooks.is_empty() {
-        // SAFETY: 这些 fd 都由本函数的 bpf 调用创建，且没有交给 Session。
-        unsafe {
-            libc::close(ring_fd);
-            libc::close(drop_fd);
-            if let Some(fd) = inflight_fd {
-                libc::close(fd);
-            }
-        }
+        // SAFETY: 这三个 fd 都由本函数的 bpf 调用创建，且没有交给 Session。
+        unsafe { close_session_map_fds(ring_fd, drop_fd, inflight_fd) };
         return Err(if first_errno == 0 { -1 } else { first_errno });
     }
     if !failed.is_empty() {
@@ -587,15 +697,23 @@ fn try_start() -> Result<Session, i32> {
     let thread = match thread {
         Ok(handle) => Some(handle),
         Err(error) => {
-            // spawn 失败意味着闭包连同 ring_fd/drop_fd 两个 fd 一起被丢弃
-            //（i32 无 Drop，数字随闭包丢失、无法再关，泄漏数量有限可接受）；
-            // 但会话仍会被调用方 mem::forget、Drop 永不运行——必须就地摘钩子，
-            // 否则 16 个 kprobe 常驻空转而 ringbuf 无人消费，与消费线程死亡
-            // 是同一类静默失败。
+            // spawn 失败时闭包被整体丢弃：ring_fd/drop_fd 是 `i32`（Copy），
+            // `move` 闭包拿到的是副本，原绑定仍然有效，可以且必须在这里就地关闭
+            // ——否则每轮重试失败泄漏 3 个 fd（`RETRY_ATTEMPTS=3`），而会话仍会被
+            // 调用方 mem::forget、Drop 永不运行。
+            // 关闭顺序与 `Session::Drop` 保持一致（hook fd → 探针 → map fd），
+            // 两个收尾路径的行为不该有差别。
             log::warn!("ebpf consume thread spawn failed error={error}");
-            for hook in hooks.drain(..) {
-                detach_hook(&hook);
-            }
+            detach_hooks(&mut hooks);
+            // SAFETY: 这三个 fd 均由本轮 bpf 调用创建并归本函数所有；闭包里没有
+            // 使用 inflight_fd，ring_fd/drop_fd 的副本随失败的闭包一起丢弃，
+            // 从未被任何线程引用，因此这里是唯一持有者。
+            unsafe { close_session_map_fds(ring_fd, drop_fd, inflight_fd) };
+            // 关键钩子齐备时上面已置位 ACTIVE，而 ACTIVE 只表示"关键钩子挂上了"，
+            // 不等于有线程在消费 ringbuf。`authoritative()` 只读 ACTIVE，且
+            // daemon_monitor 现在会据此释放 inotify 目录树：不清掉这个位就会变成
+            // "树已释放、事件无人消费"的彻底空白，重试也走同一分支。
+            ACTIVE.store(false, Ordering::Relaxed);
             return Err(libc::ENOMEM);
         }
     };
@@ -741,20 +859,23 @@ fn attach_hook(
         patch_map_fd(&mut patched, fd, 0x5a5a_8888);
     }
 
-    // 幂等：同名探测点可能来自上次异常退出（或调试期的临时探针），先删再建，
-    // 否则 create 直接 EEXIST，表现为"钩子全部挂不上"且没有任何日志。
+    // 幂等：同名探测点可能来自上次异常退出（或调试期的临时探针）。先试删一次，
+    // 但**不能依赖删除成功**：内核在 perf 引用尚未释放时拒绝删除（实测窗口可达
+    // 数十秒到数分钟），这时若残留规格与本次一致就直接复用它，否则这一轮 attach
+    // 会全部 EEXIST，表现为"钩子一个都挂不上"，还会被上层误报成内核不支持。
+    // 删不掉不算错，所以这里不检查返回值（复用路径会接手）。
     remove_probe(probe_name);
     let line = format!("{}:{probe_name} {symbol}\n", if ret { 'r' } else { 'p' });
-    if let Err(error) = fs::OpenOptions::new()
-        .append(true)
-        .open(tracefs_path("kprobe_events"))
-        .and_then(|mut file| file.write_all(line.as_bytes()))
-    {
+    if let Err(error) = append_kprobe_event(&line) {
         let errno = error.raw_os_error().unwrap_or(-1);
-        log::warn!("ebpf kprobe create failed name={probe_name} err={error}");
-        // 写入可能已经落了一半，清一次；不存在时 tracefs 只返回 ENOENT，无副作用。
-        remove_probe(probe_name);
-        return Err(errno);
+        if errno == libc::EEXIST && stale_probe_matches(probe_name, symbol, ret) {
+            log::warn!("ebpf kprobe reuse leftover name={probe_name}");
+        } else {
+            log::warn!("ebpf kprobe create failed name={probe_name} err={error}");
+            // 写入可能已经落了一半，清一次；不存在时 tracefs 只返回 ENOENT，无副作用。
+            remove_probe(probe_name);
+            return Err(errno);
+        }
     }
     let Some(tracepoint_id) =
         fs::read_to_string(tracefs_path(&format!("events/kprobes/{probe_name}/id")))
@@ -897,56 +1018,141 @@ fn try_load(insns: &[u8], name: &str, log_level: u32, log: &mut Vec<u8>) -> Resu
     Ok(fd as i32)
 }
 
-/// 清理不在本次清单里的历史 `srx_*` 探针。
+/// 删除探针时的退避序列（毫秒）；第 0 项不等待，直接试第一次。
+///
+/// 为什么要重试：内核在 `unregister_trace_kprobe()` 里对"事件仍启用 / dyn 事件还有
+/// 引用 / 仍被 ftrace 或 perf 占用"三种情况都返回 EBUSY，而 perf 引用的释放是异步的。
+/// 真机实测（ishtar / 5.15.194）teardown 后 0.5 s、15 s 删除同一条探针都还是 EBUSY，
+/// 同一批残留约 80 s 后才自行消失；另一轮残留更扛了 6 分钟以上。窗口长度不可预期，
+/// 所以这里只做**短**退避（一批总共 ≤370 ms）把"正常时序"的失败吸收掉，长窗口靠
+/// `attach_hook` 的残留复用路径兜底，绝不把配置切换卡在等待上。
+const PROBE_REMOVE_BACKOFF_MS: [u64; 4] = [0, 20, 50, 300];
+
+/// 尽最大努力删除给定探针，返回是否全部删干净；失败的探针名保留在 `pending` 里。
+///
+/// 只用于**批量**拆除（会话 teardown、启动清扫）：退避是按批共享的，一条探针单独
+/// 走一遍退避没有意义——真机上单条 busy 窗口是分钟级，短退避跨不过去，只会把
+/// attach 路径白睡 18×370 ms。
+fn remove_probes_with_retry(pending: &mut Vec<String>) -> bool {
+    for delay_ms in PROBE_REMOVE_BACKOFF_MS {
+        if pending.is_empty() {
+            return true;
+        }
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        pending.retain(|name| !remove_probe(name));
+    }
+    pending.is_empty()
+}
+
+/// 尝试删除一条探针：先关使能（事件仍启用时内核直接 EBUSY），再追加 `-:` 命令。
+/// 只试一次、不等待；结果交给调用方决定是留着复用还是继续重试。
+fn remove_probe(probe_name: &str) -> bool {
+    // 使能文件可能不存在（探针已被别人删掉），写失败本身不构成问题。
+    let _ = fs::write(
+        tracefs_path(&format!("events/kprobes/{probe_name}/enable")),
+        b"0",
+    );
+    match append_kprobe_event(&format!("-:{probe_name}\n")) {
+        Ok(()) => true,
+        Err(error) => {
+            log::debug!("ebpf kprobe remove failed name={probe_name} err={error}");
+            false
+        }
+    }
+}
+
+/// 以 O_APPEND 追加一条 kprobe_events 命令。
+///
+/// **禁止改成 `O_TRUNC`（shell 的 `>`）**：内核 `dyn_event_open()` 在 O_TRUNC 时会先
+/// 执行 `dyn_events_release_all(NULL)`，只要还有一个动态事件在忙就整体返回 EBUSY。
+/// 本机（MIUI + miuibpf）常驻一个 busy 探针，`echo ... > kprobe_events` 永久失败，
+/// 用它排障会得出"内核不支持 kprobe"的错误结论。
+fn append_kprobe_event(command: &str) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(tracefs_path("kprobe_events"))?;
+    file.write_all(command.as_bytes())
+}
+
+/// 清扫历史 `srx_*` 探针。
 ///
 /// 探针一旦创建就常驻内核，即使没有 perf 事件挂着也会在每次 syscall 命中时触发——
 /// 改过名/删掉的旧探针不清理就是永久空转开销。启动时扫一次 `kprobe_events` 即可，
 /// 不需要任何定时检查。
-fn remove_stale_probes(keep: &[&'static str]) {
+///
+/// 与旧实现的差别：**不再有 `keep` 白名单**。旧版本只删"不在当前清单里"的探针，
+/// 而同名残留正好在清单里，于是整条被跳过 —— 残留永远清不掉，下次 attach 全部
+/// EEXIST，最后被翻译成"内核不支持 kprobe"。清不干净也不算失败（不阻塞启动）：
+/// 由 `attach_hook` 的复用路径继续处理，所以这里只留日志、不把结果抛给调用方。
+fn remove_stale_probes() {
     let Ok(text) = fs::read_to_string(tracefs_path("kprobe_events")) else {
         return;
     };
+    let mut pending: Vec<String> = Vec::new();
     for line in text.lines() {
-        // 行格式是 `p:kprobes/srx_openat __arm64_sys_openat ...`（返回探针是
-        // `r:kprobes/srx_mkdirat_ret ...`），注意带 group 前缀，不是 `p:srx_...`
-        // （按后者解析永远匹配不到，实测踩过）。
-        let rest = line
-            .strip_prefix("p:kprobes/")
-            .or_else(|| line.strip_prefix("r:kprobes/"));
-        let Some(rest) = rest else {
+        // 行格式 `p:kprobes/srx_openat __arm64_sys_openat`、`r16:kprobes/srx_mkdirat_ret ...`。
+        // 必须按"kind:group/name"解析：旧实现写死 `r:kprobes/` 前缀，而设备上确实存在
+        // 带 maxactive 的 `r16:` 条目（历史版本/调试遗留），这类条目永远匹配不到。
+        let Some((kind, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if !kind.starts_with('p') && !kind.starts_with('r') {
+            continue;
+        }
+        let Some(rest) = rest.strip_prefix("kprobes/") else {
             continue;
         };
         let Some(name) = rest.split_whitespace().next() else {
             continue;
         };
-        if !name.starts_with("srx_") {
-            continue;
+        if name.starts_with("srx_") {
+            pending.push(name.to_string());
         }
-        if !keep.contains(&name) {
-            log::info!("ebpf remove stale probe={name}");
-            remove_probe(name);
-        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    log::info!("ebpf sweep stale probes count={}", pending.len());
+    if remove_probes_with_retry(&mut pending) {
+        log::info!("ebpf sweep stale probes done");
+    } else {
+        log::warn!(
+            "ebpf sweep stale probes incomplete pending={} probes={:?}",
+            pending.len(),
+            pending
+        );
     }
 }
 
-/// 删除同名 kprobe（先禁用，否则 tracefs 返回 EBUSY）。
-fn remove_probe(probe_name: &str) {
-    let _ = fs::write(
-        tracefs_path(&format!("events/kprobes/{probe_name}/enable")),
-        b"0",
-    );
-    let _ = fs::OpenOptions::new()
-        .append(true)
-        .open(tracefs_path("kprobe_events"))
-        .and_then(|mut file| {
-            file.write_all(
-                format!(
-                    "-:{probe_name}
-"
-                )
-                .as_bytes(),
-            )
-        });
+/// 判断 `kprobe_events` 里已存在的同名探针是否与本次要挂的规格完全一致。
+///
+/// 一致就能直接复用（读它的 id 挂新的 perf 事件），不必等内核把旧事件释放掉；
+/// 不一致（例如旧版本改过 probe 点）时才必须删除后重建。
+fn stale_probe_matches(probe_name: &str, symbol: &str, ret: bool) -> bool {
+    let Ok(text) = fs::read_to_string(tracefs_path("kprobe_events")) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let Some((kind, rest)) = line.split_once(':') else {
+            return false;
+        };
+        let is_ret = kind.starts_with('r');
+        let is_entry = kind.starts_with('p');
+        if (ret && !is_ret) || (!ret && !is_entry) {
+            return false;
+        }
+        let Some(rest) = rest.strip_prefix("kprobes/") else {
+            return false;
+        };
+        let mut fields = rest.split_whitespace();
+        if fields.next() != Some(probe_name) {
+            return false;
+        }
+        // 行格式：`<kind>:kprobes/<name> <symbol> [+offs(arg)]`。
+        fields.next() == Some(symbol)
+    })
 }
 
 fn attach(tracepoint_id: u64, prog_fd: i32) -> Result<i32, i32> {

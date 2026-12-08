@@ -342,7 +342,8 @@ struct WatchStart {
 /// 请求行（hook→socket→日志线程登记 hint）与内核 kprobe 事件（ringbuf→消费线程）
 /// 是两条独立异步链，谁先到判据点不定；未命中 hint 的事件驻留一个窗口再复判，
 /// 覆盖 hint 迟到的形态（inotify 侧真机实测同类竞态"首批 CREATE 必漏"的教训）。
-/// 单消费者线程访问，Mutex 只防跨模块误用。
+/// 冲刷由两个消费者共享：eBPF 消费线程（常态）与监视线程主循环（兜底，覆盖
+/// "eBPF 已停止、驻留项无人冲"的滞留形态）；Mutex 保证同一事件只被冲一次。
 struct ParkedEbpfObservation {
     package_name: String,
     display_path: String,
@@ -433,6 +434,19 @@ pub(crate) fn ebpf_pending_flush_delay_ms() -> Option<i64> {
         .iter()
         .map(|item| (item.parked_at_ms + OBSERVATION_PARK_WINDOW_MS - now).max(0))
         .min()
+}
+
+/// 监视线程等待超时需要并入的 eBPF 驻留观察到期延迟；消费线程活着时返回 None。
+///
+/// 监视线程的冲刷兜底只覆盖"eBPF 消费线程已死、驻留项只剩监视线程能冲"的滞留
+/// 形态，唤醒点必须并入到期延迟才不引入轮询。消费线程活着（含接管与 degraded
+/// 双跑）时它自会按到期点收紧自己的 poll，监视线程再跟着醒只是空转——所以用
+/// [`crate::ebpf_monitor::consumer_alive`] 把这条路径关掉。
+pub(crate) fn ebpf_flush_wait_ms() -> Option<u64> {
+    if crate::ebpf_monitor::consumer_alive() {
+        return None;
+    }
+    ebpf_pending_flush_delay_ms().map(|delay| delay.max(0) as u64)
 }
 
 /// 复判到期的驻留观察：命中请求台账 hint 的事件就此丢弃；仍未命中的按原行为
@@ -574,10 +588,47 @@ impl RegularAppMonitor {
         self.fd
     }
 
+    /// eBPF 接管后目录树必须不存在：释放切换前已经建好的树。
+    ///
+    /// 只拦"新建"是不够的：运行期从 inotify 切到 eBPF 时，开机建好的整棵树
+    /// （真机实测 19,306 个 watch）与 inotify fd 仍然活着，`IN_MODIFY` 会随每个
+    /// 写入块把监视线程唤醒（真机实测 772 次/s、9% 单核），事件又被节流表整条
+    /// 丢弃、日志零产出——纯空耗，同时与 eBPF 重复采集。两个入口（全量 reconfigure
+    /// 与包级增量重建）都要走这里，否则装个新应用就会把树重新展开。
+    fn release_for_ebpf_authoritative(&mut self) {
+        if self.fd < 0 && self.watch_nodes.is_empty() {
+            return;
+        }
+        let released = self.watch_nodes.len();
+        self.reset();
+        // 这两项描述"手上这棵树"的进度，**只在这里复位、不放进 reset()**：
+        // reset() 还是全量重建（`reconfigure`）与 Drop 的公共收尾，在那里复位会让
+        // 每次重建都被当成"首次建树"，从而对 private_owner 根打开
+        // `repair_existing_files`，把整棵私有树（上限 32768 个目录）逐文件做一次
+        // 属主修复——那本该只在进程内第一次建树时发生。这里的树是被"释放"而不是
+        // "重建"，回退重建必须重新走首次建树语义，才需要复位。
+        self.first_build_done = false;
+        self.drift_suspected = false;
+        // 驻留观察与去重表都指向已经不存在的树：留着只会在回退重建后拿旧窗口
+        // 压掉第一条真实事件，或让 next_wakeup_deadline_ms 继续报过期截止点。
+        self.pending_observations.clear();
+        self.recent_event_ms.clear();
+        self.recent_event_order.clear();
+        // 树已经不存在，`needs_rebuild=false` 就不再成立。只在"eBPF 退出/被强制
+        // 双跑"时才需要重建，而这些路径不一定置位 FALLBACK_REQUESTED（例如
+        // `.ebpf_force_dual` 调试开关），不在这里立旗就会走"配置没变、沿用现有树"
+        // 的捷径，结果是没有树可沿用、监视空白。
+        self.needs_rebuild = true;
+        // 一次性状态切换是排障锚点（"CPU 烧在哪 / 为什么没有记录"都从这行开始查），
+        // 用 WARN 级才在默认 verbose=false 下落到 running.log。
+        log::warn!("daemon monitor released reason=ebpf_authoritative watches={released}");
+    }
+
     pub fn reconfigure(&mut self, config: &SettingsHub, force: bool) {
         // 单后端开关：eBPF 可用且声明接管时不建树。刻意不更新 config_version——
         // 开关关闭后版本差异会自然触发一次重建，不需要额外的失效信号。
         if crate::ebpf_monitor::authoritative() {
+            self.release_for_ebpf_authoritative();
             return;
         }
         // eBPF 曾经接管过、现在退出了：必须强制重建一次目录树，否则"配置没变"的
@@ -881,6 +932,11 @@ impl RegularAppMonitor {
     /// `inotify_add_watch` 对同一目录幂等返回相同 wd，重建时自动复用），只需
     /// 重加变化包的根并展开其子树。`public_owner` 根与包配置无关，保持不动。
     pub fn reconfigure_changed_packages(&mut self, config: &SettingsHub, packages: &[String]) {
+        // 包级增量同样是"建树"入口：eBPF 接管期间装新应用/改配置不能把树重新展开。
+        if crate::ebpf_monitor::authoritative() {
+            self.release_for_ebpf_authoritative();
+            return;
+        }
         self.refresh_max_watches();
         let version = config.config_version();
         self.config_version = version;
@@ -994,6 +1050,12 @@ impl RegularAppMonitor {
         self.capacity_limited = false;
         self.public_owner_repair_log_dirs.clear();
         self.public_owner_repair_log_count = 0;
+        // `first_build_done` / `drift_suspected` 不在这里复位：reset() 同时是全量
+        // 重建（`reconfigure`）与 Drop 的公共收尾，在这里复位会把每一次配置变更
+        // 都判成"进程内首次建树"，从而对 private_owner 根重新打开
+        // `repair_existing_files`，把整棵私有树（上限 `MAX_EXISTING_TREE_REPAIR_DIRS`
+        // 个目录）逐文件做一遍属主修复。需要重新走首次建树语义的只有
+        // `release_for_ebpf_authoritative` 一处，复位放在那里。
     }
 
     fn repair_public_owner_root(&mut self, root: &WatchRoot) -> bool {

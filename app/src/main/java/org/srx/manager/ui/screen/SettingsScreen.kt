@@ -39,6 +39,7 @@ import org.srx.manager.data.ConfigTemplate
 import org.srx.manager.data.EbpfMonitorState
 import org.srx.manager.data.GlobalConfig
 import org.srx.manager.data.UiPreferences
+import org.srx.manager.data.parseMonitorBackendReason
 import org.srx.manager.srxSuccessColor
 import org.srx.manager.ui.AppUiState
 import org.srx.manager.ui.component.ShatterRow
@@ -498,25 +499,94 @@ internal fun SettingsScreen(
   }
 }
 
+/** 后端状态行的语义级别；具体颜色留在 Composable 里按主题取。 */
+internal enum class MonitorBackendSeverity {
+  /** 状态文件缺失或内容无法识别。 */
+  Unknown,
+  /** 正在启动：切换后的短暂过渡态，不是失败。 */
+  Starting,
+  /** eBPF 全部关键钩子可用。 */
+  Healthy,
+  /** 会话在跑但关键钩子有缺口。 */
+  Degraded,
+  /** 已回退 inotify。 */
+  Fallback,
+}
+
+/** 状态行要显示的文案与级别。 */
+internal data class MonitorBackendStatusText(
+    val text: String,
+    val severity: MonitorBackendSeverity,
+)
+
 /**
- * 「监视采集方式」配置为 eBPF 时的实际生效状态行。
+ * 「监视采集方式」实际生效状态行的文案映射。
  *
- * 配置值与实际生效可能不一致：内核不支持 kprobe 时 daemon 启动失败会自动回退 inotify， 这里如实显示回退结果而不是照抄配置值。状态来自
- * logs/.ebpf_state（daemon 侧落盘）。
+ * 早期实现把所有非 running 一律显示成"已回退 inotify（内核不支持 kprobe）"：切换后 状态文件还没被新会话覆盖（仍是 `stopped
+ * reason=config_switch`）时会先报"设备不支持"， 几秒后刷成 `ok` 又显示"实际生效：eBPF"，用户看到的就是自相矛盾的两次提示。探针残留
+ * （`stale_probes`）与具体 errno 也会被同样误报成"内核能力缺失"。所以必须按 `reason` 分流，只有 `no_tracefs` 才是真正的内核缺能力。
  */
+internal fun monitorBackendStatusText(state: EbpfMonitorState?): MonitorBackendStatusText {
+  if (state == null) {
+    return MonitorBackendStatusText("实际生效：未知（尚未读到 daemon 状态）", MonitorBackendSeverity.Unknown)
+  }
+  if (state.running) {
+    return if (state.degraded) {
+      MonitorBackendStatusText(
+          "实际生效：eBPF（部分关键钩子缺失，记录可能不全）",
+          MonitorBackendSeverity.Degraded,
+      )
+    } else {
+      MonitorBackendStatusText("实际生效：eBPF", MonitorBackendSeverity.Healthy)
+    }
+  }
+  // reason 为空时回读 detail：调用方只填 detail 也不会让文案退化成"未知原因"。
+  val reason = state.reason.ifBlank { parseMonitorBackendReason(state.detail) }
+  return when {
+    reason == "config_switch" ->
+        MonitorBackendStatusText("实际生效：eBPF 启动中…", MonitorBackendSeverity.Starting)
+    reason == "no_tracefs" ->
+        MonitorBackendStatusText(
+            "实际生效：已回退 inotify（内核缺少 tracefs，无法挂 kprobe）",
+            MonitorBackendSeverity.Fallback,
+        )
+    reason == "stale_probes" ->
+        MonitorBackendStatusText(
+            "实际生效：已回退 inotify（旧探针残留未清干净，重新切换或重启模块可再试）",
+            MonitorBackendSeverity.Fallback,
+        )
+    reason == "thread_exit" ->
+        MonitorBackendStatusText(
+            "实际生效：已回退 inotify（eBPF 采集线程已退出）",
+            MonitorBackendSeverity.Fallback,
+        )
+    reason.startsWith("errno_") ->
+        MonitorBackendStatusText(
+            "实际生效：已回退 inotify（挂载 kprobe 失败 errno=${reason.removePrefix("errno_")}）",
+            MonitorBackendSeverity.Fallback,
+        )
+    else ->
+        MonitorBackendStatusText(
+            "实际生效：已回退 inotify（状态：${state.detail.ifBlank { "未知" }}）",
+            MonitorBackendSeverity.Fallback,
+        )
+  }
+}
+
+/** 「监视采集方式」配置为 eBPF 时的实际生效状态行。 */
 @Composable
 private fun MonitorBackendStatusLine(state: EbpfMonitorState?) {
-  val summaryColor = MiuixTheme.colorScheme.onSurfaceVariantSummary
-  val (text, color) =
-      when {
-        state == null -> "实际生效：未知（尚未读到 daemon 状态）" to summaryColor
-        state.running && state.degraded ->
-            "实际生效：eBPF（部分关键钩子缺失，记录可能不全）" to MiuixTheme.colorScheme.error
-        state.running -> "实际生效：eBPF" to srxSuccessColor()
-        else -> "实际生效：已回退 inotify（内核不支持 kprobe）" to MiuixTheme.colorScheme.error
+  val status = monitorBackendStatusText(state)
+  val color =
+      when (status.severity) {
+        MonitorBackendSeverity.Healthy -> srxSuccessColor()
+        MonitorBackendSeverity.Starting,
+        MonitorBackendSeverity.Unknown -> MiuixTheme.colorScheme.onSurfaceVariantSummary
+        MonitorBackendSeverity.Degraded,
+        MonitorBackendSeverity.Fallback -> MiuixTheme.colorScheme.error
       }
   Text(
-      text,
+      status.text,
       color = color,
       fontSize = 12.sp,
       lineHeight = 16.sp,

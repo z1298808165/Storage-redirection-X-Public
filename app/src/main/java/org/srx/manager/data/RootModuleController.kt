@@ -150,11 +150,17 @@ class RootModuleController(
             .stdout
             .trim()
     if (text.isEmpty()) return null
+    val reason = parseMonitorBackendReason(text)
     return when (text.substringBefore(' ')) {
       // daemon 侧：ok=全钩子挂载成功；degraded=关键钩子有缺口但会话在跑；
-      // unavailable/stopped=未在运行（配置为 inotify 或启动失败已回退）。
+      // unavailable=启动失败已回退；stopped=会话已停（配置切换 / 消费线程退出）。
       "ok" -> EbpfMonitorState(running = true, detail = text)
       "degraded" -> EbpfMonitorState(running = true, degraded = true, detail = text)
+      // reason 必须带出去：只有它能区分"内核真不支持 kprobe"与"探针残留 / 特定
+      // errno / 正在启动"。早期实现丢掉它，界面就把所有非 running 一律说成
+      // "内核不支持 kprobe"（真机实测出现过先报不支持、几秒后又变成生效）。
+      "unavailable",
+      "stopped" -> EbpfMonitorState(running = false, detail = text, reason = reason)
       else -> EbpfMonitorState(running = false, detail = text)
     }
   }
@@ -236,9 +242,19 @@ data class StorageBackendStatus(
     val userPolicyCounts: Map<Int, Int> = emptyMap(),
 )
 
-/** eBPF 监视采集后端运行状态；[detail] 为状态文件原始首行，用于诊断展示。 */
+/** eBPF 监视采集后端运行状态；[detail] 为状态文件原始首行，[reason] 为其中 `reason=` 的短语。 */
 data class EbpfMonitorState(
     val running: Boolean,
     val degraded: Boolean = false,
     val detail: String = "",
+    val reason: String = "",
 )
+
+/**
+ * 从 daemon 的状态行里取 `reason=<短语>` 的值；没有该字段时返回空串。
+ *
+ * daemon 写入的取值：`no_tracefs`（内核无 tracefs）、`stale_probes`（同名探针残留且 规格不一致、删不掉）、`errno_<n>`（挂载失败的具体
+ * errno）、`config_switch`（刚被 切到 inotify）、`thread_exit`（消费线程退出后回退）。
+ */
+internal fun parseMonitorBackendReason(text: String): String =
+    text.split(' ').firstOrNull { it.startsWith("reason=") }?.removePrefix("reason=").orEmpty()

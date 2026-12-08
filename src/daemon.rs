@@ -1009,6 +1009,11 @@ pub fn main_entry() -> i32 {
             // 监视线程里做。同步监视线程在无 inotify 事件时会长期休眠（eBPF 单
             // 后端接管期间树不存在，永远等不到事件），必须显式转发一次刷新请求；
             // reconfigure 的版本捷径保证无变化时该请求近乎零开销。
+            // 顺手拆掉消费线程已死的残留会话：mark_backend_dead 只置位与唤醒，
+            // 会话本身（kprobe + perf fd）原样挂在系统调用上、ringbuf 无人消费，
+            // 不在这里收就要等下一次「采集方式」配置变更才有人来收。会话健康时
+            // 这是锁 + is_finished 的一次廉价检查。
+            crate::ebpf_monitor::teardown_dead_session();
             if let Some(sync) = file_monitor_sync.as_ref() {
                 request_file_monitor_refresh(sync, None);
             }
@@ -1176,6 +1181,12 @@ fn start_file_monitor_thread() -> Option<Arc<FileMonitorSync>> {
                 if !file_monitor.drain_events() {
                     wait_for_file_monitor_events(&thread_sync, &file_monitor);
                 }
+                // eBPF 驻留观察的冲刷兜底：正常冲刷在 eBPF 消费线程里，而消费线程
+                // 停止（切回 inotify / 会话死亡）后，停止瞬间还驻留在窗口里的观察
+                // 没人再冲，会一直滞留到下次 eBPF 启动才补发——最长可滞后数小时且
+                // 乱序。本循环本来就是事件驱动的（poll 等待），这里顺带冲一次；
+                // 队列空时只取一次锁、立即返回，不为它增加任何轮询。
+                crate::daemon_monitor::flush_due_ebpf_observations();
             }
             log::info!("daemon file monitor stop reason=runtime_disabled");
         });
@@ -1200,7 +1211,12 @@ fn wait_for_file_monitor_events(sync: &FileMonitorSync, monitor: &RegularAppMoni
                 .clamp(1, i64::MAX)
                 .cast_unsigned()
         })
-        .min(FILE_MONITOR_IDLE_WAIT_MS);
+        .min(FILE_MONITOR_IDLE_WAIT_MS)
+        // eBPF 驻留观察的到期点也并入唤醒：eBPF 停止唤醒监视线程的那一刻只能冲到
+        // "已到期"的驻留项，窗口内最后落下的（≤250ms）若不并入到期点，要再等一个
+        // 完整空闲超时（最长 300 秒）才被冲。接管期间该函数返回 None——消费线程
+        // 自会按到期点收紧自己的 poll，监视线程跟着醒只是空转。
+        .min(crate::daemon_monitor::ebpf_flush_wait_ms().unwrap_or(FILE_MONITOR_IDLE_WAIT_MS));
     let mut fds = [
         libc::pollfd {
             fd: monitor.event_fd(),
