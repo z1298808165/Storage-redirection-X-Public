@@ -255,7 +255,7 @@ for ($index = 0; $index -lt $additions.Count; $index++) {
 $codeAdditions = @($additions | Where-Object { Is-CodePath -Path $_.File })
 $touchedCodeFiles = @($codeAdditions | ForEach-Object { $_.File } | Sort-Object -Unique)
 if ($codeAdditions.Count -gt 800 -or $touchedCodeFiles.Count -gt 12) {
-    Write-Warning "检测到大型代码改动：$($codeAdditions.Count) 行新增代码，涉及 $($touchedCodeFiles.Count) 个文件。AI 审核必须说明范围和拆分决策。"
+    Write-Warning "检测到大型代码改动：$($codeAdditions.Count) 行新增代码，涉及 $($touchedCodeFiles.Count) 个文件。提交者必须说明范围和拆分决策。"
 }
 
 if ($violations.Count -gt 0) {

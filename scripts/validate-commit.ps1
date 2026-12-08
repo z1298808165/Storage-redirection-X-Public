@@ -66,7 +66,7 @@ if ($messageLines.Count -gt 1 -and $messageLines[1].Trim() -ne '') {
     throw "Commit 标题必须独占一段：标题行之后必须是一个空行，再开始正文与字段；否则 git log --oneline 等工具会把整段并进标题显示，标题失去简洁性。"
 }
 if ($paths.Count -gt 0 -and $message -notmatch '(?m)^(?:变更|用户影响)[：:]\s*\S') {
-    throw "包含文件改动的 Commit 必须由 AI Agent 在正文中写入 变更： 或 用户影响：，供 CI/Release 更新日志直接使用。"
+    throw "包含文件改动的 Commit 必须由提交者在正文中写入 变更： 或 用户影响：，供 CI/Release 更新日志直接使用。"
 }
 
 # 更新日志字段精简门禁（提交信息规范的强制校验）：更新日志生成器按行解析字段，

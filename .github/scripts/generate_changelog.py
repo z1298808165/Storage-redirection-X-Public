@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""根据提交时由 AI Agent 生成的用户说明渲染中文 CI/Release 更新日志。"""
+"""根据提交说明渲染中文 CI/Release 更新日志。"""
 
 from __future__ import annotations
 
