@@ -38,7 +38,7 @@ CI 从 Kitware 下载 CMake 4.5.1，校验 SHA-256 后解压到 `$RUNNER_TEMP`�
 ### 重要限制
 
 - **使用 CI 同款 JDK 21**。`build.rs` 使用 `--release 11` 编译 Hooker.java，Gradle 仍需满足自身的 Java 运行时要求。
-- **构建工具必须安装在 WSL 中**。Windows 的 Cargo、Gradle 和 Android NDK 不参与本地构建或测试；Windows 侧只需可用的 ADB。
+- **正式构建工具必须安装在 WSL 中**。Windows 的 Cargo、Gradle 和 Android NDK 不参与默认本地构建或测试；只有 WSL 确实不可用时，才可按当前开发机约定做应急等效检查，并在最终说明中记录该限制；不能把它当作与 WSL/CI 完全等价的验证。
 
 ### 前置缺失时的典型报错
 
