@@ -1637,16 +1637,22 @@ fn reconcile_running_apps(
             if uses_batch_cursor {
                 cursor.cycle_refused.insert(plan.identity());
             }
-            failed = true;
-            if let Some(id) = request_id {
-                log::warn!(
-                    "remount failure request={} pkg={} pid={} op={:?} reason={}",
-                    id,
-                    plan.request.package_name,
-                    plan.request.pid,
-                    plan.request.operation,
-                    snapshot.last_action.as_str()
-                );
+            // SkipSuperseded 表示目标路径已经由另一个身份接管，按监督语义由接管者
+            // 负责，不是本次 remount 的执行失败。把它升级为 failed 会让用户点一次
+            // “重新挂载运行中应用”时被无关的旧账本拒绝；真正的 execution / poison
+            // 失败仍必须让请求失败。
+            if snapshot.last_action != crate::fuse_supervisor::RecoveryAction::SkipSuperseded {
+                failed = true;
+                if let Some(id) = request_id {
+                    log::warn!(
+                        "remount failure request={} pkg={} pid={} op={:?} reason={}",
+                        id,
+                        plan.request.package_name,
+                        plan.request.pid,
+                        plan.request.operation,
+                        snapshot.last_action.as_str()
+                    );
+                }
             }
             log::warn!(
                 "daemon reconcile skip inject {}",

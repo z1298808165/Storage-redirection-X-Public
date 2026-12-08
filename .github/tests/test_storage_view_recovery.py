@@ -12,6 +12,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class StorageViewRecoveryTest(unittest.TestCase):
+    def test_skip_superseded_does_not_fail_remount_request(self) -> None:
+        daemon = (ROOT / "src/daemon.rs").read_text(encoding="utf8")
+        start = daemon.index("if let Some(snapshot) = crate::daemon_mount::supervise_mount_request")
+        end = daemon.index("let operation = plan.request.operation;", start)
+        block = daemon[start:end]
+        self.assertIn("RecoveryAction::SkipSuperseded", block)
+        self.assertIn("failed = true", block)
+        guard = block.index("if snapshot.last_action !=")
+        failure = block.index("failed = true", guard)
+        self.assertLess(guard, failure)
+        self.assertIn("remount failure request=", block)
+
     def test_production_recovery_matrix(self) -> None:
         rustc = shutil.which("rustc")
         self.assertIsNotNone(rustc, "需要 rustc 执行恢复真值表")
