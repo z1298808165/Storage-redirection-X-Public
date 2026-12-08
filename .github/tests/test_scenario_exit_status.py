@@ -203,9 +203,13 @@ function Write-DeviceConfig([string]$Json, [string]$Path) {
         ($user.sandboxed_paths -join ',') -cne $ShellSandboxRel) { throw 'unexpected shell profile' }
 }
 function Start-Sleep {}
+function Invoke-AdbWithTimeout {
+    param($Arguments, $TimeoutSeconds)
+    [pscustomobject]@{ ExitCode = $script:MkdirExit; Output = ""; Timeout = $false }
+}
 function Invoke-Adb {
     param($Arguments)
-    $global:LASTEXITCODE = if ($Arguments[-1] -like '*exec mkdir*') { $script:MkdirExit } else { $script:CleanupExit }
+    $global:LASTEXITCODE = $script:CleanupExit
 }
 function Invoke-Su {
     param([string]$Command)

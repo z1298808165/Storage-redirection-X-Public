@@ -501,6 +501,32 @@ class ScenarioConsistencyTest(unittest.TestCase):
             self.assertIn(f"$lines.AddRange([string[]]@(${name} | Where-Object {{ $null -ne $_ }}))", body)
         self.assertIn('Join-Path $script:ArtifactDir "scenario-2-mediastore-hook-diag.txt"', body)
 
+    def test_powershell_clear_targets_batches_contiguous_commands(self) -> None:
+        # 真机每次 su 启动约 0.5-1 秒；Clear-Targets 原先 20+ 次调用把每场景
+        # fixtures 拖到 17-32 秒。连续命令合并为一次，但 Test-Su / LASTEXITCODE
+        # 边界必须显式冲刷，不能把检查提前到命令执行之前。
+        ps = section(self.powershell, "function Clear-Targets", "function Remove-TestTargetArtifacts")
+        self.assertGreaterEqual(ps.count("Add-ClearTargetsCommand "), 20)
+        self.assertEqual(1, ps.count("Invoke-ClearTargetsBatch | Out-Null"))
+        self.assertNotIn('Invoke-Su "', ps)
+        self.assertNotIn("Test-Su", ps)
+        for marker in (
+            "monitor_fixture_prepare_failed",
+            "映射夹具目录预置失败",
+            "own_dir_cleanup_failed",
+            "own_dir_cleanup_failed path=",
+            "cleanup_tolerated reason=own_dir_fuse",
+        ):
+            self.assertIn(marker, ps)
+        batch = ps.index("Invoke-ClearTargetsBatch | Out-Null")
+        self.assertIn(
+            'if ($LASTEXITCODE -ne 0) {\n        throw "clear_targets_failed',
+            ps[batch:],
+        )
+        self.assertLess(
+            batch,
+            ps.index("Fix-OwnPrivateFixturePermissions"),
+        )
     def test_private_fixture_is_prepared_after_nested_mapping_cleanup(self) -> None:
         # 场景 37 清理的父目录包含场景 34 的 data 子目录，顺序反转会产生 ENOENT。
         ps = section(self.powershell, "function Clear-Targets", "function Remove-TestTargetArtifacts")
@@ -560,8 +586,8 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertNotIn("mkdir -p '${OWN_PRIVATE_DATA_ROOT}' '${OWN_PRIVATE_MEDIA_ROOT}' '${OWN_PRIVATE_OBB_ROOT}' 2>/dev/null", bash)
         self.assertIn("自有目录可见路径预置失败", bash)
         ps = section(self.powershell, "function Clear-Targets", "function Remove-TestTargetArtifacts")
-        self.assertIn("Test-Su \"mkdir -p '$OwnPrivateDataRoot'", ps)
-        self.assertNotIn("mkdir -p '$OwnPrivateDataRoot' '$OwnPrivateMediaRoot' '$OwnPrivateObbRoot' 2>/dev/null", ps)
+        self.assertIn("Add-ClearTargetsCommand \"mkdir -p '$OwnPrivateDataRoot'", ps)
+        self.assertIn("cleanup_tolerated reason=own_dir_fuse", ps)
         self.assertIn("自有目录可见路径预置失败", ps)
 
     def test_own_private_fixture_ownership_normalized(self) -> None:
@@ -822,7 +848,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
             self.powershell,
         )
         self.assertIn(
-            'Invoke-Adb @("shell", "sleep $delay; exec mkdir',
+            'Invoke-AdbWithTimeout -Arguments @("shell", "sleep $delay; exec mkdir',
             self.powershell,
         )
         self.assertNotIn(
@@ -2141,6 +2167,43 @@ class ScenarioConsistencyTest(unittest.TestCase):
             self.assertNotIn("test-flow-android17", required)
             self.assertNotIn("needs.test-flow-android17.result", required)
 
+    def test_local_powershell_defaults_to_ci_fresh_app_policy(self) -> None:
+        powershell = read(".github/tests/run-storage-redirect-scenarios.ps1")
+        policy = section(
+            powershell,
+            "function Resolve-LocalFreshAppPolicy {",
+            "function Test-FreshAppEnabled",
+        )
+        self.assertIn('$script:DefaultFreshAppScenarios = @("1", "2", "29", "32", "33")', powershell)
+        self.assertIn('if ($Sdk -ge 37) {', policy)
+        self.assertIn('$script:FreshAppPerCase = $true', policy)
+        self.assertIn('$script:FreshAppPerCase = $false', policy)
+        self.assertIn('Test-Path Env:SRT_FRESH_APP_PER_CASE', policy)
+        self.assertIn('Test-Path Env:SRT_FRESH_APP_SCENARIOS', policy)
+        self.assertIn('local_fresh_app_policy', policy)
+
+        entry = powershell[powershell.index('$script:ExitCode = 0'):]
+        self.assertLess(
+            entry.index('Resolve-LocalFreshAppPolicy'),
+            entry.index('Enter-DeviceRunLock'),
+        )
+
+        jobs = load_workflow(".github/workflows/ci.yml")
+        matrix = jobs["test-flow"]["strategy"]["matrix"]["android"]
+        for version in (15, 16):
+            entry = next(item for item in matrix if item.get("version") == version)
+            self.assertEqual(0, entry["fresh_app_per_case"])
+        android37 = next(
+            item
+            for item in matrix
+            if item.get("version") == 17 and item.get("api_level") == "37.0"
+        )
+        self.assertEqual(1, android37["fresh_app_per_case"])
+        self.assertEqual("1,2,29,32,33", android37["fresh_app_scenarios"])
+
+        docs = read("docs/device-testing.md")
+        self.assertIn("Android 35/36 默认复用应用进程", docs)
+        self.assertIn("Android 37 默认只对 1,2,29,32,33 逐用例冷启动", docs)
     def test_android17_flow_is_integrated_without_diagnostic_artifact_upload(self) -> None:
         self.assert_android17_flow(".github/workflows/ci.yml", "Download test-flow runtime")
 
@@ -3618,8 +3681,11 @@ print_storage_state() { :; }
         self.assertIn("-type f -printf", check)
         self.assertIn("|| exit 1", check)
         self.assertNotIn("-maxdepth 2", check)
-        self.assertIn("set -- scan $VISIBLE_DOWNLOAD_FIXTURE_PATHS; $PUBLIC_FIXTURE_CHECK", helper)
-        self.assertIn("set -- scan $BACKEND_DOWNLOAD_FIXTURE_PATHS; $PUBLIC_FIXTURE_CHECK", helper)
+        self.assertIn(
+            "set -- scan $VISIBLE_DOWNLOAD_FIXTURE_PATHS $BACKEND_DOWNLOAD_FIXTURE_PATHS; "
+            "$PUBLIC_FIXTURE_CHECK",
+            helper,
+        )
         self.assertIn("fixture_scan_failed", helper)
         self.assertIn("fixture_residue label=", helper)
         runner = section(self.bash, "run_scenario() {", "\n# 与 PowerShell 共用设备端锁")
@@ -3634,8 +3700,11 @@ print_storage_state() { :; }
         ps = section(self.powershell, "function Assert-FixtureRootsEmpty", "function Clear-Targets")
         self.assertIn("fixture_residue label=", ps)
         # 与 SH 同口径：带输出字段的 find，且失败必须传播。
-        self.assertIn("set -- scan $($script:DownloadFixturePaths[$RealRoot]); $script:PublicFixtureCheck", ps)
-        self.assertIn("set -- scan $($script:DownloadFixturePaths[$BackendRoot]); $script:PublicFixtureCheck", ps)
+        self.assertIn(
+            "set -- scan $($script:DownloadFixturePaths[$RealRoot]) "
+            "$($script:DownloadFixturePaths[$BackendRoot]); $script:PublicFixtureCheck",
+            ps,
+        )
         self.assertIn("fixture_scan_failed", ps)
         ps_runner = section(self.powershell, "function Invoke-Scenario {", "\n    $scenarioOk = switch")
         self.assertIn('Assert-FixtureRootsEmpty "scenario-$Scenario"', ps_runner)
@@ -3945,6 +4014,9 @@ print_storage_state() { :; }
         shell_wait = section(script, "wait_download_provider_ready() {", "run_download_owner_attribution_scenario() {")
         ps_wait = section(powershell, "function Wait-DownloadProviderReady {", "# 两种运行器共用设备端原子目录锁")
         self.assertIn('adb_su_timeout 12 "content query --uri content://downloads/my_downloads', shell_wait)
+        for line in (shell_wait + ps_wait).splitlines():
+            if not line.lstrip().startswith("#"):
+                self.assertNotIn("--where _id=-1", line)
         self.assertIn('"$attempt" -le 6', shell_wait)
         self.assertIn('Invoke-AdbWithTimeout', ps_wait)
         self.assertIn('content query --uri content://downloads/my_downloads', ps_wait)
@@ -3962,11 +4034,11 @@ print_storage_state() { :; }
         helper = section(script, "wait_download_provider_ready() {", "run_download_owner_attribution_scenario() {")
         driver = '''sleep() { :; }
 adb_su_timeout() {
-    if [ "$1" != 12 ] || [[ "$2" != *"--where _id=-1" ]]; then return 2; fi
+    if [ "$1" != 12 ] || [[ "$2" != *"--projection _id"* ]]; then return 2; fi
     case "$MODE" in
-        good) echo 'No result found.' ;;
+        good) echo 'Row: 0 _id=1' ;;
         bad) echo 'Error while accessing provider:downloads' >&2 ;;
-        recover) if [ -e "$MARKER" ]; then echo 'No result found.'; else touch "$MARKER"; return 124; fi ;;
+        recover) if [ -e "$MARKER" ]; then echo 'Row: 0 _id=1'; else touch "$MARKER"; return 124; fi ;;
     esac
 }
 '''

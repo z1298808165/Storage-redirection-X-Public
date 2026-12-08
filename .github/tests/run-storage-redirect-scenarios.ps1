@@ -222,12 +222,12 @@ $script:DeviceExecutionStateBackupReady = $false
 # 最近一次被确认（日志 + mountinfo 双重校验）的应用 PID。与 .sh 的 LAST_MOUNT_CONFIRMED_PID 对应：
 # 同一个 PID 且挂载点仍在时无需重新等待，只在 PID 变化或挂载点消失时重新确认。
 $script:LastMountConfirmedPid = ""
-$script:FreshAppPerCase = -not ($env:SRT_FRESH_APP_PER_CASE -match '^(0|false|FALSE|no|NO)$')
-if ($FreshAppPerCase) { $script:FreshAppPerCase = $true }
-# 与 .sh 的 SRT_FRESH_APP_SCENARIOS 对应：非空时按场景收窄逐用例冷启动，
-# 只有列出的场景保持冷启动，其余复用应用进程；空值保持原语义。
-$script:FreshAppScenarios = if ([string]::IsNullOrWhiteSpace($env:SRT_FRESH_APP_SCENARIOS)) { @() }
-    else { ($env:SRT_FRESH_APP_SCENARIOS -replace '\s', '') -split ',' | Where-Object { $_ } }
+# 本地默认跟随 CI 矩阵：Android 35/36 复用应用进程；Android 37 只对
+# 配置切换与生命周期场景逐用例冷启动。显式环境变量或 -FreshAppPerCase
+# 仍可覆盖，供需要“全量逐用例冷启动”的终验使用。
+$script:DefaultFreshAppScenarios = @("1", "2", "29", "32", "33")
+$script:FreshAppPerCase = $false
+$script:FreshAppScenarios = @()
 $script:ResultPollMilliseconds = if ($env:SRT_RESULT_POLL_MS -match '^\d+$') { [Math]::Max(50, [int]$env:SRT_RESULT_POLL_MS) } else { 150 }
 $script:AppLaunchSettleMilliseconds = if ($env:SRT_APP_LAUNCH_SETTLE_MS -match '^\d+$') { [Math]::Max(0, [int]$env:SRT_APP_LAUNCH_SETTLE_MS) } else { 800 }
 # 默认 0 = 不等日志确认（与 .sh 默认 15000ms 不同，这里是有意保留的既有行为：
@@ -467,11 +467,17 @@ function Set-DownloadTestNetwork {
 }
 
 function Wait-DownloadProviderReady {
+    # Android 16 HyperOS 的 DownloadProvider 不接受 `--where _id=-1`，会返回
+    # `IllegalArgumentException: illegal character: -`；本函数只是探测 Provider
+    # 能否返回合法 cursor，不依赖空结果。无 where 查询返回 Row 或 No result found
+    # 都算就绪，但任何 provider error / 非 cursor 文本都算未就绪。
     for ($attempt = 1; $attempt -le 6; $attempt++) {
         $probe = Invoke-AdbWithTimeout -Arguments @(
-            "shell", "$script:SuCommand 'content query --uri content://downloads/my_downloads --projection _id --where _id=-1'"
+            "shell", "$script:SuCommand 'content query --uri content://downloads/my_downloads --projection _id'"
         ) -TimeoutSeconds 12
-        if ($probe.ExitCode -eq 0 -and $probe.Output.Trim() -ceq 'No result found.') {
+        $probeLines = @($probe.Output -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+        $validCursor = $probeLines.Count -gt 0 -and @($probeLines | Where-Object { $_ -notmatch '^No result found\.$' -and $_ -notmatch '^Row: \d+ _id=\d+$' }).Count -eq 0
+        if ($probe.ExitCode -eq 0 -and $validCursor) {
             Write-Host "download_provider_ready attempt=$attempt"
             return $true
         }
@@ -481,7 +487,6 @@ function Wait-DownloadProviderReady {
     Write-Host "下载提供器在 84 秒内未能响应 content query"
     return $false
 }
-
 # 两种运行器共用设备端原子目录锁；先持锁再备份，清理完成后才释放。
 # 中断后遗留锁宁可阻止新测试，也不自动抢占仍在清理的会话。
 $script:DeviceRunLockPath = "/data/local/tmp/srx-test-flow.lock"
@@ -1222,6 +1227,55 @@ function Invoke-ServiceCase {
     [pscustomobject]@{ Ok = $false; Text = "timeout"; Path = "" }
 }
 
+function Resolve-LocalFreshAppPolicy {
+    # 让本机全量默认使用与 CI 单版本矩阵相同的冷启动粒度：
+    #   - Android 35/36：全程复用应用进程，避免为 181 个服务用例重复冷启动；
+    #   - Android 37：仅 1,2,29,32,33 保持逐用例冷启动，兼顾配置切换与生命周期覆盖。
+    # 显式环境变量和 -FreshAppPerCase 的优先级高于本地默认值，CI 与 .sh 不受影响。
+    param(
+        [int]$Sdk,
+        [bool]$ForceFreshAppPerCase = $false
+    )
+
+    $freshEnvProvided = Test-Path Env:SRT_FRESH_APP_PER_CASE
+    $scenarioEnvProvided = Test-Path Env:SRT_FRESH_APP_SCENARIOS
+    $policySource = "ci-parity"
+
+    if ($ForceFreshAppPerCase) {
+        $script:FreshAppPerCase = $true
+        $policySource = "parameter"
+    } elseif ($freshEnvProvided) {
+        $script:FreshAppPerCase = -not ($env:SRT_FRESH_APP_PER_CASE -match '^(0|false|FALSE|no|NO)$')
+        $policySource = "environment"
+    } elseif ($Sdk -ge 37) {
+        $script:FreshAppPerCase = $true
+    } else {
+        $script:FreshAppPerCase = $false
+    }
+
+    if ($scenarioEnvProvided) {
+        $script:FreshAppScenarios = if ([string]::IsNullOrWhiteSpace($env:SRT_FRESH_APP_SCENARIOS)) {
+            @()
+        } else {
+            ($env:SRT_FRESH_APP_SCENARIOS -replace '\s', '') -split ',' | Where-Object { $_ }
+        }
+    } elseif ($policySource -eq "ci-parity" -and $Sdk -ge 37) {
+        $script:FreshAppScenarios = @($script:DefaultFreshAppScenarios)
+    } else {
+        $script:FreshAppScenarios = @()
+    }
+
+    $perCaseText = if ($script:FreshAppPerCase) { "true" } else { "false" }
+    $scenarioText = if ($script:FreshAppScenarios.Count -eq 0 -and $script:FreshAppPerCase) {
+        "all"
+    } elseif ($script:FreshAppScenarios.Count -eq 0) {
+        "none"
+    } else {
+        $script:FreshAppScenarios -join ','
+    }
+    Write-Host "local_fresh_app_policy sdk=$Sdk per_case=$perCaseText scenarios=$scenarioText source=$policySource"
+}
+
 function Test-FreshAppEnabled {
     # 与 .sh 的 fresh_app_enabled_for_label 对应：SRT_FRESH_APP_SCENARIOS 非空时
     # 只有列出的场景保持逐用例冷启动。
@@ -1647,12 +1701,12 @@ function Initialize-PublicFixturePaths {
 function Fix-SharedFixturePermissions {
     # 公共夹具由 root shell 创建；应用的 emulated-storage 视图要求这些条目归 media_rw。
     # 首次 lookup 前统一属主和权限，否则应用侧会把夹具看成 ENOENT。
-    $command = "for root in $($script:PublicFixturePaths[$BackendRoot]); do [ -e `"`$root`" ] || continue; chown -R 1023:1023 `"`$root`" 2>/dev/null || true; find `"`$root`" -type d -exec chmod 2771 {} + 2>/dev/null || true; find `"`$root`" -type f -exec chmod 0664 {} + 2>/dev/null || true; done"
+    $roots = $script:PublicFixturePaths[$BackendRoot]
+    $visiblePaths = $script:PublicFixturePaths[$RealRoot]
+    $command = "roots=`"`"; for root in __ROOTS__; do [ -e `"`$root`" ] || continue; roots=`"`$roots `$root`"; done; [ -z `"`$roots`" ] || { chown -R 1023:1023 `$roots 2>/dev/null || true; find `$roots -type d -exec chmod 2771 {} + 2>/dev/null || true; find `$roots -type f -exec chmod 0664 {} + 2>/dev/null || true; }; for path in __VISIBLE__; do ls -ld `"`$path`" >/dev/null 2>&1 || true; done"
+    $command = $command.Replace('__ROOTS__', $roots).Replace('__VISIBLE__', $visiblePaths)
     Invoke-Su $command | Out-Null
-    # 后端清理绕过应用 FUSE 视图；触碰各可见别名，让后续应用 lookup 重新解析重建目录。
-    Invoke-Su "for path in $($script:PublicFixturePaths[$RealRoot]); do ls -ld `"`$path`" >/dev/null 2>&1 || true; done" | Out-Null
 }
-
 function Assert-FixtureRootsEmpty {
     # 场景前置断言：夹具根下不得残留任何文件。
     #
@@ -1661,8 +1715,8 @@ function Assert-FixtureRootsEmpty {
     # 跨场景传播，最终在离现场很远的断言上爆掉。Clear-Targets 只建目录、不预置文件，所以
     # 「未自行预置夹具的场景，清理后夹具根下必须没有文件」成立，不成立就当场停下。
     param([string]$Label)
-    # 仅检查本轮开始时确认不存在的 Download 夹具。
-    $command = "set -- scan $($script:DownloadFixturePaths[$RealRoot]); $script:PublicFixtureCheck"
+    # 可见层/后端层在同一设备 shell 中完成；输出行只可能是残留项或错误。
+    $command = "set -- scan $($script:DownloadFixturePaths[$RealRoot]) $($script:DownloadFixturePaths[$BackendRoot]); $script:PublicFixtureCheck"
     $lines = @(Invoke-Su $command)
     if ($LASTEXITCODE -ne 0) {
         Write-Host "fixture_scan_failed label=$Label"
@@ -1674,82 +1728,75 @@ function Assert-FixtureRootsEmpty {
         $residue | ForEach-Object { Write-Host "  residue: $_" }
         return $false
     }
-    # 后端层同样断言：视图与后端必须同时干净。只清视图那一份时，后续场景会从后端读到
-    # 前序场景的残留（与 Clear-Targets 的双层删除口径一致）。
-    $backendCommand = "set -- scan $($script:DownloadFixturePaths[$BackendRoot]); $script:PublicFixtureCheck"
-    $backendLines = @(Invoke-Su $backendCommand)
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "fixture_scan_failed label=$Label layer=backend"
-        return $false
-    }
-    $backendResidue = @($backendLines | Where-Object { $_ -and $_.Trim() })
-    if ($backendResidue.Count -gt 0) {
-        Write-Host "fixture_residue label=$Label layer=backend"
-        $backendResidue | ForEach-Object { Write-Host "  residue: $_" }
-        return $false
-    }
     return $true
 }
+function Add-ClearTargetsCommand {
+    param([string]$Command)
+    $script:ClearTargetsCommands.Add($Command) | Out-Null
+}
 
+function Invoke-ClearTargetsBatch {
+    $command = $script:ClearTargetsCommands -join "`n"
+    $script:ClearTargetsCommands.Clear()
+    if ($env:SRT_CLEAR_TARGETS_DEBUG -eq '1') {
+        [IO.File]::WriteAllText((Join-Path $script:ArtifactDir 'clear-targets-batch.sh'), $command + "`n", [Text.UTF8Encoding]::new($false))
+    }
+    Invoke-Su $command
+}
 function Clear-Targets {
-    Invoke-Su "for name in Sandbox Allowed Request RequestSibling Mapped; do rm -rf '$BackendRoot/Download/SrtMutation'`$name '$BackendPrivateRoot/Download/SrtMutation'`$name; done" | Out-Null
+    $script:ClearTargetsCommands = [System.Collections.Generic.List[string]]::new()
+    Add-ClearTargetsCommand "for name in Sandbox Allowed Request RequestSibling Mapped; do rm -rf '$BackendRoot/Download/SrtMutation'`$name '$BackendPrivateRoot/Download/SrtMutation'`$name; done" | Out-Null
     # 先经系统 FUSE 删除共享探针，通知其失效前序场景的 inode 缓存；
     # 仅删除 /data/media 后端会让 lookup 仍命中旧文件，而随后 open 返回 ENOENT。
-    Invoke-Su "rm -f '$RealRoot/Download/SrtProbe/$TestFile' '$RealRoot/Download/Test/$TestFile' || echo 'cleanup_tolerated reason=probe_fuse_edom note=单文件删除被模块 FUSE 以 EDOM 拒绝，改由下面的目录级删除覆盖' >&2" | Out-Null
+    Add-ClearTargetsCommand "rm -f '$RealRoot/Download/SrtProbe/$TestFile' '$RealRoot/Download/Test/$TestFile' || echo 'cleanup_tolerated reason=probe_fuse_edom note=单文件删除被模块 FUSE 以 EDOM 拒绝，改由下面的目录级删除覆盖' >&2" | Out-Null
     # 只删探针文件不够：模块对重定向目录的 unlink 返回 EDOM（Math result not representable），
     # 该次删除不生效。必须同时删到目录本身，目录级 rm -rf 才会让模块丢弃该目录项，
     # 后续 lookup 不再命中残留（Android 17 场景 20 的 file_unexpected 即残留所致）。
     #
     # 可见层先失效，再清理物理层，以保留跨场景的缓存失效验证。
-    Invoke-Su "for d in $($script:DownloadFixturePaths[$RealRoot]); do [ -d `"`$d`" ] && rm -rf `"`$d`"; done 2>/dev/null || true" | Out-Null
-    Invoke-Su "rm -rf '$RealRoot/Download/SrtProbe' '$RealRoot/Download/SrtOther' '$RealRoot/Download/SrtOtherMapped' '$RealRoot/Download/SrtMapOnlyMapped' '$RealRoot/Download/SrtReadOnly' '$RealRoot/Download/SrtMapRO' '$RealRoot/Download/SrtAllow' '$RealRoot/Pictures/SrtLocked' '$RealRoot/Pictures/SrtReadOnlyMedia' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "for d in $($script:DownloadFixturePaths[$RealRoot]); do [ -d `"`$d`" ] && rm -rf `"`$d`"; done 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$RealRoot/Download/SrtProbe' '$RealRoot/Download/SrtOther' '$RealRoot/Download/SrtOtherMapped' '$RealRoot/Download/SrtMapOnlyMapped' '$RealRoot/Download/SrtReadOnly' '$RealRoot/Download/SrtMapRO' '$RealRoot/Download/SrtAllow' '$RealRoot/Pictures/SrtLocked' '$RealRoot/Pictures/SrtReadOnlyMedia' 2>/dev/null || true" | Out-Null
 
-    Invoke-Su "rm -rf '$BackendRuleSandboxRoot' '$PrivateRuleSandboxRoot' '$BackendRuleSiblingRoot' '$PrivateRuleSiblingRoot'" | Out-Null
-    Invoke-Su "for d in $($script:PublicFixturePaths[$BackendRoot]); do [ -d `"`$d`" ] && rm -rf `"`$d`"; done 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendRuleSandboxRoot' '$PrivateRuleSandboxRoot' '$BackendRuleSiblingRoot' '$PrivateRuleSiblingRoot'" | Out-Null
+    Add-ClearTargetsCommand "for d in $($script:PublicFixturePaths[$BackendRoot]); do [ -d `"`$d`" ] && rm -rf `"`$d`"; done 2>/dev/null || true" | Out-Null
     # 仅映射模式属主漂移夹具（场景 6）：后端自有目录下的独立夹具，按精确路径清理。
-    Invoke-Su "rm -rf '$BackendRoot/Android/data/$AppId/files/SrtDrift' 2>/dev/null || true" | Out-Null
-    Invoke-Su "rm -rf '$BackendRoot/Documents/SrtMediaRoutingProbe' '$BackendPrivateRoot/Documents/SrtMediaRoutingProbe' '$BackendPrivateRoot/Documents/SrtMediaExistingProbe'" | Out-Null
-    Invoke-Su "rm -rf '$BackendRoot/Download/SrtProbe' '$BackendRoot/Download/SrtOther' '$BackendRoot/Download/SrtOtherMapped' '$BackendRoot/Download/SrtMapOnlyMapped' '$BackendRoot/Download/SrtReadOnly' '$BackendRoot/Download/SrtMapRO' '$BackendRoot/Download/SrtAllow' '$BackendRoot/Download/SrtLegacy' '$BackendRoot/Download/SrtQMark' '$BackendRoot/Download/SrtLongest' '$BackendRoot/Download/SrtLongestBase' '$BackendRoot/Download/SrtLongestDeep' '$BackendRoot/Download/SrtPriority' '$BackendRoot/Download/SrtPriorityMapped' '$BackendRoot/Pictures/SrtLocked' '$BackendPrivateRoot/Download/SrtProbe' '$BackendPrivateRoot/Download/SrtOther' '$BackendPrivateRoot/Download/SrtOtherMapped' '$BackendPrivateRoot/Download/SrtMapOnlyMapped' '$BackendPrivateRoot/Download/SrtReadOnly' '$BackendPrivateRoot/Download/SrtMapRO' '$BackendPrivateRoot/Download/SrtAllow' '$BackendPrivateRoot/Download/SrtLegacy' '$BackendPrivateRoot/Download/SrtQMark' '$BackendPrivateRoot/Download/SrtLongest' '$BackendPrivateRoot/Download/SrtLongestBase' '$BackendPrivateRoot/Download/SrtLongestDeep' '$BackendPrivateRoot/Download/SrtPriority' '$BackendPrivateRoot/Download/SrtPriorityMapped' '$BackendPrivateRoot/Pictures/SrtLocked'; rm -f '$BackendRoot/Download/$AllowPartFile' '$BackendPrivateRoot/Download/$AllowPartFile' '$BackendRoot/Download/$QMarkSingleFile' '$BackendPrivateRoot/Download/$QMarkSingleFile' '$BackendRoot/Download/$QMarkDoubleFile' '$BackendPrivateRoot/Download/$QMarkDoubleFile' '$BackendRoot/Download/Test/$TestFile' '$BackendPrivateRoot/Download/Test/$TestFile' '$BackendRoot/Download/Test/$HotBeforeFile' '$BackendRoot/Download/Test/$HotAfterFile' '$BackendPrivateRoot/Download/Test/$HotBeforeFile' '$BackendPrivateRoot/Download/Test/$HotAfterFile' '$BackendRoot/.xldownload/$TestFile' '$BackendRoot/.xlDownload/$TestFile' '$BackendPrivateRoot/.xldownload/$TestFile' '$BackendPrivateRoot/.xlDownload/$TestFile'" | Out-Null
-    Invoke-Su "mkdir -p '$BackendRoot/Download/SrtProbe' '$BackendRoot/Download/Test' '$BackendRoot/Download/SrtMapOnlyMapped' '$BackendRoot/Download/SrtReadOnly' '$BackendRoot/Download/SrtMapRO' '$BackendRoot/Download/SrtAllow/tmp' '$BackendRoot/Download/SrtLegacy/tmp' '$BackendRoot/Download/SrtQMark/Keep1' '$BackendRoot/Download/SrtQMark/Keep12' '$BackendRoot/Download/SrtLongest/Deep' '$BackendRoot/Download/SrtLongestBase' '$BackendRoot/Download/SrtLongestDeep' '$BackendRoot/Download/SrtPriority' '$BackendRoot/Download/SrtPriorityMapped' '$BackendRoot/Pictures/SrtLocked' '$BackendRoot/.xldownload' '$BackendRoot/.xlDownload' '$BackendPrivateRoot/Download/SrtProbe' '$BackendPrivateRoot/Download/Test' '$BackendPrivateRoot/Download/SrtMapOnlyMapped' '$BackendPrivateRoot/Download/SrtReadOnly' '$BackendPrivateRoot/Download/SrtMapRO' '$BackendPrivateRoot/Download/SrtAllow/tmp' '$BackendPrivateRoot/Download/SrtLegacy/tmp' '$BackendPrivateRoot/Download/SrtQMark/Keep1' '$BackendPrivateRoot/Download/SrtQMark/Keep12' '$BackendPrivateRoot/Download/SrtLongest/Deep' '$BackendPrivateRoot/Download/SrtLongestBase' '$BackendPrivateRoot/Download/SrtLongestDeep' '$BackendPrivateRoot/Download/SrtPriority' '$BackendPrivateRoot/Download/SrtPriorityMapped' '$BackendPrivateRoot/Pictures/SrtLocked' '$BackendPrivateRoot/.xldownload' '$BackendPrivateRoot/.xlDownload'; chmod -R 777 '$BackendRoot/Download/SrtProbe' '$BackendRoot/Download/Test' '$BackendRoot/Download/SrtMapOnlyMapped' '$BackendRoot/Download/SrtReadOnly' '$BackendRoot/Download/SrtMapRO' '$BackendRoot/Download/SrtAllow' '$BackendRoot/Download/SrtLegacy' '$BackendRoot/Download/SrtQMark' '$BackendRoot/Download/SrtLongest' '$BackendRoot/Download/SrtLongestBase' '$BackendRoot/Download/SrtLongestDeep' '$BackendRoot/Download/SrtPriority' '$BackendRoot/Download/SrtPriorityMapped' '$BackendRoot/Pictures/SrtLocked' '$BackendPrivateRoot/Download/SrtProbe' '$BackendPrivateRoot/Download/Test' '$BackendPrivateRoot/Download/SrtMapOnlyMapped' '$BackendPrivateRoot/Download/SrtReadOnly' '$BackendPrivateRoot/Download/SrtMapRO' '$BackendPrivateRoot/Download/SrtAllow' '$BackendPrivateRoot/Download/SrtLegacy' '$BackendPrivateRoot/Download/SrtQMark' '$BackendPrivateRoot/Download/SrtLongest' '$BackendPrivateRoot/Download/SrtLongestBase' '$BackendPrivateRoot/Download/SrtLongestDeep' '$BackendPrivateRoot/Download/SrtPriority' '$BackendPrivateRoot/Download/SrtPriorityMapped' '$BackendPrivateRoot/Pictures/SrtLocked' 2>/dev/null || true; chmod 777 '$BackendRoot/.xldownload' '$BackendRoot/.xlDownload' '$BackendPrivateRoot/.xldownload' '$BackendPrivateRoot/.xlDownload' 2>/dev/null || true" | Out-Null
-    Invoke-Su "rm -f '$BackendRoot/Download/$QMarkFileSingleFile' '$BackendPrivateRoot/Download/$QMarkFileSingleFile'" | Out-Null
-    Invoke-Su "rm -rf '$BackendRoot/Download/SrtFusePlain' '$BackendRoot/Download/SrtFuseExclude' '$BackendRoot/Download/SrtFuseMapParent' '$BackendRoot/Download/SrtFuseMapRW' '$BackendRoot/Download/SrtFuseMapRO' '$BackendRoot/Download/SrtFuseMulti' '$BackendRoot/DCIM/SrtFuseQQ' '$BackendPrivateRoot/Download/SrtFusePlain' '$BackendPrivateRoot/Download/SrtFuseExclude' '$BackendPrivateRoot/Download/SrtFuseMapParent' '$BackendPrivateRoot/Download/SrtFuseMapRW' '$BackendPrivateRoot/Download/SrtFuseMapRO' '$BackendPrivateRoot/Download/SrtFuseMulti' '$BackendPrivateRoot/DCIM/SrtFuseQQ'; mkdir -p '$BackendRoot/Download/SrtFusePlain' '$BackendRoot/Download/SrtFuseExclude/Locked' '$BackendRoot/Download/SrtFuseExclude/Writable' '$BackendRoot/Download/SrtFuseMapParent/WritableTarget' '$BackendRoot/Download/SrtFuseMapParent/LockedTarget' '$BackendRoot/Download/SrtFuseMapRW' '$BackendRoot/Download/SrtFuseMapRO' '$BackendRoot/Download/SrtFuseMulti/QQ' '$BackendRoot/Download/SrtFuseMulti/WeChat' '$BackendRoot/Download/SrtFuseMulti/Locked' '$BackendRoot/Download/SrtFuseMulti/Other' '$FuseDcimAllowedRoot' '$FuseDcimOtherRoot' '$BackendPrivateRoot/Download/SrtFusePlain' '$BackendPrivateRoot/Download/SrtFuseExclude/Locked' '$BackendPrivateRoot/Download/SrtFuseExclude/Writable' '$BackendPrivateRoot/Download/SrtFuseMapParent/WritableTarget' '$BackendPrivateRoot/Download/SrtFuseMapParent/LockedTarget' '$BackendPrivateRoot/Download/SrtFuseMapRW' '$BackendPrivateRoot/Download/SrtFuseMapRO' '$BackendPrivateRoot/Download/SrtFuseMulti/QQ' '$BackendPrivateRoot/Download/SrtFuseMulti/WeChat' '$BackendPrivateRoot/Download/SrtFuseMulti/Locked' '$BackendPrivateRoot/Download/SrtFuseMulti/Other' '$PrivateFuseDcimAllowedRoot' '$PrivateFuseDcimOtherRoot'; chmod -R 777 '$BackendRoot/Download/SrtFusePlain' '$BackendRoot/Download/SrtFuseExclude' '$BackendRoot/Download/SrtFuseMapParent' '$BackendRoot/Download/SrtFuseMapRW' '$BackendRoot/Download/SrtFuseMapRO' '$BackendRoot/Download/SrtFuseMulti' '$BackendRoot/DCIM/SrtFuseQQ' '$BackendPrivateRoot/Download/SrtFusePlain' '$BackendPrivateRoot/Download/SrtFuseExclude' '$BackendPrivateRoot/Download/SrtFuseMapParent' '$BackendPrivateRoot/Download/SrtFuseMapRW' '$BackendPrivateRoot/Download/SrtFuseMapRO' '$BackendPrivateRoot/Download/SrtFuseMulti' '$BackendPrivateRoot/DCIM/SrtFuseQQ' 2>/dev/null || true" | Out-Null
-    Invoke-Su "rm -rf '$BackendRoot/Download/SrtFuseQa' '$BackendRoot/Download/SrtFuseQab' '$BackendRoot/Download/SrtFuseQb' '$BackendRoot/Download/SrtFuseMediaAlpha' '$BackendPrivateRoot/Download/SrtFuseQa' '$BackendPrivateRoot/Download/SrtFuseQab' '$BackendPrivateRoot/Download/SrtFuseQb' '$BackendPrivateRoot/Download/SrtFuseMediaAlpha'; mkdir -p '$BackendRoot/Download/SrtFuseQa/Media' '$BackendRoot/Download/SrtFuseQab/Media' '$BackendRoot/Download/SrtFuseQb/Media' '$BackendRoot/Download/SrtFuseMediaAlpha/Drop' '$BackendRoot/Download/SrtFuseMediaAlpha/Other' '$BackendPrivateRoot/Download/SrtFuseQa/Media' '$BackendPrivateRoot/Download/SrtFuseQab/Media' '$BackendPrivateRoot/Download/SrtFuseQb/Media' '$BackendPrivateRoot/Download/SrtFuseMediaAlpha/Drop' '$BackendPrivateRoot/Download/SrtFuseMediaAlpha/Other'; chmod -R 777 '$BackendRoot/Download/SrtFuseQa' '$BackendRoot/Download/SrtFuseQab' '$BackendRoot/Download/SrtFuseQb' '$BackendRoot/Download/SrtFuseMediaAlpha' '$BackendPrivateRoot/Download/SrtFuseQa' '$BackendPrivateRoot/Download/SrtFuseQab' '$BackendPrivateRoot/Download/SrtFuseQb' '$BackendPrivateRoot/Download/SrtFuseMediaAlpha' 2>/dev/null || true" | Out-Null
-    Invoke-Su "rm -rf '$BackendRoot/Download/SrtMountNsAllow' '$BackendRoot/Download/SrtMountNsReadOnly' '$BackendRoot/Download/SrtMountNsMapParent' '$BackendRoot/Download/SrtMountNsMapRW' '$BackendRoot/Download/SrtMountNsMapRO' '$BackendPrivateRoot/Download/SrtMountNsAllow' '$BackendPrivateRoot/Download/SrtMountNsReadOnly' '$BackendPrivateRoot/Download/SrtMountNsMapParent' '$BackendPrivateRoot/Download/SrtMountNsMapRW' '$BackendPrivateRoot/Download/SrtMountNsMapRO'; mkdir -p '$BackendRoot/Download/SrtMountNsAllow' '$BackendRoot/Download/SrtMountNsReadOnly' '$BackendRoot/Download/SrtMountNsMapParent/WritableTarget' '$BackendRoot/Download/SrtMountNsMapParent/LockedTarget' '$BackendRoot/Download/SrtMountNsMapRW' '$BackendRoot/Download/SrtMountNsMapRO' '$BackendPrivateRoot/Download/SrtMountNsAllow' '$BackendPrivateRoot/Download/SrtMountNsReadOnly' '$BackendPrivateRoot/Download/SrtMountNsMapParent/WritableTarget' '$BackendPrivateRoot/Download/SrtMountNsMapParent/LockedTarget' '$BackendPrivateRoot/Download/SrtMountNsMapRW' '$BackendPrivateRoot/Download/SrtMountNsMapRO'; chmod -R 777 '$BackendRoot/Download/SrtMountNsAllow' '$BackendRoot/Download/SrtMountNsReadOnly' '$BackendRoot/Download/SrtMountNsMapParent' '$BackendRoot/Download/SrtMountNsMapRW' '$BackendRoot/Download/SrtMountNsMapRO' '$BackendPrivateRoot/Download/SrtMountNsAllow' '$BackendPrivateRoot/Download/SrtMountNsReadOnly' '$BackendPrivateRoot/Download/SrtMountNsMapParent' '$BackendPrivateRoot/Download/SrtMountNsMapRW' '$BackendPrivateRoot/Download/SrtMountNsMapRO' 2>/dev/null || true" | Out-Null
-    Invoke-Su "mkdir -p '$BackendRoot/Download/SrtMountNsAllow/TeamAlpha/Deep' '$BackendRoot/Download/SrtMountNsAllow/Qa/Deep' '$BackendPrivateRoot/Download/SrtMountNsAllow/TeamAlpha/Deep' '$BackendPrivateRoot/Download/SrtMountNsAllow/Qa/Deep'; chmod -R 777 '$BackendRoot/Download/SrtMountNsAllow' '$BackendPrivateRoot/Download/SrtMountNsAllow' 2>/dev/null || true" | Out-Null
-    Invoke-Su "rm -rf '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked' '$BackendRoot/Pictures/SrtRelativeData' '$BackendRoot/Pictures/Nnngram' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked' '$BackendPrivateRoot/Pictures/SrtRelativeData' '$BackendPrivateRoot/Pictures/Nnngram'; mkdir -p '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked/Writable' '$BackendRoot/Pictures/SrtRelativeData' '$BackendRoot/Pictures/Nnngram' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked/Writable' '$BackendPrivateRoot/Pictures/SrtRelativeData' '$BackendPrivateRoot/Pictures/Nnngram'; chmod -R 777 '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked' '$BackendRoot/Pictures/SrtRelativeData' '$BackendRoot/Pictures/Nnngram' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked' '$BackendPrivateRoot/Pictures/SrtRelativeData' '$BackendPrivateRoot/Pictures/Nnngram' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendRoot/Android/data/$AppId/files/SrtDrift' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendRoot/Documents/SrtMediaRoutingProbe' '$BackendPrivateRoot/Documents/SrtMediaRoutingProbe' '$BackendPrivateRoot/Documents/SrtMediaExistingProbe'" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendRoot/Download/SrtProbe' '$BackendRoot/Download/SrtOther' '$BackendRoot/Download/SrtOtherMapped' '$BackendRoot/Download/SrtMapOnlyMapped' '$BackendRoot/Download/SrtReadOnly' '$BackendRoot/Download/SrtMapRO' '$BackendRoot/Download/SrtAllow' '$BackendRoot/Download/SrtLegacy' '$BackendRoot/Download/SrtQMark' '$BackendRoot/Download/SrtLongest' '$BackendRoot/Download/SrtLongestBase' '$BackendRoot/Download/SrtLongestDeep' '$BackendRoot/Download/SrtPriority' '$BackendRoot/Download/SrtPriorityMapped' '$BackendRoot/Pictures/SrtLocked' '$BackendPrivateRoot/Download/SrtProbe' '$BackendPrivateRoot/Download/SrtOther' '$BackendPrivateRoot/Download/SrtOtherMapped' '$BackendPrivateRoot/Download/SrtMapOnlyMapped' '$BackendPrivateRoot/Download/SrtReadOnly' '$BackendPrivateRoot/Download/SrtMapRO' '$BackendPrivateRoot/Download/SrtAllow' '$BackendPrivateRoot/Download/SrtLegacy' '$BackendPrivateRoot/Download/SrtQMark' '$BackendPrivateRoot/Download/SrtLongest' '$BackendPrivateRoot/Download/SrtLongestBase' '$BackendPrivateRoot/Download/SrtLongestDeep' '$BackendPrivateRoot/Download/SrtPriority' '$BackendPrivateRoot/Download/SrtPriorityMapped' '$BackendPrivateRoot/Pictures/SrtLocked'; rm -f '$BackendRoot/Download/$AllowPartFile' '$BackendPrivateRoot/Download/$AllowPartFile' '$BackendRoot/Download/$QMarkSingleFile' '$BackendPrivateRoot/Download/$QMarkSingleFile' '$BackendRoot/Download/$QMarkDoubleFile' '$BackendPrivateRoot/Download/$QMarkDoubleFile' '$BackendRoot/Download/Test/$TestFile' '$BackendPrivateRoot/Download/Test/$TestFile' '$BackendRoot/Download/Test/$HotBeforeFile' '$BackendRoot/Download/Test/$HotAfterFile' '$BackendPrivateRoot/Download/Test/$HotBeforeFile' '$BackendPrivateRoot/Download/Test/$HotAfterFile' '$BackendRoot/.xldownload/$TestFile' '$BackendRoot/.xlDownload/$TestFile' '$BackendPrivateRoot/.xldownload/$TestFile' '$BackendPrivateRoot/.xlDownload/$TestFile'" | Out-Null
+    Add-ClearTargetsCommand "mkdir -p '$BackendRoot/Download/SrtProbe' '$BackendRoot/Download/Test' '$BackendRoot/Download/SrtMapOnlyMapped' '$BackendRoot/Download/SrtReadOnly' '$BackendRoot/Download/SrtMapRO' '$BackendRoot/Download/SrtAllow/tmp' '$BackendRoot/Download/SrtLegacy/tmp' '$BackendRoot/Download/SrtQMark/Keep1' '$BackendRoot/Download/SrtQMark/Keep12' '$BackendRoot/Download/SrtLongest/Deep' '$BackendRoot/Download/SrtLongestBase' '$BackendRoot/Download/SrtLongestDeep' '$BackendRoot/Download/SrtPriority' '$BackendRoot/Download/SrtPriorityMapped' '$BackendRoot/Pictures/SrtLocked' '$BackendRoot/.xldownload' '$BackendRoot/.xlDownload' '$BackendPrivateRoot/Download/SrtProbe' '$BackendPrivateRoot/Download/Test' '$BackendPrivateRoot/Download/SrtMapOnlyMapped' '$BackendPrivateRoot/Download/SrtReadOnly' '$BackendPrivateRoot/Download/SrtMapRO' '$BackendPrivateRoot/Download/SrtAllow/tmp' '$BackendPrivateRoot/Download/SrtLegacy/tmp' '$BackendPrivateRoot/Download/SrtQMark/Keep1' '$BackendPrivateRoot/Download/SrtQMark/Keep12' '$BackendPrivateRoot/Download/SrtLongest/Deep' '$BackendPrivateRoot/Download/SrtLongestBase' '$BackendPrivateRoot/Download/SrtLongestDeep' '$BackendPrivateRoot/Download/SrtPriority' '$BackendPrivateRoot/Download/SrtPriorityMapped' '$BackendPrivateRoot/Pictures/SrtLocked' '$BackendPrivateRoot/.xldownload' '$BackendPrivateRoot/.xlDownload'; chmod -R 777 '$BackendRoot/Download/SrtProbe' '$BackendRoot/Download/Test' '$BackendRoot/Download/SrtMapOnlyMapped' '$BackendRoot/Download/SrtReadOnly' '$BackendRoot/Download/SrtMapRO' '$BackendRoot/Download/SrtAllow' '$BackendRoot/Download/SrtLegacy' '$BackendRoot/Download/SrtQMark' '$BackendRoot/Download/SrtLongest' '$BackendRoot/Download/SrtLongestBase' '$BackendRoot/Download/SrtLongestDeep' '$BackendRoot/Download/SrtPriority' '$BackendRoot/Download/SrtPriorityMapped' '$BackendRoot/Pictures/SrtLocked' '$BackendPrivateRoot/Download/SrtProbe' '$BackendPrivateRoot/Download/Test' '$BackendPrivateRoot/Download/SrtMapOnlyMapped' '$BackendPrivateRoot/Download/SrtReadOnly' '$BackendPrivateRoot/Download/SrtMapRO' '$BackendPrivateRoot/Download/SrtAllow' '$BackendPrivateRoot/Download/SrtLegacy' '$BackendPrivateRoot/Download/SrtQMark' '$BackendPrivateRoot/Download/SrtLongest' '$BackendPrivateRoot/Download/SrtLongestBase' '$BackendPrivateRoot/Download/SrtLongestDeep' '$BackendPrivateRoot/Download/SrtPriority' '$BackendPrivateRoot/Download/SrtPriorityMapped' '$BackendPrivateRoot/Pictures/SrtLocked' 2>/dev/null || true; chmod 777 '$BackendRoot/.xldownload' '$BackendRoot/.xlDownload' '$BackendPrivateRoot/.xldownload' '$BackendPrivateRoot/.xlDownload' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "rm -f '$BackendRoot/Download/$QMarkFileSingleFile' '$BackendPrivateRoot/Download/$QMarkFileSingleFile'" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendRoot/Download/SrtFusePlain' '$BackendRoot/Download/SrtFuseExclude' '$BackendRoot/Download/SrtFuseMapParent' '$BackendRoot/Download/SrtFuseMapRW' '$BackendRoot/Download/SrtFuseMapRO' '$BackendRoot/Download/SrtFuseMulti' '$BackendRoot/DCIM/SrtFuseQQ' '$BackendPrivateRoot/Download/SrtFusePlain' '$BackendPrivateRoot/Download/SrtFuseExclude' '$BackendPrivateRoot/Download/SrtFuseMapParent' '$BackendPrivateRoot/Download/SrtFuseMapRW' '$BackendPrivateRoot/Download/SrtFuseMapRO' '$BackendPrivateRoot/Download/SrtFuseMulti' '$BackendPrivateRoot/DCIM/SrtFuseQQ'; mkdir -p '$BackendRoot/Download/SrtFusePlain' '$BackendRoot/Download/SrtFuseExclude/Locked' '$BackendRoot/Download/SrtFuseExclude/Writable' '$BackendRoot/Download/SrtFuseMapParent/WritableTarget' '$BackendRoot/Download/SrtFuseMapParent/LockedTarget' '$BackendRoot/Download/SrtFuseMapRW' '$BackendRoot/Download/SrtFuseMapRO' '$BackendRoot/Download/SrtFuseMulti/QQ' '$BackendRoot/Download/SrtFuseMulti/WeChat' '$BackendRoot/Download/SrtFuseMulti/Locked' '$BackendRoot/Download/SrtFuseMulti/Other' '$FuseDcimAllowedRoot' '$FuseDcimOtherRoot' '$BackendPrivateRoot/Download/SrtFusePlain' '$BackendPrivateRoot/Download/SrtFuseExclude/Locked' '$BackendPrivateRoot/Download/SrtFuseExclude/Writable' '$BackendPrivateRoot/Download/SrtFuseMapParent/WritableTarget' '$BackendPrivateRoot/Download/SrtFuseMapParent/LockedTarget' '$BackendPrivateRoot/Download/SrtFuseMapRW' '$BackendPrivateRoot/Download/SrtFuseMapRO' '$BackendPrivateRoot/Download/SrtFuseMulti/QQ' '$BackendPrivateRoot/Download/SrtFuseMulti/WeChat' '$BackendPrivateRoot/Download/SrtFuseMulti/Locked' '$BackendPrivateRoot/Download/SrtFuseMulti/Other' '$PrivateFuseDcimAllowedRoot' '$PrivateFuseDcimOtherRoot'; chmod -R 777 '$BackendRoot/Download/SrtFusePlain' '$BackendRoot/Download/SrtFuseExclude' '$BackendRoot/Download/SrtFuseMapParent' '$BackendRoot/Download/SrtFuseMapRW' '$BackendRoot/Download/SrtFuseMapRO' '$BackendRoot/Download/SrtFuseMulti' '$BackendRoot/DCIM/SrtFuseQQ' '$BackendPrivateRoot/Download/SrtFusePlain' '$BackendPrivateRoot/Download/SrtFuseExclude' '$BackendPrivateRoot/Download/SrtFuseMapParent' '$BackendPrivateRoot/Download/SrtFuseMapRW' '$BackendPrivateRoot/Download/SrtFuseMapRO' '$BackendPrivateRoot/Download/SrtFuseMulti' '$BackendPrivateRoot/DCIM/SrtFuseQQ' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendRoot/Download/SrtFuseQa' '$BackendRoot/Download/SrtFuseQab' '$BackendRoot/Download/SrtFuseQb' '$BackendRoot/Download/SrtFuseMediaAlpha' '$BackendPrivateRoot/Download/SrtFuseQa' '$BackendPrivateRoot/Download/SrtFuseQab' '$BackendPrivateRoot/Download/SrtFuseQb' '$BackendPrivateRoot/Download/SrtFuseMediaAlpha'; mkdir -p '$BackendRoot/Download/SrtFuseQa/Media' '$BackendRoot/Download/SrtFuseQab/Media' '$BackendRoot/Download/SrtFuseQb/Media' '$BackendRoot/Download/SrtFuseMediaAlpha/Drop' '$BackendRoot/Download/SrtFuseMediaAlpha/Other' '$BackendPrivateRoot/Download/SrtFuseQa/Media' '$BackendPrivateRoot/Download/SrtFuseQab/Media' '$BackendPrivateRoot/Download/SrtFuseQb/Media' '$BackendPrivateRoot/Download/SrtFuseMediaAlpha/Drop' '$BackendPrivateRoot/Download/SrtFuseMediaAlpha/Other'; chmod -R 777 '$BackendRoot/Download/SrtFuseQa' '$BackendRoot/Download/SrtFuseQab' '$BackendRoot/Download/SrtFuseQb' '$BackendRoot/Download/SrtFuseMediaAlpha' '$BackendPrivateRoot/Download/SrtFuseQa' '$BackendPrivateRoot/Download/SrtFuseQab' '$BackendPrivateRoot/Download/SrtFuseQb' '$BackendPrivateRoot/Download/SrtFuseMediaAlpha' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendRoot/Download/SrtMountNsAllow' '$BackendRoot/Download/SrtMountNsReadOnly' '$BackendRoot/Download/SrtMountNsMapParent' '$BackendRoot/Download/SrtMountNsMapRW' '$BackendRoot/Download/SrtMountNsMapRO' '$BackendPrivateRoot/Download/SrtMountNsAllow' '$BackendPrivateRoot/Download/SrtMountNsReadOnly' '$BackendPrivateRoot/Download/SrtMountNsMapParent' '$BackendPrivateRoot/Download/SrtMountNsMapRW' '$BackendPrivateRoot/Download/SrtMountNsMapRO'; mkdir -p '$BackendRoot/Download/SrtMountNsAllow' '$BackendRoot/Download/SrtMountNsReadOnly' '$BackendRoot/Download/SrtMountNsMapParent/WritableTarget' '$BackendRoot/Download/SrtMountNsMapParent/LockedTarget' '$BackendRoot/Download/SrtMountNsMapRW' '$BackendRoot/Download/SrtMountNsMapRO' '$BackendPrivateRoot/Download/SrtMountNsAllow' '$BackendPrivateRoot/Download/SrtMountNsReadOnly' '$BackendPrivateRoot/Download/SrtMountNsMapParent/WritableTarget' '$BackendPrivateRoot/Download/SrtMountNsMapParent/LockedTarget' '$BackendPrivateRoot/Download/SrtMountNsMapRW' '$BackendPrivateRoot/Download/SrtMountNsMapRO'; chmod -R 777 '$BackendRoot/Download/SrtMountNsAllow' '$BackendRoot/Download/SrtMountNsReadOnly' '$BackendRoot/Download/SrtMountNsMapParent' '$BackendRoot/Download/SrtMountNsMapRW' '$BackendRoot/Download/SrtMountNsMapRO' '$BackendPrivateRoot/Download/SrtMountNsAllow' '$BackendPrivateRoot/Download/SrtMountNsReadOnly' '$BackendPrivateRoot/Download/SrtMountNsMapParent' '$BackendPrivateRoot/Download/SrtMountNsMapRW' '$BackendPrivateRoot/Download/SrtMountNsMapRO' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "mkdir -p '$BackendRoot/Download/SrtMountNsAllow/TeamAlpha/Deep' '$BackendRoot/Download/SrtMountNsAllow/Qa/Deep' '$BackendPrivateRoot/Download/SrtMountNsAllow/TeamAlpha/Deep' '$BackendPrivateRoot/Download/SrtMountNsAllow/Qa/Deep'; chmod -R 777 '$BackendRoot/Download/SrtMountNsAllow' '$BackendPrivateRoot/Download/SrtMountNsAllow' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked' '$BackendRoot/Pictures/SrtRelativeData' '$BackendRoot/Pictures/Nnngram' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked' '$BackendPrivateRoot/Pictures/SrtRelativeData' '$BackendPrivateRoot/Pictures/Nnngram'; mkdir -p '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked/Writable' '$BackendRoot/Pictures/SrtRelativeData' '$BackendRoot/Pictures/Nnngram' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked/Writable' '$BackendPrivateRoot/Pictures/SrtRelativeData' '$BackendPrivateRoot/Pictures/Nnngram'; chmod -R 777 '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked' '$BackendRoot/Pictures/SrtRelativeData' '$BackendRoot/Pictures/Nnngram' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked' '$BackendPrivateRoot/Pictures/SrtRelativeData' '$BackendPrivateRoot/Pictures/Nnngram' 2>/dev/null || true" | Out-Null
     # 监视器矩阵的映射源、映射目标和只读排除目录必须在原始后端真实存在。该组路径单独执行并逐项校验，避免超长 adb 命令在 Windows PowerShell 通道中被截断后静默吞错，最终才以应用侧 ENOENT 暴露。
-    Invoke-Su "mkdir -p '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked/Writable' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked/Writable'" | Out-Null
-    Invoke-Su "chmod -R 777 '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked'" | Out-Null
-    if (-not (Test-Su "test -d '$BackendRoot/Download/SrtMonitor' -a -d '$BackendRoot/Download/SrtMonitorMap' -a -d '$BackendRoot/Download/SrtMonitorMapped' -a -d '$BackendRoot/Download/SrtMonitorLocked/Writable'")) {
-        throw "monitor_fixture_prepare_failed: 后端监视器映射/只读排除目录不存在"
-    }
-    Invoke-Su "rm -rf '$BackendRoot/Pictures/SrtReadOnlyMedia' '$BackendPrivateRoot/Pictures/SrtReadOnlyMedia'; mkdir -p '$BackendRoot/Pictures/SrtReadOnlyMedia' '$BackendPrivateRoot/Pictures/SrtReadOnlyMedia'; chmod -R 777 '$BackendRoot/Pictures/SrtReadOnlyMedia' '$BackendPrivateRoot/Pictures/SrtReadOnlyMedia' 2>/dev/null || true" | Out-Null
-    Invoke-Su "rm -rf '$BackendPrivateRoot/Download/SrtAnyPublicToPrivate' '$AnyRelativePublicTarget' '$AnyAbsolutePublicTarget' '$AnyPublicToPrivateRequest' '$AnyMediaRequest' '$AnyMediaTarget' '$NestedMappingRequestRoot' '$NestedMappingStageRoot' '$NestedMappingTargetRoot' '$AnyRelativeRequest/srt_any_relative.txt' '$AnyAbsoluteUserRequest/srt_any_absolute.txt' '$AnyUserIdRequest/srt_any_user_id.txt' '$AnyLegacyDataRequest/srt_any_legacy.txt' '$AnyUserPrivateTarget/srt_any_public_private.txt' '$AnyLegacyPrivateTarget/srt_any_legacy.txt' '/data/data/$AppId/files/srt_any_absolute_alias.txt' '/data/data/$AppId/cache/srt_any_user_id_alias.txt' '/data/user/0/$AppId/code_cache/srt_any_legacy_alias.txt' '$BackendRoot/Android/data/$AppId/cache/srt_any_user_id_alias.txt' '$AnyLegacyPrivateTarget/srt_any_legacy_alias.txt'" | Out-Null
+    Add-ClearTargetsCommand "mkdir -p '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked/Writable' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked/Writable'" | Out-Null
+    Add-ClearTargetsCommand "chmod -R 777 '$BackendRoot/Download/SrtMonitor' '$BackendRoot/Download/SrtMonitorMap' '$BackendRoot/Download/SrtMonitorMapped' '$BackendRoot/Download/SrtMonitorLocked' '$BackendPrivateRoot/Download/SrtMonitor' '$BackendPrivateRoot/Download/SrtMonitorMap' '$BackendPrivateRoot/Download/SrtMonitorMapped' '$BackendPrivateRoot/Download/SrtMonitorLocked'" | Out-Null
+    Add-ClearTargetsCommand "test -d '$BackendRoot/Download/SrtMonitor' -a -d '$BackendRoot/Download/SrtMonitorMap' -a -d '$BackendRoot/Download/SrtMonitorMapped' -a -d '$BackendRoot/Download/SrtMonitorLocked/Writable' || { echo 'monitor_fixture_prepare_failed: 后端监视器映射/只读排除目录不存在' >&2; exit 1; }" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendRoot/Pictures/SrtReadOnlyMedia' '$BackendPrivateRoot/Pictures/SrtReadOnlyMedia'; mkdir -p '$BackendRoot/Pictures/SrtReadOnlyMedia' '$BackendPrivateRoot/Pictures/SrtReadOnlyMedia'; chmod -R 777 '$BackendRoot/Pictures/SrtReadOnlyMedia' '$BackendPrivateRoot/Pictures/SrtReadOnlyMedia' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendPrivateRoot/Download/SrtAnyPublicToPrivate' '$AnyRelativePublicTarget' '$AnyAbsolutePublicTarget' '$AnyPublicToPrivateRequest' '$AnyMediaRequest' '$AnyMediaTarget' '$NestedMappingRequestRoot' '$NestedMappingStageRoot' '$NestedMappingTargetRoot' '$AnyRelativeRequest/srt_any_relative.txt' '$AnyAbsoluteUserRequest/srt_any_absolute.txt' '$AnyUserIdRequest/srt_any_user_id.txt' '$AnyLegacyDataRequest/srt_any_legacy.txt' '$AnyUserPrivateTarget/srt_any_public_private.txt' '$AnyLegacyPrivateTarget/srt_any_legacy.txt' '/data/data/$AppId/files/srt_any_absolute_alias.txt' '/data/data/$AppId/cache/srt_any_user_id_alias.txt' '/data/user/0/$AppId/code_cache/srt_any_legacy_alias.txt' '$BackendRoot/Android/data/$AppId/cache/srt_any_user_id_alias.txt' '$AnyLegacyPrivateTarget/srt_any_legacy_alias.txt'" | Out-Null
     $prepareDirectories = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "prepare-any-path-directories.sh")
-    if (-not (Test-Su "set -- '$BackendRoot/Download/SrtAnyRelativePublic' '$BackendRoot/Download/SrtAnyAbsolutePublic' '$BackendRoot/Download/SrtAnyMediaTarget' '$NestedMappingRequestRoot' '$NestedMappingStageRoot' '$BackendRoot/Download/SrtNestedMappingQQ' '$BackendRoot/Android/data/$AppId/cache' '$BackendRoot/Android/data/$AppId/srt_any_relative' '$BackendRoot/Android/media/$AppId/cache' '$AnyAbsoluteUserRequest' '$AnyUserIdRequest' '$AnyLegacyDataRequest' '$AnyUserPrivateTarget'; $prepareDirectories")) {
-        throw "映射夹具目录预置失败"
-    }
+    $prepareCommand = "set -- '$BackendRoot/Download/SrtAnyRelativePublic' '$BackendRoot/Download/SrtAnyAbsolutePublic' '$BackendRoot/Download/SrtAnyMediaTarget' '$NestedMappingRequestRoot' '$NestedMappingStageRoot' '$BackendRoot/Download/SrtNestedMappingQQ' '$BackendRoot/Android/data/$AppId/cache' '$BackendRoot/Android/data/$AppId/srt_any_relative' '$BackendRoot/Android/media/$AppId/cache' '$AnyAbsoluteUserRequest' '$AnyUserIdRequest' '$AnyLegacyDataRequest' '$AnyUserPrivateTarget'; eval '" + $prepareDirectories + "'; rc=`$?; [ `$rc -eq 0 ] || { echo '映射夹具目录预置失败' >&2; exit 1; }"
+    Add-ClearTargetsCommand $prepareCommand | Out-Null
     # 嵌套映射准备会清理 Tencent 父目录；自有私有目录必须最后准备。
     # 系统 FUSE 可能拒绝 shell 清理可见自有目录，但不一定就是 FUSE 所致：可见路径删除失败时
     # 如实记录，交由真实后端的严格清理覆盖（不声称一定是 FUSE）。
-    if (-not (Test-Su "rm -rf '$OwnPrivateDataRoot' '$OwnPrivateMediaRoot' '$OwnPrivateObbRoot'")) {
-        Write-Host "cleanup_tolerated reason=own_dir_fuse note=可见自有目录删除失败将验证后端清理"
-    }
+    Add-ClearTargetsCommand "rm -rf '$OwnPrivateDataRoot' '$OwnPrivateMediaRoot' '$OwnPrivateObbRoot' || echo 'cleanup_tolerated reason=own_dir_fuse note=可见自有目录删除失败将验证后端清理' >&2" | Out-Null
     # 删除 6 个 backend/sandbox 自有目录。
-    Invoke-Su "rm -rf '$BackendOwnPrivateDataRoot' '$BackendOwnPrivateMediaRoot' '$BackendOwnPrivateObbRoot' '$SandboxOwnPrivateDataRoot' '$SandboxOwnPrivateMediaRoot' '$SandboxOwnPrivateObbRoot'" | Out-Null
+    Add-ClearTargetsCommand "rm -rf '$BackendOwnPrivateDataRoot' '$BackendOwnPrivateMediaRoot' '$BackendOwnPrivateObbRoot' '$SandboxOwnPrivateDataRoot' '$SandboxOwnPrivateMediaRoot' '$SandboxOwnPrivateObbRoot' || { echo 'own_dir_cleanup_failed note=后端自有目录删除失败' >&2; exit 1; }" | Out-Null
     # 紧接上面 6 个 backend/sandbox 自有目录删除之后、重建之前，显式确认这 6 个精确目录确实
     # 已被删除：只做存在性检查、绝不删除其它文件；adb 本身失败也要传播，避免残留被静默掩盖。
-    if ($LASTEXITCODE -ne 0) { throw "own_dir_cleanup_failed note=后端自有目录删除失败" }
-    if (-not (Test-Su "for d in '$BackendOwnPrivateDataRoot' '$BackendOwnPrivateMediaRoot' '$BackendOwnPrivateObbRoot' '$SandboxOwnPrivateDataRoot' '$SandboxOwnPrivateMediaRoot' '$SandboxOwnPrivateObbRoot'; do if [ -e `"`$d`" ] || [ -L `"`$d`" ]; then echo `"own_dir_cleanup_failed path=`$d`" >&2; exit 1; fi; done")) {
-        throw "own_dir_verify_failed note=后端自有目录残留或设备验证失败"
-    }
-    Invoke-Su "mkdir -p '$BackendOwnPrivateDataRoot' '$BackendOwnPrivateMediaRoot' '$BackendOwnPrivateObbRoot' '$SandboxOwnPrivateDataRoot' '$SandboxOwnPrivateMediaRoot' '$SandboxOwnPrivateObbRoot'; chmod -R 777 '$BackendOwnPrivateDataRoot' '$BackendOwnPrivateMediaRoot' '$BackendOwnPrivateObbRoot' '$SandboxOwnPrivateDataRoot' '$SandboxOwnPrivateMediaRoot' '$SandboxOwnPrivateObbRoot' 2>/dev/null || true" | Out-Null
+    Add-ClearTargetsCommand "for d in '$BackendOwnPrivateDataRoot' '$BackendOwnPrivateMediaRoot' '$BackendOwnPrivateObbRoot' '$SandboxOwnPrivateDataRoot' '$SandboxOwnPrivateMediaRoot' '$SandboxOwnPrivateObbRoot'; do if [ -e `"`$d`" ] || [ -L `"`$d`" ]; then echo `"own_dir_cleanup_failed path=`$d`" >&2; exit 1; fi; done" | Out-Null
+    Add-ClearTargetsCommand "mkdir -p '$BackendOwnPrivateDataRoot' '$BackendOwnPrivateMediaRoot' '$BackendOwnPrivateObbRoot' '$SandboxOwnPrivateDataRoot' '$SandboxOwnPrivateMediaRoot' '$SandboxOwnPrivateObbRoot'; chmod -R 777 '$BackendOwnPrivateDataRoot' '$BackendOwnPrivateMediaRoot' '$BackendOwnPrivateObbRoot' '$SandboxOwnPrivateDataRoot' '$SandboxOwnPrivateMediaRoot' '$SandboxOwnPrivateObbRoot' 2>/dev/null || true" | Out-Null
     # 自有私有目录在应用视图里是模块锚点的 bind，权威落点是可见路径：新版本把
     # app-specific 存储放在独立卷上（Android 13 的 Android/data|obb 为独立 ext4），
     # 此时 /data/media/0 下的同名路径是另一份目录，只预置后端拷贝会让应用看到空包名根，
     # 写入直接 ENOENT（场景 34 own-data）。因此可见路径必须预置成功，且不再吞掉错误。
-    if (-not (Test-Su "mkdir -p '$OwnPrivateDataRoot' '$OwnPrivateMediaRoot' '$OwnPrivateObbRoot'")) {
-        Write-Host "自有目录可见路径预置失败，应用视图写入将直接 ENOENT；后端拷贝仍会预置"
+    Add-ClearTargetsCommand "mkdir -p '$OwnPrivateDataRoot' '$OwnPrivateMediaRoot' '$OwnPrivateObbRoot' || echo 'cleanup_tolerated reason=own_dir_fuse note=自有目录可见路径预置失败' >&2" | Out-Null
+    Invoke-ClearTargetsBatch | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "clear_targets_failed exit=$LASTEXITCODE"
     }
     Fix-OwnPrivateFixturePermissions
     Fix-SharedFixturePermissions
@@ -3951,12 +3998,14 @@ function Invoke-ShellExecutorBoundaryScenario {
             if ($LASTEXITCODE -ne 0) { $ok = $false; break }
             Invoke-Su "rm -rf '$ShellSandboxBackendDir'" | Out-Null
             Start-Sleep -Seconds 1
-            if ($delay -gt 0) {
-                Invoke-Adb @("shell", "sleep $delay; exec mkdir '/storage/emulated/0/$ShellSandboxRel'") | Out-Null
+            # exec 会替换远端 shell；这条探针必须走一次性超时 ADB 通道，
+            # 不能复用持久会话，否则会话被 exec 顶替后会表现为 30 秒超时。
+            $execProbe = if ($delay -gt 0) {
+                Invoke-AdbWithTimeout -Arguments @("shell", "sleep $delay; exec mkdir '/storage/emulated/0/$ShellSandboxRel'") -TimeoutSeconds 30
             } else {
-                Invoke-Adb @("shell", "exec mkdir '/storage/emulated/0/$ShellSandboxRel'") | Out-Null
+                Invoke-AdbWithTimeout -Arguments @("shell", "exec mkdir '/storage/emulated/0/$ShellSandboxRel'") -TimeoutSeconds 30
             }
-            $commandExit = $LASTEXITCODE
+            $commandExit = $execProbe.ExitCode
             Start-Sleep -Seconds 2
             $real = (Invoke-Su "test -d '$ShellSandboxRealDir'; echo exit=`$?" | Select-Object -Last 1) -eq "exit=0"
             $sandbox = (Invoke-Su "test -d '$ShellSandboxBackendDir'; echo exit=`$?" | Select-Object -Last 1) -eq "exit=0"
@@ -4683,11 +4732,22 @@ function Invoke-Scenario {
         $script:NativeHardlinkResult = ""
         if (-not (Invoke-FileLinkControl)) { throw "场景 42 的未重定向链接对照失败" }
     }
+    $fixtureWatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $markFixture = {
+        param([string]$Label)
+        if ($env:SRT_STEP_TIMING -match '^(1|true|TRUE|yes|YES)$') {
+            Write-Host ("fixture_timing scenario={0} step={1} ms={2}" -f $Scenario, $Label, $fixtureWatch.ElapsedMilliseconds)
+        }
+        $fixtureWatch.Restart()
+    }
     Apply-ScenarioConfig $Scenario
+    & $markFixture "apply-config"
     if ($env:SRT_DETACHED_RUN_DIR -and (Test-RunCancellation 'execute')) { throw [OperationCanceledException]::new() }
     Clear-Targets
+    & $markFixture "clear-targets"
     # 后端清理和夹具创建结束后重新校正属主，确保应用首次访问前完成。
     Fix-SharedFixturePermissions
+    & $markFixture "fix-shared"
     if ($Scenario -eq 42) {
         if (-not (Test-Su "for name in Sandbox Allowed Request RequestSibling Mapped; do mkdir -p '$BackendRoot/Download/SrtMutation'`$name '$BackendPrivateRoot/Download/SrtMutation'`$name; chmod 777 '$BackendRoot/Download/SrtMutation'`$name '$BackendPrivateRoot/Download/SrtMutation'`$name; done")) {
             throw "场景 42 的文件变更夹具准备失败"
@@ -4713,6 +4773,7 @@ function Invoke-Scenario {
             throw "scenario-$Scenario/fixture-residue"
         }
     }
+    & $markFixture "fixture-assert"
     if ($null -ne $markStep) { & $markStep "fixtures" }
     if ($Scenario -in @(38, 40)) {
         Write-Host "  - scenario-${Scenario}: skip test app restart"
@@ -4837,6 +4898,12 @@ $script:ExitCode = 0
 $env:ANDROID_SERIAL = $Serial
 & python "$PSScriptRoot/device-preflight.py" target
 if ($LASTEXITCODE -ne 0) { throw "不是已确认的专用测试设备" }
+$sdkText = (@(Invoke-Adb @("shell", "getprop", "ro.build.version.sdk")) | Select-Object -First 1).Trim()
+$deviceSdk = 0
+if (-not [int]::TryParse($sdkText, [ref]$deviceSdk) -or $deviceSdk -le 0) {
+    throw "无法解析设备 SDK 版本：$sdkText"
+}
+Resolve-LocalFreshAppPolicy -Sdk $deviceSdk -ForceFreshAppPerCase $FreshAppPerCase
 $script:SuCommand = Get-DeviceSuCommand
 Enter-DeviceRunLock
 try {

@@ -184,13 +184,15 @@ Remove-Item Env:SRT_SCENARIOS
 | `-Scenarios 9,17` / `SRT_SCENARIOS=9,17` | 只跑指定场景，范围为 1-45。 |
 | `SRT_SCENARIOS=all` | 按当前场景清单执行全部场景；当前等价于 1-45。与其它场景号混用会报错。不设置时默认也是全场景。 |
 | `SRT_VERSION_SCENARIO_EXCLUDE=39` | 版本级场景排除：从已确定的范围里剔除指定场景（默认仍是全场景）。它是剔除而不是替换，因此不会收窄 `SRT_SCENARIOS` 或 dispatch 输入的范围；仅用于某个版本确实无法验证的场景，当前矩阵未使用。 |
-| `-FreshAppPerCase` / `SRT_FRESH_APP_PER_CASE=1` | 每个服务用例前都冷启动测试 APP，这是默认行为，用于避免跨用例进程状态污染。需要调试复用进程时可设 `SRT_FRESH_APP_PER_CASE=0`；scenario 29 会临时保持同一进程以验证配置热更新。 |
+| `-FreshAppPerCase` / `SRT_FRESH_APP_PER_CASE=1` | 显式要求每个服务用例前都冷启动测试 APP，用于验证最严格的冷启动覆盖。本地 PowerShell 默认跟随 CI 矩阵：Android 35/36 默认复用应用进程；Android 37 默认只对 1,2,29,32,33 逐用例冷启动。需要调试复用进程时可设 `SRT_FRESH_APP_PER_CASE=0`；scenario 29 会临时保持同一进程以验证配置热更新。 |
 | `SRT_FAIL_FAST=1` | 某个场景失败后立即停止当前 Android 测试 job。CI/Release 默认开启，便于尽快暴露首个失败点。 |
 | `SRT_SCENARIO_TIMEOUT_SECONDS=300` | 设置单个场景超时秒数。CI/Release 默认 300 秒，本地默认 600 秒。 |
 | `SRT_SKIP_FINAL_CLEANUP=1` | 跳过 Bash 运行器的最终白名单清理，不生成可复用回执。仅在测试后直接丢弃设备时使用；CI 和 Release 设为 `0`。 |
 | `SRT_FILE_MONITOR_ENABLED=1` | 调试非监控场景时也开启全局文件监控；正式回归通常保持默认。 |
 | `SRT_STEP_TIMING=1` | 按阶段（`transition` / `fixtures` / `restart` / `case` / `finalize`）打印每个场景的耗时毫秒数，只用于定位时间花在哪里，不改变任何判据与等待逻辑。仅 PowerShell 入口支持。 |
 | `SRT_RESULT_POLL_MS`、`SRT_APP_LAUNCH_SETTLE_MS`、`SRT_SERVICE_CASE_SETTLE_MS`、`SRT_MOUNT_CONFIRM_TIMEOUT_MS` | 调整结果轮询、启动缓冲、用例间缓冲和等待 mount 日志的时间。 |
+
+本地 PowerShell 全量默认按设备 SDK 对齐 CI 矩阵，不再对所有服务用例执行冷启动：Android 35/36 默认复用应用进程；Android 37 默认只对 1,2,29,32,33 逐用例冷启动。这样普通本机全量验证与 CI 单版本 job 的覆盖和耗时口径一致，目标控制在 20 分钟以内。需要执行更严格的“全部逐用例冷启动”终验时，显式传 `-FreshAppPerCase` 或设置 `SRT_FRESH_APP_PER_CASE=1`，此时 40–60 分钟属于预期成本。
 
 ### 超时预算（四层嵌套）
 

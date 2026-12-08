@@ -185,8 +185,8 @@ Fix-SharedFixturePermissions
         ps = (ROOT / ".github/tests/run-storage-redirect-scenarios.ps1").read_text(encoding="utf-8")
         sh = sh[sh.index("assert_fixture_roots_empty() {"):sh.index("\nclean_results() {")]
         ps = ps[ps.index("function Assert-FixtureRootsEmpty {"):ps.index("function Clear-Targets {")]
-        sh_command = re.search(r'adb_su_timeout 45 "(.*)"\)', sh).group(1).replace('\\"', '"').replace('\\$', '$').replace('$VISIBLE_DOWNLOAD_FIXTURE_PATHS', 'ROOT')
-        ps_command = re.search(r'\$command = "(.*)"', ps).group(1).replace('`"', '"').replace('`$', '$').replace('$($script:DownloadFixturePaths[$RealRoot])', 'ROOT')
+        sh_command = re.search(r'adb_su_timeout 45 "(.*)"\)', sh).group(1).replace('\\"', '"').replace('\\$', '$').replace('$VISIBLE_DOWNLOAD_FIXTURE_PATHS $BACKEND_DOWNLOAD_FIXTURE_PATHS', 'ROOT')
+        ps_command = re.search(r'\$command = "(.*)"', ps).group(1).replace('`"', '"').replace('`$', '$').replace('$($script:DownloadFixturePaths[$RealRoot]) $($script:DownloadFixturePaths[$BackendRoot])', 'ROOT')
         self.assertEqual(sh_command.replace("$PUBLIC_FIXTURE_CHECK", "CHECK"), ps_command.replace("$script:PublicFixtureCheck", "CHECK"))
         self.assertIn('$LASTEXITCODE -ne 0', ps)
         self.assertIn('fixture_scan_failed', ps)

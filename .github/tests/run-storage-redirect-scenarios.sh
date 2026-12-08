@@ -954,23 +954,13 @@ assert_fixture_roots_empty() {
   local label="$1"
   local residue rc=0
   # 仅检查本轮开始时确认不存在的 Download 夹具。
-  residue="$(adb_su_timeout 45 "set -- scan $VISIBLE_DOWNLOAD_FIXTURE_PATHS; $PUBLIC_FIXTURE_CHECK")" || rc=$?
+  residue="$(adb_su_timeout 45 "set -- scan $VISIBLE_DOWNLOAD_FIXTURE_PATHS $BACKEND_DOWNLOAD_FIXTURE_PATHS; $PUBLIC_FIXTURE_CHECK")" || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "fixture_scan_failed label=${label}" >&2
     return 1
   fi
   if [ -n "$residue" ]; then
     echo "fixture_residue label=${label}" >&2
-    printf '%s\n' "$residue" | sed 's/^/  residue: /' >&2
-    return 1
-  fi
-  residue="$(adb_su_timeout 45 "set -- scan $BACKEND_DOWNLOAD_FIXTURE_PATHS; $PUBLIC_FIXTURE_CHECK")" || rc=$?
-  if [ "$rc" -ne 0 ]; then
-    echo "fixture_scan_failed label=${label} layer=backend" >&2
-    return 1
-  fi
-  if [ -n "$residue" ]; then
-    echo "fixture_residue label=${label} layer=backend" >&2
     printf '%s\n' "$residue" | sed 's/^/  residue: /' >&2
     return 1
   fi
@@ -2495,7 +2485,11 @@ set_download_test_network() {
 wait_download_provider_ready() {
   local attempt=1 reply
   while [ "$attempt" -le 6 ]; do
-    if reply=$(adb_su_timeout 12 "content query --uri content://downloads/my_downloads --projection _id --where _id=-1" 2>&1) && [ "$reply" = 'No result found.' ]; then
+    # Android 16 HyperOS DownloadProvider 不接受 `--where _id=-1`；无 where
+    # 查询返回 Row 或 No result found 都说明 cursor 通道可用。
+    if reply=$(adb_su_timeout 12 "content query --uri content://downloads/my_downloads --projection _id" 2>&1) &&
+      printf '%s\n' "$reply" | grep -Eq '^(No result found\.|Row: [0-9]+ _id=[0-9]+)$' &&
+      ! printf '%s\n' "$reply" | grep -Evq '^(No result found\.|Row: [0-9]+ _id=[0-9]+)$'; then
       echo "download_provider_ready attempt=$attempt"
       return 0
     fi
@@ -2506,7 +2500,6 @@ wait_download_provider_ready() {
   echo "下载提供器在 84 秒内未能响应 content query" >&2
   return 1
 }
-
 run_download_owner_attribution_scenario() {
   local scenario="$1"
   # 触发链：测试应用（下载发起者）配置 path_mappings → DownloadManager 入队
