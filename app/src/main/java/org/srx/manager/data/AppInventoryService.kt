@@ -1,10 +1,10 @@
 package org.srx.manager.data
 
-import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Binder
+import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.UserManager
@@ -16,100 +16,16 @@ import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import org.srx.manager.IconOverlayLogTag
 import org.srx.manager.root.isSafePackageName
 
-/**
- * 图标配色资源与它对应的 overlay 名。
- *
- * 合成一个列表而不是两个平行数组：两者必须一一对应，拆成两份时任何一边增删都会静默错位。 顺序同时是 `colors` 数组的顺序（tile / bar / dot_top /
- * dot_bottom），改动要同步 [SrxIconPalette]。
- */
-private val ICON_OVERLAYS =
-    listOf(
-        "ic_tile" to "srx_icon_tile",
-        "ic_bar" to "srx_icon_bar",
-        "ic_dot_top" to "srx_icon_top",
-        "ic_dot_bottom" to "srx_icon_bottom",
-    )
-
-private val ICON_OVERLAY_OWNERS = listOf("com.android.shell", "android", "root")
-
-/**
- * `cmd overlay fabricate` 命令行里的 CONFIG 参数（配置位掩码）。
- *
- * 取 AOSP 示例里的通用值 `0x1c`：覆盖对所有配置生效，深色模式与不同密度下都不会退回兜底色。 改这个值必须重新验证浅色/深色与各密度下的实际取图结果——位掩码写错时 `cmd
- * overlay lookup` 仍然返回新色， 只有真正去取图标时才看得出来。
- */
-private const val OVERLAY_CONFIG_FLAGS = "0x1c"
-
 class AppInventoryService : RootService() {
   private val writer = Executors.newSingleThreadExecutor()
 
-  /**
-   * 用 fabricated RRO 改写目标包图标的 4 个颜色。
-   *
-   * 这条链路比在应用进程里裸调 su 可靠：RootService 本来就跑在 root 域， `/system/bin/cmd` 能正常执行。 一个 overlay
-   * 名只能承载一个资源，同名重发是整条替换，正好用来做改色。
-   *
-   * 全部命令拼成**一条** su 脚本执行：每条命令单独 spawn 一次 `su` 都要 fork + 提权， 4 个资源 × 2~3
-   * 条就是十几次，桌面图标要等一秒多才变；合成一条只有一次进程开销。 同一个 overlay 名可以重复 enable（已启用时返回 0），所以不需要先判断状态。
-   */
-  private fun writeIconOverlay(packageName: String, colors: IntArray) {
-    val script = buildString {
-      ICON_OVERLAYS.forEachIndexed { index, (resource, name) ->
-        val argb = String.format("0x%08X", colors[index])
-        append("/system/bin/cmd overlay fabricate --target-name ThemeIcon --target ")
-        append(packageName)
-        append(" --name ")
-        append(name)
-        append(' ')
-        append(packageName)
-        append(":color/")
-        append(resource)
-        append(' ')
-        append(OVERLAY_CONFIG_FLAGS)
-        append(' ')
-        append(argb)
-        append("; ")
-        // 不 disable：实测只 fabricate 就会立即改变解析值（lookup 立刻返回新色），
-        // 而 disable→enable 会让**目标包自身**的资源被判定失效，正在运行的界面会跟着重建——
-        // 那正是"改完色回到 APP 一直闪"的来源。enable 保留只是为了把被系统禁用/清掉的 overlay 重新挂上。
-        // 归属包随调用者 uid 变化（shell / android / root 都见过），用 || 链在一次 shell 里逐个回退。
-        append(
-            ICON_OVERLAY_OWNERS.joinToString(" || ") {
-              "/system/bin/cmd overlay enable --user 0 $it:$name"
-            }
-        )
-        append("; ")
-      }
-    }
-    runSu(script, mergeError = true)
-  }
-
-  /**
-   * 切一次 activity-alias，让包管理器发一次 PACKAGE_CHANGED（AOSP 系桌面据此重读图标）。
-   *
-   * 实测 MIUI 桌面不理会这个通知，所以它只是「便宜的先试一下」，真正生效的是重启桌面进程 （见
-   * [restartLauncherProcess]）。按当前状态取反，保证每次都是一次真实状态变化。
-   */
-  private fun refreshLauncherIcon(packageName: String) {
-    runCatching {
-      val pm = getSystemService(PackageManager::class.java) ?: return
-      val component = ComponentName(packageName, "$packageName.IconRefresh")
-      val enabled =
-          pm.getComponentEnabledSetting(component) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-      pm.setComponentEnabledSetting(
-          component,
-          if (enabled) {
-            PackageManager.COMPONENT_ENABLED_STATE_DISABLED
-          } else {
-            PackageManager.COMPONENT_ENABLED_STATE_ENABLED
-          },
-          PackageManager.DONT_KILL_APP,
-      )
-    }
+  private companion object {
+    const val ROOT_COMMAND_TIMEOUT_SECONDS = 15L
   }
 
   /**
@@ -119,27 +35,23 @@ class AppInventoryService : RootService() {
    * PACKAGE_REPLACED、`install-existing`、MIUI 的 ICON_CHANGED 广播、 以及「换 activity-alias 让桌面重读」全都实测无效（换
    * alias 会重读，但读的是桌面里那份 已经缓存、未应用 RRO 的 Resources，得到的是兜底色）。代价是主页重绘一次。
    */
-  private fun restartLauncherProcess() {
-    runSu(
-        // 用 HOME 活动的实现包，不写死 com.miui.home，其它 ROM 同样适用。
-        "p=\$(cmd package resolve-activity --brief -a android.intent.action.MAIN" +
-            " -c android.intent.category.HOME | tail -1 | cut -d/ -f1); " +
-            "kill -9 \$(pidof \$p) 2>/dev/null; true",
-        mergeError = true,
-    )
-  }
+  private fun restartLauncherProcess(): Boolean =
+      runSu(
+              // 用 HOME 活动的实现包，不写死 com.miui.home，其它 ROM 同样适用。
+              "p=\$(cmd package resolve-activity --brief -a android.intent.action.MAIN" +
+                  " -c android.intent.category.HOME | tail -1 | cut -d/ -f1); " +
+                  "[ -n \"\$p\" ] || exit 1; " +
+                  "pids=\$(pidof \"\$p\") || exit 1; " +
+                  "kill -9 \$pids",
+              mergeError = true,
+          )
+          .first == 0
 
-  /** 按 [ICON_OVERLAYS] 的顺序读出实际解析到的 4 个颜色；同样只用一次 su，读不到按 0 处理。 */
-  private fun readIconColors(packageName: String): List<Int> {
-    val script =
-        ICON_OVERLAYS.joinToString("; ") { (resource, _) ->
-          "/system/bin/cmd overlay lookup $packageName $packageName:color/$resource"
-        }
-    val lines = runSu(script, mergeError = false).second.trim().lines()
-    return ICON_OVERLAYS.indices.map { index ->
-      lines.getOrNull(index)?.trim()?.removePrefix("#")?.toLongOrNull(16)?.toInt() ?: 0
-    }
-  }
+  /** 按 [IconOverlayResources] 的顺序读出实际解析到的四个颜色。 */
+  private fun readIconColors(packageName: String): List<Int> =
+      parseIconOverlayColors(
+          runSu(buildIconOverlayLookupScript(packageName), mergeError = false).second
+      )
 
   /**
    * 在 su 域执行一条命令，返回（退出码, 标准输出）。
@@ -155,8 +67,14 @@ class AppInventoryService : RootService() {
                 ProcessBuilder("/system/bin/sh", "-c", "su -c $quoted")
                     .redirectErrorStream(mergeError)
                     .start()
-            val output = process.inputStream.bufferedReader().readText()
-            process.waitFor() to output
+            if (!process.waitFor(ROOT_COMMAND_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+              process.destroyForcibly()
+              process.waitFor(2, TimeUnit.SECONDS)
+              Log.w(IconOverlayLogTag, "root shell 超时：${command.take(80)}")
+              124 to ""
+            } else {
+              process.exitValue() to process.inputStream.bufferedReader().readText()
+            }
           }
           .getOrDefault(-1 to "")
 
@@ -185,6 +103,12 @@ class AppInventoryService : RootService() {
           }
         }
   }
+
+  /** 只包含目标 App 已安装且当前可解析的用户；OEM 克隆用户可能运行但并未安装目标包。 */
+  private fun iconOverlayUserIds(packageName: String): IntArray =
+      selectInstalledIconOverlayUsers(users().map { it.id }) { user ->
+        lookup(packageManager, packageName, user) != null
+      }
 
   private fun lookup(pm: PackageManager, name: String, user: Int): ApplicationInfo? =
       try {
@@ -255,29 +179,37 @@ class AppInventoryService : RootService() {
 
   override fun onBind(intent: Intent): IBinder =
       object : IAppInventory.Stub() {
+        @Synchronized
         override fun applyIconOverlay(packageName: String, colors: IntArray): Boolean {
-          if (colors.size != ICON_OVERLAYS.size) return false
+          if (colors.size != IconOverlayResources.size) return false
           if (!isSafePackageName(packageName)) return false
           val target = colors.toList()
-          // 先读现状：已经一致就什么都不做，避免无谓地改写 overlay 触发进程重建。
-          // 顺带把"桌面残留一个旧颜色"这种状态纠正过来。
-          if (readIconColors(packageName) == target) return true
-          writeIconOverlay(packageName, colors)
-          // 写后校验：`cmd overlay enable` 的退出码是 0 不代表资源真的换成新色（归属包猜错、
-          // overlay 没启用时同样是 0）。只有「解析出来的颜色 == 目标色」才算成功——否则调用方
-          // 会把它记成已同步，本进程内再也不重试，表现就是"过了很久图标也不变"。
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (
+                !SrxPersistentIconOverlay.apply(
+                    this@AppInventoryService,
+                    packageName,
+                    colors,
+                    iconOverlayUserIds(packageName),
+                )
+            ) {
+              return false
+            }
+          } else {
+            if (readIconColors(packageName) == target) return true
+            runSu(buildIconOverlayApplyScript(packageName, colors), mergeError = true)
+          }
+          // 写后校验：只有解析出来的颜色等于目标色才算成功，避免把临时 overlay 的退出码当成生效证据。
           val applied = readIconColors(packageName)
           if (applied != target) {
             Log.w(IconOverlayLogTag, "写入后颜色未生效：期望=$target 实际=$applied")
             return false
           }
-          refreshLauncherIcon(packageName)
+          toggleIconRefreshComponent(packageManager, packageName)
           return true
         }
 
-        override fun restartLauncher() {
-          restartLauncherProcess()
-        }
+        override fun restartLauncher(): Boolean = restartLauncherProcess()
 
         override fun listUsers(): LongArray {
           val identity = Binder.clearCallingIdentity()

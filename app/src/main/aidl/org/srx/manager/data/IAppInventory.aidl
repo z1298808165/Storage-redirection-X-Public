@@ -16,6 +16,7 @@ interface IAppInventory {
     /**
      * 结束桌面进程，强迫它重新读取图标（桌面只在进程重建后才重读 RRO 之后的图标颜色）。
      * 只由用户手动触发（设置里的「刷新桌面图标」），不参与自动流程。
+     * @return Launcher 进程是否实际收到终止信号
      */
-    void restartLauncher();
+    boolean restartLauncher();
 }

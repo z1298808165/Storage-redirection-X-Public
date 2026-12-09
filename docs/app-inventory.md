@@ -20,10 +20,12 @@
 
 除清单查询外，同一 AIDL 还承担应用图标的配色改写：
 
-- `applyIconOverlay(packageName, colors)`：用 `cmd overlay fabricate` 把目标包图标的四个颜色资源写成传入的 ARGB 值（顺序 `ic_tile` / `ic_bar` / `ic_dot_top` / `ic_dot_bottom`），写完回读 `cmd overlay lookup` 校验，解析值不等于目标值时返回 `false`，调用方据此重试。已启用状态下只重新 fabricate、不再 disable/enable——disable 会让目标包自身的资源被判失效，正在运行的界面会跟着重建。
+- Android 14+：`applyIconOverlay(packageName, colors)` 通过系统 `OverlayManagerTransaction` 注册一条名为 `srx_theme_icon` 的 FabricatedOverlay。overlay 的 owner 是当前管理包（正式包为 `org.srx.manager`），目标 overlayable 为 `ThemeIcon`，同一事务写入 `ic_tile` / `ic_bar` / `ic_dot_top` / `ic_dot_bottom`，并在同一事务里启用给所有已安装该管理 App 的现存用户。注册项由 OverlayManager 持久化，重启后由系统在应用资源解析前恢复，不需要开机广播或模块脚本重放。
+- Android 13：保留 `cmd overlay fabricate` 兼容路径，把目标包图标的四个颜色写成临时 shell overlay。该路径受系统清理规则影响，不能承诺重启后保留。
+- 两条路径写完都用 `cmd overlay lookup` 回读四个解析值；任一颜色不等于目标值时返回 `false`，调用方据此重试。
 - `restartLauncher()`：结束桌面进程，让桌面重新读取图标。只由用户在「主题与外观 → 视觉效果 → 刷新桌面图标」显式触发，不参与自动流程。
 
-命令行需要 `u:r:su:s0` 域：RootService 自身跑在 `u:r:ksu:s0`，直接 exec `/system/bin/cmd` 改不了 overlay，实际执行时再套一层 `su`。失败原因（root 被拒、服务断开、超时）统一通过 logcat 的 `SrxIconOverlay` 标签输出。
+命令行回读需要 `u:r:su:s0` 域：RootService 自身跑在 `u:r:ksu:s0`，直接 exec `/system/bin/cmd` 改不了 overlay。持久 FRRO 注册则直接在 RootService 中调用隐藏的 OverlayManager API，提交后由系统服务持有。失败原因统一通过 logcat 的 `SrxIconOverlay` 标签输出。
 
 ## 失败重试
 

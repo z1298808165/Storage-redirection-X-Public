@@ -17,8 +17,8 @@ import org.srx.manager.IconOverlayLogTag
 /**
  * 让 root 服务去写图标的 RRO 覆盖。
  *
- * 不在应用进程里裸调 su：实测 su 能被 exec 起来，但 `/system/bin/cmd overlay` 不生效。 RootService 本身就跑在 root
- * 域，命令在那边执行才可靠。
+ * 主进程不直接持有长期 root shell；绑定 RootService 后，由服务在需要执行 `cmd overlay` 时再进入 su 域。 RootService 自身运行在
+ * `u:r:ksu:s0`，该域直接执行 `cmd overlay` 不可靠。
  */
 internal object SrxIconOverlayClient {
 
@@ -30,10 +30,7 @@ internal object SrxIconOverlayClient {
 
   /** 结束桌面进程让它重新读图标；只由用户手动触发。 */
   suspend fun restartLauncher(context: Context): Boolean =
-      withService(context, "刷新桌面图标") {
-        it.restartLauncher()
-        true
-      } == true
+      withService(context, "刷新桌面图标") { it.restartLauncher() } == true
 
   /**
    * 绑定 root 服务、跑一段调用、再解绑。
