@@ -125,10 +125,11 @@ function Initialize-AdbEnvironment {
 
 function Invoke-WslCargoBuild {
     $wsl = Get-Command wsl.exe -ErrorAction Stop
+    # 构建命令放进独立 shell 脚本：长内联命令经 wsl.exe/PowerShell 多层传参会丢引号，
+    # 表现为 `if` 语法被截断。脚本内部再处理 Linux SDK/NDK 探测。
     Invoke-Checked -FilePath $wsl.Source -Arguments @(
-        "--cd", $RepoRoot, "--exec", "bash", "-lc",
-        'ndk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?}}/ndk/$1"; clang="$2"; test -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$clang" || { echo "Android NDK $1 not found in WSL SDK" >&2; exit 1; }; shift 2; exec env ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk" "$1=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/$clang" "${@:2}"',
-        "_", $PreferredNdkVersion, $ClangPrefix, $LinkerEnv, "cargo", "build", "--locked", "--target-dir", "target", "--target", $TargetTriple, "--release"
+        "--cd", $RepoRoot, "--exec", "bash", "scripts/build-wsl-module.sh",
+        $PreferredNdkVersion, $ClangPrefix, $LinkerEnv, "cargo", "build", "--locked", "--target-dir", "target", "--target", $TargetTriple, "--release"
     )
 }
 
@@ -313,7 +314,7 @@ function Build-ModuleZip {
     )
 
     $templateDir = Join-Path $RepoRoot "assets\zygisk_module"
-    $releaseDir = Join-Path (Join-Path $RepoRoot "target\aarch64-linux-android") "release"
+    $releaseDir = Join-Path (Join-Path $RepoRoot "target\$TargetTriple") "release"
     $soFile = Join-Path $releaseDir "libsrx_core.so"
     $daemonFile = Join-Path $releaseDir "srx_daemon"
 
@@ -336,6 +337,13 @@ function Build-ModuleZip {
 
     New-Item -ItemType Directory -Path (Join-Path $PackageDir "zygisk") -Force | Out-Null
     Copy-Item -LiteralPath $soFile -Destination (Join-Path $PackageDir "zygisk\$ZygiskEntry") -Force
+
+    # 模板里的 companion 条目固定写 arm64；本地包也支持 x86_64，必须按本次 ABI 改写，
+    # 否则 zygisk 会去加载不存在的 arm64-v8a.so，模块与 MP hook 全部不生效。
+    $znModulesPath = Join-Path $PackageDir "zn_modules.txt"
+    $znModules = (Get-Content -LiteralPath $znModulesPath -Raw).Replace(
+        "zygisk/arm64-v8a.so", "zygisk/$ZygiskEntry")
+    Write-Utf8LfFile -Path $znModulesPath -Content $znModules
 
     New-Item -ItemType Directory -Path (Join-Path $PackageDir "bin") -Force | Out-Null
     Copy-Item -LiteralPath $daemonFile -Destination (Join-Path $PackageDir "bin\srx_daemon") -Force
