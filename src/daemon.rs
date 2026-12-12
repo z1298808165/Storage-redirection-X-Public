@@ -1907,7 +1907,7 @@ struct ReconcilePlan {
     start_time_ticks: Option<u64>,
     has_mount_state: bool,
     promote_fallback: bool,
-    /// Android/media/<pkg> 的恢复 bind 属于上一代 MediaProvider，必须走执行路径。
+    /// `Android/media/<pkg>` 的恢复 bind 属于上一代 MediaProvider，必须走执行路径。
     media_restore_stale: bool,
     /// 状态健康且记录的配置指纹与当前配置一致：本轮配置已经落地。
     is_mount_current: bool,
