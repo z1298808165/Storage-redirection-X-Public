@@ -80,7 +80,7 @@ pub fn own_private_media_restore_is_stale(pid: i32, uid: i32, package_name: &str
     stale
 }
 
-/// 该包在任一用户下是否存在 Android/media/<pkg> 后端或系统视图目录。
+/// 该包在任一用户下是否存在 `Android/media/<pkg>` 后端或系统视图目录。
 ///
 /// MediaProvider 换代刷新只对有自有 media 目录的应用有意义。后端目录可能已被
 /// 绕过视图删除而系统视图目录仍在；只看后端会漏掉这种幽灵态，使旧 bind 继续保留。
