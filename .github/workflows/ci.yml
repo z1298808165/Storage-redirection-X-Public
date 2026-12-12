@@ -981,6 +981,19 @@ jobs:
             --mode ci \
             --version "$VERSION" \
             --output build/CHANGELOG.md
+
+      - name: Carry unchanged component release notes
+        env:
+          APP_CHANGED: ${{ needs.prepare.outputs.app_changed }}
+          MODULE_CHANGED: ${{ needs.prepare.outputs.module_changed }}
+        run: |
+          python .github/scripts/merge_release_notes.py \
+            --manifest update.json \
+            --channel beta \
+            --current build/CHANGELOG.md \
+            --output build/CHANGELOG.md \
+            --app-changed "$APP_CHANGED" \
+            --module-changed "$MODULE_CHANGED"
       # 单侧发布时另一侧没有新构件。为了让「一个发布页两个资产」始终成立，这里把上一版
       # 发布里该侧的构件复制到本轮发布；清单仍沿用它的版本号，只是指向本轮发布的这份拷贝。
       - name: Resolve or carry release assets
