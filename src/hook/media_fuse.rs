@@ -411,7 +411,7 @@ pub fn should_force_userspace_for_private_owner_sqlite_path(path: &str) -> bool 
         return false;
     }
 
-    if should_force_private_owner_sqlite_for_owner(&owner_package, user_id) {
+    if should_use_userspace_for_private_owner_sqlite(&normalized_path, &owner_package, user_id) {
         log::info!(
             "force media fuse userspace for private owner sqlite owner={} user_id={} path={}",
             owner_package,
@@ -420,28 +420,30 @@ pub fn should_force_userspace_for_private_owner_sqlite_path(path: &str) -> bool 
         );
         return true;
     }
+    false
+}
 
-    let (caller_uid, caller_package) = current_fuse_private_owner_sqlite_caller();
-    if !should_allow_private_owner_sqlite_access_for_caller(
-        &normalized_path,
-        caller_uid,
-        &caller_package,
-    ) && !has_recent_private_owner_sqlite_access_for_caller(
-        &normalized_path,
-        caller_uid,
-        &caller_package,
-    ) {
-        return false;
+/// 属主已开启重定向，或当前调用方被允许/最近被允许访问该库时，才值得把
+/// MediaProvider 的用户态通道拉起来。调用前必须已确认 MP 自己能打开后端——
+/// owner-only 入口拉起来只会把 EACCES 透传给应用。
+fn should_use_userspace_for_private_owner_sqlite(
+    normalized_path: &str,
+    owner_package: &str,
+    user_id: i32,
+) -> bool {
+    if should_force_private_owner_sqlite_for_owner(owner_package, user_id) {
+        return true;
     }
-
-    log::info!(
-        "force media fuse userspace for private owner sqlite caller_uid={} owner={} user_id={} path={}",
+    let (caller_uid, caller_package) = current_fuse_private_owner_sqlite_caller();
+    should_allow_private_owner_sqlite_access_for_caller(
+        normalized_path,
         caller_uid,
-        owner_package,
-        user_id,
-        normalized_path
-    );
-    true
+        &caller_package,
+    ) || has_recent_private_owner_sqlite_access_for_caller(
+        normalized_path,
+        caller_uid,
+        &caller_package,
+    )
 }
 
 /// 判定本次 open 是否**必须**由 MediaProvider 用户态接管，返回 true 表示需要清掉
@@ -451,14 +453,16 @@ pub fn should_force_userspace_for_private_owner_sqlite_path(path: &str) -> bool 
 /// 后端文件，维持「边车名字始终可解析」这一不变量（见
 /// [`ensure_empty_sqlite_sidecar`]）。
 ///
+/// 整族 `.db`/`-wal`/`-shm`/`-journal` 都必须与 `-shm` 一样摘掉原生直通：
+/// passthrough backing fd 上的 write/ftruncate 不更新 FUSE inode 的 size，而
+/// MediaProvider 的 `pf_getattr` 以无限 attr timeout 回复；只拦截 `-shm` 会让
+/// 同一库的主库/日志与共享内存分居两层缓存，另一侧永久读到旧 size 后判损坏。
+///
 /// 只有两种情况值得把原生直通摘掉：
 /// 1. 本次发现 `-shm` 边车毒化并已删除——必须让 MP 重新解析路径，由应用随后的
 ///    `O_CREAT` 拿到新 inode（沿用既有删除式自愈链）；
 /// 2. 该后端文件 MP 自己打得开（组位齐全，即模块与 MP 原生创建口径产出的常规入口）
-///    ——用户态接管才可能真正承担这次 IO，拦截与自愈也才有意义。
-///
-/// 以上两条都只针对 `-shm`：`-wal`/`-journal` 没有需要拦截的写入探针，补位之后
-/// 一律保持原生直通。
+///    ——用户态接管才可能真正承担这次 IO。
 ///
 /// 其余情况（健康但 owner-only、不可判定）一律保持直通：MP 的 FuseDaemon 用自己的
 /// 身份打开下层文件，owner-only 入口它必然 EACCES，硬拉回用户态等于把 EACCES 透传
@@ -469,13 +473,15 @@ pub fn prepare_private_owner_sqlite_sidecar(path: &str) -> bool {
         return false;
     };
 
-    if !should_force_private_owner_sqlite_for_owner(&owner_package, user_id) {
-        return false;
-    }
-
     let Some(backend_path) = sqlite_backend_path(&normalized_path) else {
         return false;
     };
+
+    // 与 [`should_force_userspace_for_private_owner_sqlite_path`] 同一门禁：MP 自己
+    // 打不开的 owner-only 入口必须保持直通，否则只会把 EACCES 透传给应用。
+    if !media_provider_can_open_backend(&backend_path) {
+        return false;
+    }
 
     // 边车名字必须始终可解析：`-wal`/`-journal`/`-shm` 缺失时先补 0 字节同名文件。
     // 不依赖 WAL：rollback journal 模式的库没有 `-shm`/`-wal`，但它同样会因为
@@ -487,20 +493,106 @@ pub fn prepare_private_owner_sqlite_sidecar(path: &str) -> bool {
     // 覆盖面：调用闸门（`hook::ops::open`）已覆盖 `-shm`/`-wal`/`-journal` 三类边车
     // 与 `open`/`openat` 两个入口，因此补位不再只服务 `-shm` 毒化自愈。补位本身只
     // 在「同级 `.db` 存在且边车缺失」时落文件，不会给尚未建库的目录造孤儿。
-    ensure_empty_sqlite_sidecar(&backend_path);
-
-    // 只有 `-shm` 需要把 FUSE 直通摘掉：它的 ftruncate/write 必须由用户态拦截，才能
-    // 识别并自愈尺寸与内容毒化。`-wal`/`-journal` 没有这类拦截需求——补位让名字重新
-    // 可解析之后保持原生直通，避免把它们的每次打开都拉进用户态多付一次 FUSE 往返。
-    if !is_sqlite_shm_sidecar_path(&normalized_path) {
-        return false;
+    //
+    // 补位只在属主开启重定向时落文件；跨属主只读访问不应凭空造边车。
+    if should_force_private_owner_sqlite_for_owner(&owner_package, user_id) {
+        ensure_empty_sqlite_sidecar(&backend_path);
     }
 
-    if prepare_sqlite_shm_backend(&normalized_path, &backend_path) {
+    if is_sqlite_shm_sidecar_path(&normalized_path)
+        && prepare_sqlite_shm_backend(&normalized_path, &backend_path)
+    {
         return true;
     }
 
-    media_provider_can_open_backend(&backend_path)
+    should_use_userspace_for_private_owner_sqlite(&normalized_path, &owner_package, user_id)
+}
+
+/// 应用明确 `O_CREAT` 一个自有 media SQLite 主库却拿到 ENOENT 时，补 0 字节同名
+/// 后端文件并允许调用方重试一次。
+///
+/// 这是主库版本的边车补位：Android 的 SQLite 损坏处理器删掉 `.db` 后，MP 可能仍
+/// 把该名字记成不可创建，同名 `O_CREAT` 恒 ENOENT，只有重启 MP 才恢复。调用点只在
+/// 「写意图 + `O_CREAT` + 本次 open 返回 ENOENT」时触发，因此不会给普通读取凭空造库；
+/// 目录不存在时直接放弃，父目录必须已存在。
+pub fn ensure_private_owner_sqlite_database_name(path: &str) -> bool {
+    let Some((normalized_path, owner_package, user_id)) = resolve_private_owner_sqlite_path(path)
+    else {
+        return false;
+    };
+    // 主库幽灵名称补位只属于自有 media 共享子树。data/obb 的真实 ENOENT 不能由
+    // SQLite 补位改写成“空库已存在”，否则会掩盖私有目录不可访问并留下错误落点。
+    let Some(media_package) = private_owner_media_package(&normalized_path) else {
+        return false;
+    };
+    if !paths::eq_ignore_case(media_package, &owner_package)
+        || !paths::is_sqlite_database_path(&normalized_path)
+        || !should_force_private_owner_sqlite_for_owner(&owner_package, user_id)
+    {
+        return false;
+    }
+    let Some(backend_path) = sqlite_backend_path(&normalized_path) else {
+        return false;
+    };
+    let backend = std::path::Path::new(&backend_path);
+    if backend.is_file() {
+        return true;
+    }
+    if !backend.parent().is_some_and(|parent| parent.is_dir()) {
+        return false;
+    }
+    create_empty_sqlite_file(&backend_path, u32::MAX, u32::MAX, 0o660)
+}
+
+/// 应用在自有 `Android/media/<pkg>/` 下 `mkdir` 得到 EEXIST/ENOENT、但后端目录
+/// 实际不存在时，补建同名后端目录。
+///
+/// 与主库补位同属“名字必须始终可解析”：目录被绕过 MP 的路径删除后，MP 的节点
+/// 簿记可能仍占着这个名字，应用重建 `XRadiant` 这类数据库父目录会失败。只处理
+/// 自有 media 子树，且父目录必须已存在；成功返回 true，调用方按 mkdir 成功处理。
+pub fn ensure_private_owner_media_directory(path: &str) -> bool {
+    let normalized_path = normalize_storage_path(path);
+    let user_id = paths::extract_user_id_from_storage_path(&normalized_path);
+    if user_id < 0 {
+        return false;
+    }
+    let Some(owner_package) = private_owner_media_package(&normalized_path) else {
+        return false;
+    };
+    if !should_force_private_owner_sqlite_for_owner(owner_package, user_id) {
+        return false;
+    }
+    let backend_path = writer::storage_to_data_media_path(&normalized_path);
+    if backend_path == normalized_path || !backend_path.starts_with("/data/media/") {
+        return false;
+    }
+    let backend = std::path::Path::new(&backend_path);
+    if backend.is_dir() {
+        return false;
+    }
+    if !backend.parent().is_some_and(|parent| parent.is_dir()) {
+        return false;
+    }
+    if std::fs::create_dir(backend).is_err() {
+        return false;
+    }
+    let _ = std::fs::set_permissions(backend, std::os::unix::fs::PermissionsExt::from_mode(0o775));
+    log::warn!(
+        "private owner media directory repaired path={} backend={}",
+        normalized_path,
+        backend_path
+    );
+    true
+}
+
+/// 从归一化存储路径解析 `Android/media/<pkg>/...` 的属主包名。
+fn private_owner_media_package(normalized_path: &str) -> Option<&str> {
+    let mut parts = normalized_path.trim_start_matches('/').split('/');
+    if parts.next()? != "Android" || parts.next()? != "media" {
+        return None;
+    }
+    let package = parts.next()?;
+    (!package.is_empty()).then_some(package)
 }
 
 /// 存储视图路径换算成 MediaProvider FuseDaemon 实际打开的后端（f2fs）路径。
@@ -649,9 +741,8 @@ fn prepare_sqlite_shm_backend(storage_path: &str, backend_path: &str) -> bool {
         // 与 `fuse_redirect::callbacks::heal_poisoned_sqlite_shm_backend` 同一不变量：
         // 删除毒化内容后立刻补 0 字节同名文件（SQLite 合法初生态），让名称始终可解析。
         // 否则 MediaProvider 会把这个名字记成不可创建，后续同名 `O_CREAT` 恒 ENOENT。
-        let placeholder = attrs.is_some_and(|(uid, gid, mode)| {
-            recreate_empty_sqlite_shm(backend_path, uid, gid, mode)
-        });
+        let placeholder = attrs
+            .is_some_and(|(uid, gid, mode)| create_empty_sqlite_file(backend_path, uid, gid, mode));
         log::info!(
             "heal sqlite shm backend removed storage={} backend={} placeholder={} size={} path={} backend_path={}",
             removed_storage,
@@ -719,7 +810,7 @@ fn unlink_path(path: &str) -> bool {
 ///
 /// MP 进程没有 `CAP_CHOWN`，还原属主可能失败；此时保留 MP 自建的文件本身是可接受的
 /// （本 ROM 上 MP 代写的 `Android/media` 文件正常就是 MP 属主，应用经 MP FUSE 仍可打开）。
-fn recreate_empty_sqlite_shm(path: &str, uid: u32, gid: u32, mode: u32) -> bool {
+fn create_empty_sqlite_file(path: &str, uid: u32, gid: u32, mode: u32) -> bool {
     let Ok(c_path) = CString::new(path) else {
         return false;
     };
@@ -748,7 +839,9 @@ fn recreate_empty_sqlite_shm(path: &str, uid: u32, gid: u32, mode: u32) -> bool 
 /// 缺失的 SQLite 边车（`-wal` / `-journal` / `-shm`）补一个 0 字节同名文件。
 ///
 /// 0 字节对这三种边车都是合法初生态：`-wal` 是空日志、`-journal` 表示没有热日志、
-/// `-shm` 是未初始化的 wal-index。`.db` 不在其列——空库与空边车语义完全不同，绝不补。
+/// `-shm` 是未初始化的 wal-index。主库不由本函数补位；只有调用方明确 `O_CREAT`
+/// 且首次 open 返回 ENOENT 时，才由 [`ensure_private_owner_sqlite_database_name`]
+/// 补一个 0 字节同名主库文件并重试。
 ///
 /// 触发条件要求同级 `.db` 存在：只有「库在、边车不在」才说明这是被删掉的边车，而不是
 /// 一个尚未建库的全新目录。属主保持 MediaProvider 自建口径（0660/media_rw）；MP 视图
@@ -775,7 +868,7 @@ fn ensure_empty_sqlite_sidecar(backend_path: &str) -> bool {
         return false;
     }
     // u32::MAX 落到 fchown 即 -1：不改属主，只落文件与权限位。
-    recreate_empty_sqlite_shm(backend_path, u32::MAX, u32::MAX, 0o660)
+    create_empty_sqlite_file(backend_path, u32::MAX, u32::MAX, 0o660)
 }
 
 fn fd_size(fd: libc::c_int) -> libc::off_t {

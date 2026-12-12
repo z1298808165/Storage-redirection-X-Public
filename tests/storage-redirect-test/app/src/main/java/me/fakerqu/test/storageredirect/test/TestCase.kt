@@ -79,6 +79,7 @@ enum class TestCase(val id: String) {
   FILE_LINK_DENIED("file_link_denied"),
   FILE_SYMLINK("file_symlink"),
   FILE_SYMLINK_DENIED("file_symlink_denied"),
+  SQLITE_OPEN("sqlite_open"),
   DOWNLOADMANAGER_ENQUEUE("downloadmanager_enqueue");
 
   fun getMediaType(): MediaStoreApi.MediaType? =
@@ -194,6 +195,7 @@ enum class TestCase(val id: String) {
   fun run(context: Context, args: TestCaseArgs = TestCaseArgs()): TestResult {
     val mediaStore = MediaStoreTestCases(context)
     val file = FileTestCases(context)
+    val sqlite = SqliteTestCases(context)
     return when (this) {
       ALL_EXCEPT_DELETE -> error("ALL must be handled by StorageRedirectTestRunner")
 
@@ -276,6 +278,7 @@ enum class TestCase(val id: String) {
       FILE_LINK_DENIED -> file.linkDenied(args)
       FILE_SYMLINK -> file.symlink(args)
       FILE_SYMLINK_DENIED -> file.symlinkDenied(args)
+      SQLITE_OPEN -> sqlite.open(args)
       DOWNLOADMANAGER_ENQUEUE -> file.downloadManagerEnqueue(args)
     }
   }

@@ -896,7 +896,15 @@ pub fn execute_mount_request(
         return false;
     }
     // companion 可能已在排队期间完成接入；持同一把锁核验后再决定是否摘除。
-    if recheck_current && queued_reload_is_current(request, start) {
+    if recheck_current
+        && !crate::mount::own_private_pending::is_pending(&request.package_name)
+        && queued_reload_is_current(request, start)
+        && !crate::mount::own_private_media_restore_is_stale(
+            request.pid,
+            request.uid,
+            &request.package_name,
+        )
+    {
         return true;
     }
     let started_ms = monotonic_ms();
@@ -1169,6 +1177,7 @@ fn handle_child_process(
         // "目标上没有本模块挂载"误判成需要重新注入的 Detached 状态。
         if cleanup.is_cleared() {
             let _ = mount_identity::remove(&request.package_name, request.pid);
+            crate::mount::own_private_pending::clear(&request.package_name);
         }
         let _ = send_mount_result(sock, if cleanup.is_cleared() { 0 } else { -1 });
         // SAFETY: sock 来自本进程已连接的 socketpair，且此处是唯一关闭路径。
@@ -1253,6 +1262,7 @@ fn handle_child_process(
             return false;
         }
         let _ = mount_identity::remove(&request.package_name, request.pid);
+        crate::mount::own_private_pending::clear(&request.package_name);
         let _ = send_mount_result(sock, 0);
         // SAFETY: sock 来自本进程已连接的 socketpair，且此处是唯一关闭路径。
         unsafe { close(sock) };

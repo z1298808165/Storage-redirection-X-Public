@@ -177,3 +177,11 @@ pub fn is_sqlite_sidecar_path(path: &str) -> bool {
     .iter()
     .any(|suffix| file_name.ends_with(suffix))
 }
+
+/// `path` 是否为 SQLite **主库本体**（不含 `-shm`/`-wal`/`-journal`）。
+///
+/// 主库只在调用方明确携带 `O_CREAT` 且本次 open 返回 ENOENT 时才补 0 字节同名文件；
+/// 读取路径不得用这个判定去补库，否则会把「库还没建」误当成幽灵节点。
+pub fn is_sqlite_database_path(path: &str) -> bool {
+    is_sqlite_database_or_sidecar_path(path) && !is_sqlite_sidecar_path(path)
+}

@@ -17,6 +17,8 @@ data class TestCaseArgs(
     val length: Long? = null,
     val mode: Int? = null,
     val keepPending: Boolean = false,
+    val keepArtifacts: Boolean = false,
+    val exerciseSidecars: Boolean = false,
     val url: String? = null,
     // 映射形态下下载代写落点在映射目标，请求路径的应用视图可能不可见；
     // 场景断言由脚本对映射目标与零穿透负责，用例仅校验下载状态。
@@ -39,6 +41,8 @@ data class TestCaseArgs(
     const val EXTRA_LENGTH = "length"
     const val EXTRA_MODE = "mode"
     const val EXTRA_KEEP_PENDING = "keep_pending"
+    const val EXTRA_KEEP_ARTIFACTS = "keep_artifacts"
+    const val EXTRA_EXERCISE_SIDECARS = "exercise_sidecars"
     const val EXTRA_URL = "url"
     const val EXTRA_REQUIRE_DESTINATION_VISIBLE = "require_destination_visible"
 
@@ -59,6 +63,14 @@ data class TestCaseArgs(
           mode = intent.getStringExtra(EXTRA_MODE)?.let(::parseMode),
           keepPending =
               intent.getStringExtra(EXTRA_KEEP_PENDING)?.lowercase()?.let {
+                it == "1" || it == "true" || it == "yes"
+              } ?: false,
+          keepArtifacts =
+              intent.getStringExtra(EXTRA_KEEP_ARTIFACTS)?.lowercase()?.let {
+                it == "1" || it == "true" || it == "yes"
+              } ?: false,
+          exerciseSidecars =
+              intent.getStringExtra(EXTRA_EXERCISE_SIDECARS)?.lowercase()?.let {
                 it == "1" || it == "true" || it == "yes"
               } ?: false,
           url = intent.getStringExtra(EXTRA_URL),
@@ -87,6 +99,8 @@ data class TestCaseArgs(
               EXTRA_LENGTH,
               EXTRA_MODE,
               EXTRA_KEEP_PENDING,
+              EXTRA_KEEP_ARTIFACTS,
+              EXTRA_EXERCISE_SIDECARS,
               EXTRA_URL,
               EXTRA_REQUIRE_DESTINATION_VISIBLE,
               me.fakerqu.test.storageredirect.receiver.TestCaseReceiver.EXTRA_TEST_CASE,

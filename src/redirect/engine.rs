@@ -659,19 +659,21 @@ fn process_system_writer_redirect(request: SystemWriterRedirectRequest<'_>) -> R
         );
     }
 
-    if is_data_media
-        && (is_system_writer_default_sandbox_path(
-            &resolved_path,
-            &effective_caller_package,
-            user_id,
-            &package_name,
-        ) || is_system_writer_android_private_storage_path(
-            &resolved_path,
-            &effective_caller_package,
-            user_id,
-            &package_name,
-        ))
-    {
+    // MediaProvider 通过恢复 bind 服务自有私有目录时，内部 open 仍可能是
+    // /storage/emulated/<user>/... 形态；它已经是本应用私有入口，不能再走
+    // writer fallback 映射到 Android/data/<pkg>/sdcard。否则应用经 MP 的读写会
+    // 再次落到沙盒镜像，和真实后端形成两棵目录树。
+    if is_system_writer_default_sandbox_path(
+        &resolved_path,
+        &effective_caller_package,
+        user_id,
+        &package_name,
+    ) || is_system_writer_android_private_storage_path(
+        &resolved_path,
+        &effective_caller_package,
+        user_id,
+        &package_name,
+    ) {
         return writer_trace.allow(
             "private_backend_input",
             &effective_caller_package,

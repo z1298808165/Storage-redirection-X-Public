@@ -352,8 +352,17 @@ where
         return result;
     }
 
-    let result = call_original(pathname);
-    let error_no = runtime::errno_for_result(result);
+    let mut result = call_original(pathname);
+    let mut error_no = runtime::errno_for_result(result);
+    if result < 0
+        && matches!(error_no, libc::EEXIST | libc::ENOENT)
+        && crate::hook::media_fuse::ensure_private_owner_media_directory(path_for_decision.as_ref())
+    {
+        // 后端目录已补建：对应用来说这次 mkdir 的目标已成立，按成功返回，避免
+        // SQLite 父目录因 MP 幽灵名字反复 EEXIST/ENOENT。
+        result = 0;
+        error_no = 0;
+    }
     if result == 0
         && hub.with_package_name(policy::is_system_writer_package)
         && !hub.is_monitor_only()

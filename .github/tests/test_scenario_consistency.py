@@ -184,7 +184,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         backend = section(
             policy,
             "fn real_backend_root_for_storage_rel(",
-            "/// 自有 media sqlite `-shm` 是否必须走宿主用户态通道",
+            "fn should_exclude_media_sqlite_passthrough_rel(",
         )
         # 自有 Android 私有目录必须从首次创建起固定使用真实存储根，不能按数据库族
         # 是否存在或 MediaProvider 视图状态在真实根与其它后端之间切换。
@@ -281,6 +281,118 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn("is_android_private_sqlite_relative_path", policy)
         self.assertIn("policy.should_heal_media_sqlite_shm_rel(&rel)", callbacks)
         self.assertIn("policy.should_heal_media_sqlite_shm_rel(&backend.rel)", callbacks)
+
+    def test_media_sqlite_passthrough_exclusion_covers_whole_family(self) -> None:
+        """同一库家族的 `.db`/`-wal`/`-shm`/`-journal` 必须同层。
+
+        passthrough backing fd 上的 write/ftruncate 不更新 FUSE inode 的 size，
+        而 MediaProvider 的 attr timeout 是无限的；只排除 `-shm` 会让另一条通道
+        永久读到旧 size，SQLite 判损坏后删库。这里钉住两个入口的判定集合。
+        """
+        policy = read("src/fuse_redirect/policy.rs")
+        exclude = section(
+            policy,
+            "fn should_exclude_media_sqlite_passthrough_rel(",
+            "fn should_exclude_passthrough_mmap_log_rel(",
+        )
+        self.assertIn("paths::is_sqlite_database_or_sidecar_path(rel)", exclude)
+        self.assertNotIn('ends_with("-shm")', exclude)
+        callbacks = read("src/fuse_redirect/callbacks.rs")
+        self.assertEqual(
+            callbacks.count(".should_exclude_media_sqlite_passthrough_rel(&backend.rel)"),
+            2,
+            "open 与 create 两个入口都必须使用整族 passthrough 排除",
+        )
+        self.assertNotIn("should_exclude_media_sqlite_shm_passthrough_rel", callbacks)
+
+    def test_media_provider_generation_change_refreshes_own_private_restore(self) -> None:
+        """MP 换代后必须重绑 `Android/media/<pkg>`，不能只看 mountinfo root 字符串。
+
+        旧恢复 bind 仍指向上一代 MP FUSE 连接，root 不变但 `major:minor` 已换代；
+        只比 root 会把陈旧连接当成“已恢复”，应用继续写旧视图，另一侧读新视图，
+        SQLite 因而读到旧 size。daemon 在 MP 从最后已知代际切换到新代际时刷新
+        当前运行且存在 media 目录的应用，恢复流程再按 dev 代际决定是否重绑。
+        """
+        targets = read("src/mount/apply_targets.rs")
+        apply = read("src/mount/apply.rs")
+        pending = read("src/mount/own_private_pending.rs")
+        daemon = read("src/daemon.rs")
+        self.assertIn("mountinfo_own_private_restore_layer_dev", targets)
+        self.assertIn("mountinfo_own_private_restore_layer_dev", apply)
+        self.assertIn("libc::major(metadata.dev())", apply)
+        self.assertIn("own private restore stale generation", apply)
+        self.assertIn("pub fn note_refresh", pending)
+        self.assertIn("media provider generation changed; queued own private refresh", daemon)
+        self.assertIn("note_refresh(&package)", daemon)
+        self.assertIn("own_private_media_dir_exists(&package)", daemon)
+        self.assertIn("static LAST_MEDIA_PROVIDER_GENERATION", daemon)
+        self.assertIn("preserved last known generation", daemon)
+        self.assertIn("|| self.media_restore_stale", daemon)
+        self.assertIn("own_private_pending::is_pending(&request.package_name)", read("src/daemon_mount.rs"))
+        mount = read("src/mount.rs")
+        self.assertIn("media restore source unavailable", mount)
+        self.assertIn("own private system view missing", apply)
+        self.assertIn("system view anchor is not media provider", apply)
+        self.assertIn("visible_mount_at", apply)
+
+    def test_sqlite_ghost_scenario_checks_real_media_restore(self) -> None:
+        source = read(".github/tests/run-storage-redirect-scenarios.ps1")
+        body = section(
+            source,
+            "function Invoke-SqliteSidecarGhostScenario {",
+            "function Add-ScenarioFailure {",
+        )
+        self.assertIn('"sqlite_open"', body)
+        self.assertIn("srxctl reconcile-app", body)
+        self.assertIn("media-bind-not-restored", body)
+        self.assertIn("file_path = $viewFile", body, "第二阶段必须复用同名库路径")
+        self.assertIn("exercise_sidecars = \"true\"", body)
+        self.assertIn("$backendFile-journal", body, "必须验证同名 -journal 后端节点")
+        bash = read(".github/tests/run-storage-redirect-scenarios.sh")
+        bash_body = section(
+            bash,
+            "run_sqlite_sidecar_ghost_scenario() {",
+            "# 场景 43：",
+        )
+        self.assertIn("srxctl reconcile-app", bash_body)
+        self.assertIn('[ "$restored" -eq 1 ]', bash_body)
+        self.assertIn('--es file_path "$view_file"', bash_body, "Bash 也必须复用同名库路径")
+        self.assertIn("--es exercise_sidecars true", bash_body)
+        self.assertIn("$backend_file-journal", bash_body)
+
+    def test_media_restore_accepts_view_directory_when_backend_is_missing(self) -> None:
+        """后端目录被绕过视图删除、MP 视图仍在时，不能跳过 media 恢复 bind。
+
+        这种幽灵目录下，只检查后端存在性会把应用留在 namespace 沙盒镜像里：
+        应用继续写 Android/data/<pkg>/sdcard/...，另一个进程经 MediaProvider
+        读取真实 Android/media/<pkg>，SQLite 两个视图无法共享页缓存与锁。
+        """
+        apply = read("src/mount/apply.rs")
+        body = section(
+            apply,
+            "let Some(anchor) = anchor.as_ref()",
+            "let restore_dev = mountinfo_own_private_restore_layer_dev(",
+        )
+        self.assertIn("backend_source_exists", body)
+        self.assertIn("view_source_exists", body)
+        self.assertIn("media_view_source", body)
+        self.assertIn("note_failure(", body)
+        self.assertLess(
+            body.index("let Some(anchor) = anchor.as_ref()"),
+            body.index("let media_view_source"),
+            "必须先确认系统视图锚点，未知状态不能当成目录不存在",
+        )
+        self.assertIn(
+            "if !backend_source_exists && !view_source_exists {",
+            body,
+            "只有视图与后端都不存在时才能跳过 media 恢复",
+        )
+        self.assertNotIn(
+            "if !fs::is_directory(&backend_source) {",
+            body,
+            "不能只按后端目录存在性跳过；幽灵视图目录仍需恢复",
+        )
+        self.assertIn("if backend_source_exists {", body)
 
     def test_system_writer_preserves_minimum_sqlite_shm_size(self) -> None:
         mutation = read("src/hook/ops/mutation/meta.rs")

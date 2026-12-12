@@ -2,13 +2,15 @@ use super::apply_targets::{
     build_allowed_real_source_candidates, build_mapping_source_roots, build_read_only_source_roots,
     collect_restored_read_only_excluded_children, detach_mount_if_present,
     is_covered_by_scoped_fuse_mount, mountinfo_device_for_target,
-    mountinfo_has_own_private_restore_layer, mountinfo_has_target, mountinfo_root_is_app_sandbox,
+    mountinfo_has_own_private_restore_layer, mountinfo_has_target,
+    mountinfo_own_private_restore_layer_dev, mountinfo_root_is_app_sandbox,
     namespace_mappings_outside_scoped_fuse, path_overlaps_mapping_request,
     path_shadows_mapping_request, read_mountinfo,
 };
 use super::map::PathMappingApplyOptions;
 use super::{MountPlanner, SystemViewClone, concrete_mount_fallback_parent};
 use crate::domain::PathMapping;
+use crate::mount::own_private_pending::PrivateRestoreKind;
 use crate::platform::{fs, module_paths, paths};
 
 /// Android 应用 uid 起点。低于该值的是系统 uid，不具备 app-specific 外部存储语义。
@@ -645,6 +647,10 @@ impl MountPlanner {
         for relative in private_roots {
             let storage_target = paths::join(storage_path, &relative);
             let is_media = relative.starts_with("Android/media/");
+            let Some(restore_kind) = PrivateRestoreKind::from_relative(&relative) else {
+                log::warn!("unknown own private restore kind: {}", relative);
+                continue;
+            };
             if scoped_fuse_roots
                 .iter()
                 .any(|root| paths::eq_ignore_case(&storage_target, root))
@@ -655,6 +661,9 @@ impl MountPlanner {
                     "skip own private restore (handled by scoped fuse): {}",
                     storage_target
                 );
+                // 该路径由 scoped FUSE 数据面负责，不再有 own-private 恢复待办；
+                // scoped FUSE 已接手该类别，清除该类别的旧失败/刷新标记。
+                crate::mount::own_private_pending::note_success(&self.package_name, restore_kind);
                 continue;
             }
 
@@ -686,7 +695,10 @@ impl MountPlanner {
                     &platform_restore_root,
                 ) {
                     log::debug!("own private already on backend view {}", storage_target);
-                    crate::mount::own_private_pending::note_success(&self.package_name);
+                    crate::mount::own_private_pending::note_success(
+                        &self.package_name,
+                        restore_kind,
+                    );
                     restored_count += 1;
                     continue;
                 }
@@ -699,7 +711,11 @@ impl MountPlanner {
                         fs::last_create_directory_errno()
                     );
                     let view_ready = fs::is_directory(storage_path);
-                    crate::mount::own_private_pending::note_failure(&self.package_name, view_ready);
+                    crate::mount::own_private_pending::note_failure(
+                        &self.package_name,
+                        view_ready,
+                        restore_kind,
+                    );
                     continue;
                 }
                 if !self.ensure_directory_exists(&storage_target, true) {
@@ -709,7 +725,11 @@ impl MountPlanner {
                         fs::last_create_directory_errno()
                     );
                     let view_ready = fs::is_directory(storage_path);
-                    crate::mount::own_private_pending::note_failure(&self.package_name, view_ready);
+                    crate::mount::own_private_pending::note_failure(
+                        &self.package_name,
+                        view_ready,
+                        restore_kind,
+                    );
                     continue;
                 }
                 // 直连后端时 mode 由应用自身 umask 决定：默认 0664/0660，但 SQLite 边车
@@ -735,7 +755,10 @@ impl MountPlanner {
                         "own private restored from backend f2fs target={}",
                         storage_target
                     );
-                    crate::mount::own_private_pending::note_success(&self.package_name);
+                    crate::mount::own_private_pending::note_success(
+                        &self.package_name,
+                        restore_kind,
+                    );
                     restored_count += 1;
                 } else {
                     log::warn!(
@@ -748,7 +771,11 @@ impl MountPlanner {
                     // 应用会一直停在沙盒镜像里（reconcile 只处理"挂载缺失"，不会发现
                     // 少了一层自有私有恢复）。
                     let view_ready = fs::is_directory(storage_path);
-                    crate::mount::own_private_pending::note_failure(&self.package_name, view_ready);
+                    crate::mount::own_private_pending::note_failure(
+                        &self.package_name,
+                        view_ready,
+                        restore_kind,
+                    );
                 }
                 continue;
             }
@@ -758,39 +785,60 @@ impl MountPlanner {
             // 下层文件（附加组 media_rw/ext_data_rw、CapEff=0），f2fs 直连层按 umask 落的
             // owner-only 入口它打不开（真机 2026-11-12：一次冷启 16 条 SQLITE_CANTOPEN）。
             //
-            // 只处理**已存在**的后端目录：原生行为下应用不写就没有这个目录，无条件 mkdir
-            // 会让每个被管理的应用在真实后端留一个空目录（2026-10-27 issue #2 实证：
-            // `Android/media` 下出现全量空目录）。
-            if !fs::is_directory(&backend_source) {
-                log::debug!(
-                    "own private media backend absent, skip restore: {}",
-                    backend_source
-                );
-                continue;
-            }
-            if !self.ensure_writable_mapped_directory(&backend_source, self.app_uid) {
-                log::debug!("own private media metadata fix skipped: {}", backend_source);
-            }
-            // 组位归一必须在把目录交回共享视图**之前**：owner-only 入口在系统视图里
-            // 连属主自己都打不开（原生同样打不开，这是 MP 的既有语义），应用侧表现就是
-            // PRAGMA journal_mode 阶段的 SQLITE_CANTOPEN。data/obb 已在上面同源补过。
-            self.normalize_own_private_sqlite_access(&backend_source);
-
+            // media 的目录是否存在必须同时看系统视图与后端：后端目录被绕过视图删除
+            // 时，MP 的 node 表仍可能保留同名视图目录。只看后端会把这种幽灵目录判成
+            // 应用从没写过 media，于是 namespace bind 继续把应用写入沙盒镜像；
+            // 另一个进程经 MP 读真实路径时看到的是另一棵目录树。只要视图目录存在，
+            // 就应该恢复这层 bind，由 MP hook 修复缺失的后端节点。
             let Some(anchor) = anchor.as_ref() else {
-                // media 的恢复依赖系统视图源：记失败让既有重试闭环（`own_private_pending`）
-                // 在锚点恢复可用后重跑，而不是静默跳过一整代（跨进程 SQLite 会退回两层
-                // 页缓存）。data/obb 走上面的后端直连，不参与这套预算。
+                // 没有系统视图锚点时无法判断 media 目录是否真的不存在；MP 启动窗口
+                // 必须保留重试，不能把未知状态当成“应用从未创建 media 目录”。
                 let view_ready = fs::is_directory(storage_path);
-                crate::mount::own_private_pending::note_failure(&self.package_name, view_ready);
+                crate::mount::own_private_pending::note_failure(
+                    &self.package_name,
+                    view_ready,
+                    restore_kind,
+                );
                 log::debug!(
                     "own private restore skipped (no system view anchor) target={}",
                     storage_target
                 );
                 continue;
             };
+            let media_view_source = paths::join(&anchor.user_view, &relative);
+            let backend_source_exists = fs::is_directory(&backend_source);
+            let view_source_exists = fs::is_directory(&media_view_source);
+            if !backend_source_exists && !view_source_exists {
+                log::debug!(
+                    "own private media absent on both view and backend, skip restore: view={} backend={}",
+                    media_view_source,
+                    backend_source
+                );
+                // 锚点已确认是当前 MediaProvider FUSE，且视图/后端都不存在：
+                // 应用确实没有 media 私有目录，没有需要交回系统视图的对象。
+                crate::mount::own_private_pending::note_success(&self.package_name, restore_kind);
+                continue;
+            }
+            if backend_source_exists {
+                if !self.ensure_writable_mapped_directory(&backend_source, self.app_uid) {
+                    log::debug!("own private media metadata fix skipped: {}", backend_source);
+                }
+                // 组位归一必须在把目录交回共享视图之前：owner-only 入口在系统视图里
+                // 连属主自己都打不开（原生同样打不开，这是 MP 的既有语义），应用侧表现就是
+                // PRAGMA journal_mode 阶段的 SQLITE_CANTOPEN。data/obb 已在上面同源补过。
+                self.normalize_own_private_sqlite_access(&backend_source);
+            }
             let source = paths::join(&anchor.user_view, &relative);
             if !fs::is_directory(&source) {
                 log::warn!("own private system view missing: {}", source);
+                // 源目录暂时缺失（MP 正在重建媒体目录）也必须进重试队列；只 warn 后
+                // continue 会让本次挂载静默结束，应用继续停在旧 bind 上直到重启。
+                let view_ready = fs::is_directory(storage_path);
+                crate::mount::own_private_pending::note_failure(
+                    &self.package_name,
+                    view_ready,
+                    restore_kind,
+                );
                 continue;
             }
             // 幂等：热重载与 reconcile 会重复进入这里，已经指向系统视图（与源同一
@@ -813,16 +861,56 @@ impl MountPlanner {
             // 误判成「未恢复」。mountinfo 判据不依赖任何路径解析，放在最前。
             // media 的幂等判据**只认系统视图形态**：它落在后端 root 本身就是错层
             // （跨进程 SQLite 会拿到 owner-only 边车），不能当成"已恢复"跳过。
-            if mountinfo_has_own_private_restore_layer(
+            let restore_dev = mountinfo_own_private_restore_layer_dev(
                 &mountinfo,
                 &storage_target,
                 &expected_restore_root,
-            ) || same_mount_identity(&storage_target, &source)
-            {
+            );
+            let source_dev = std::fs::metadata(&source).ok().map(|metadata| {
+                use std::os::unix::fs::MetadataExt as _;
+                format!(
+                    "{}:{}",
+                    libc::major(metadata.dev()),
+                    libc::minor(metadata.dev())
+                )
+            });
+            let restore_is_current = match (restore_dev, source_dev.as_deref()) {
+                // 取不到源 dev 时宁可少一次重绑，也不因无法判定而制造挂载抖动。
+                (Some(_), None) => {
+                    static UNKNOWN_SOURCE_DEV: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let seen =
+                        UNKNOWN_SOURCE_DEV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if seen <= 8 || seen.is_multiple_of(256) {
+                        log::warn!(
+                            "own private restore generation unknown target={} source={} seen={}",
+                            storage_target,
+                            source,
+                            seen
+                        );
+                    }
+                    false
+                }
+                (Some(old), Some(current)) => old == current,
+                (None, _) => false,
+            };
+            if restore_is_current || same_mount_identity(&storage_target, &source) {
                 log::debug!("own private already on system view {}", storage_target);
-                crate::mount::own_private_pending::note_success(&self.package_name);
+                crate::mount::own_private_pending::note_success(&self.package_name, restore_kind);
                 restored_count += 1;
                 continue;
+            }
+            if let (Some(old), Some(current)) = (restore_dev, source_dev.as_deref()) {
+                // 旧 bind 停在上一代 MediaProvider 连接上：先摘掉栈顶这一层，再由下面
+                // 的恢复流程重绑到当前系统视图。不摘会一层层叠加，且旧连接上的请求
+                // 可能无人应答。
+                log::warn!(
+                    "own private restore stale generation target={} old_dev={} current_dev={}",
+                    storage_target,
+                    old,
+                    current
+                );
+                detach_mount_if_present(&storage_target);
             }
             // metadata_operations_path 将 storage alias 转到 /data/media，因此这一步
             // 只保证**后端**目录存在（真实磁身上得先有 dentry，系统视图才有可绑的
@@ -836,7 +924,11 @@ impl MountPlanner {
                 // 视图未就绪（root 连存储根都解析不到）是 MP 窗口内的必然失败，
                 // 不消耗重试预算；就绪后仍失败才是要按预算放弃的真问题。
                 let view_ready = fs::is_directory(storage_path);
-                crate::mount::own_private_pending::note_failure(&self.package_name, view_ready);
+                crate::mount::own_private_pending::note_failure(
+                    &self.package_name,
+                    view_ready,
+                    restore_kind,
+                );
                 continue;
             }
 
@@ -861,7 +953,7 @@ impl MountPlanner {
                 log::info!("own private restored {}", storage_target);
                 // media 已交回 MediaProvider 视图：这条路径只服务跨进程 SQLite 的
                 // 同一层页缓存，失败与成功都要进重试闭环。
-                crate::mount::own_private_pending::note_success(&self.package_name);
+                crate::mount::own_private_pending::note_success(&self.package_name, restore_kind);
                 // **不做属主归一**：原生 MediaProvider FUSE 下文件的属主是创建者
                 // 应用 uid（A16 原生对照实证：9 月20 日微信经原生 FUSE 创建
                 // 的 `Android/media/com.tencent.mm` 属主为微信 uid，组 media_rw），
@@ -880,7 +972,11 @@ impl MountPlanner {
                 // 静默失败会直接回到两层页缓存分裂（真机表现为每隔若干次热重载
                 // 掉一次登录）。
                 let view_ready = fs::is_directory(storage_path);
-                crate::mount::own_private_pending::note_failure(&self.package_name, view_ready);
+                crate::mount::own_private_pending::note_failure(
+                    &self.package_name,
+                    view_ready,
+                    restore_kind,
+                );
                 log::warn!(
                     "own private restore failed target={} source={} bind_errno={} create_errno={}",
                     storage_target,
@@ -1184,6 +1280,7 @@ impl MountPlanner {
             if fs::is_directory(&anchor_root)
                 && clone.attach_at(&anchor_root)
                 && fs::is_directory(&user_view)
+                && is_media_provider_fuse_view(&user_view)
             {
                 log::debug!("system view anchor from clone root={}", anchor_root);
                 return Some(SystemViewAnchor {
@@ -1214,6 +1311,7 @@ impl MountPlanner {
         if same_mount_identity(&anchor_root, &probe)
             && anchor_generation_is_current(&anchor_root, &probe)
             && fs::is_directory(&paths::join(&user_view, "Android"))
+            && is_media_provider_fuse_view(&user_view)
         {
             // 既有锚点仍指向当前系统视图：直接复用，避免每轮摘挂抖动。返回值是
             // RAII 守卫，`Drop` 仍会按"临时锚点"语义在离开作用域时摘除。
@@ -1242,6 +1340,16 @@ impl MountPlanner {
         }
         if !fs::is_directory(&paths::join(&user_view, "Android")) {
             log::warn!("system view anchor incomplete anchor={}", anchor_root);
+            detach_mount_if_present(&anchor_root);
+            return None;
+        }
+        if !is_media_provider_fuse_view(&user_view) {
+            // MP 未就绪时 `/mnt/user/<user>/emulated/<user>` 是 tmpfs 占位层；把它
+            // 当系统视图绑定会让应用把 DB 写到 tmpfs，MP 恢复后两侧再次分裂。
+            log::warn!(
+                "system view anchor is not media provider fuse anchor={}",
+                anchor_root
+            );
             detach_mount_if_present(&anchor_root);
             return None;
         }
@@ -1990,6 +2098,30 @@ fn anchor_generation_is_current(anchor_root: &str, source: &str) -> bool {
         (Some(anchor_dev), Some(source_dev)) => anchor_dev == source_dev,
         _ => false,
     }
+}
+
+/// `path` 的栈顶挂载是否确实是 MediaProvider 的 FUSE 视图。
+///
+/// MP 未就绪时 `/mnt/user/<user>/emulated/<user>` 可能只是 tmpfs 占位层；把它当系统
+/// 视图绑定会把应用自己的 media 目录和 DB 写到 tmpfs，等 MP 起来后再次形成两层，
+/// 且数据实际不在 `/data/media`。只接受 `fuse` + `/dev/fuse`，其它形态一律让调用方
+/// 走既有重试闭环。
+fn is_media_provider_fuse_view(path: &str) -> bool {
+    let Some(content) = read_mountinfo() else {
+        return false;
+    };
+    let normalized = paths::normalize(path);
+    let mut entries = Vec::new();
+    for line in content.lines() {
+        let Some(entry) = crate::platform::mountinfo::parse_entry(line) else {
+            continue;
+        };
+        entries.push(entry);
+    }
+    // MP 的挂载点是 `/mnt/user/<user>/emulated`，`<user>` 只是它的子目录；必须按
+    // 路径所属的最近挂载判断，不能用 target 精确相等，否则 MP 就绪时也会误拒。
+    crate::platform::mountinfo::visible_mount_at(&entries, &normalized)
+        .is_some_and(|entry| entry.fs_type == "fuse" && entry.source == "/dev/fuse")
 }
 
 /// 两个路径是否指向同一个挂载对象。///
