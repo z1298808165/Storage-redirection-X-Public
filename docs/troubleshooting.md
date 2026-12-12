@@ -239,8 +239,11 @@ E/SQLiteDatabase: Failed to open database '.../XRadiant.db'.
 - 补不齐的（例如被其它绕过系统视图的写入路径持续产生）仍按
   `own private sqlite entries unserviceable by system view count=... sample=...`（详细日志级别）
   上报数量与样本路径，便于定位来源；
-- MP 侧 sqlite 干预只在 MP 自己打得开该入口时才接管，`-shm` 毒化检查改走 `O_PATH` 尺寸判定，
-  owner-only 入口不再拖垮毒化自愈链。
+- MP 侧 sqlite 干预只在 MP 自己打得开该入口时才接管；`.db`/`-wal`/`-shm`/`-journal`
+  整族都不再走 passthrough。passthrough 写入不更新 FUSE inode 的 size，而 MP 的
+  `pf_getattr` 以无限 attr timeout 回复，只隔离 `-shm` 会让同一库的另一半长期读到旧
+  size，SQLite 判 `database disk image is malformed` 后删库。`-shm` 毒化检查仍走
+  `O_PATH` 尺寸判定，owner-only 入口保持直通，不会把 EACCES 透传给应用。
 
 历史遗留 owner-only 边车的手工处置（任选其一，都由应用自己重建即可，不要手改主库权限）：
 
@@ -253,8 +256,9 @@ adb shell "su -c 'rm -f /storage/emulated/0/Android/media/<pkg>/<dir>/<db>.db-sh
 **只走视图路径，不要从后端删。** `rm /data/media/.../<db>.db-shm` 绕过 MediaProvider 的节点
 簿记，会把这个名字记成「不可创建」：之后同名 `O_CREAT` 恒 `ENOENT`，同目录换个新名字立刻成功，
 只有重启 MediaProvider 才恢复（2026-11-25 真机复现）。模块的两处 `-shm` 自愈已改为
-「删除后立即补 0 字节同名文件」，并会在主库存在时把缺失的 `-wal`/`-journal`/`-shm` 一并补位
-（`.db` 不补），因此不再产生该状态（回归：设备场景 45）；手工处置同样请只走视图路径。
+「删除后立即补 0 字节同名文件」，并会在主库存在时把缺失的 `-wal`/`-journal`/`-shm` 一并补位；
+主库本体会在应用明确 `O_CREAT` 且首次 open 返回 `ENOENT` 时补 0 字节同名文件并重试一次
+（不会在纯读取时凭空造库）。因此不再产生该状态（回归：设备场景 45）；手工处置同样请只走视图路径。
 
 `own private view mount point unavailable ... root_dir= android_dir=` 与 `own private view
 snapshot ...`：恢复在冷启动首轮挂载时失败了。这不是权限问题——快照里如果
@@ -262,14 +266,28 @@ snapshot ...`：恢复在冷启动首轮挂载时失败了。这不是权限问�
 说明视图本身在位，拒绝来自 **MediaProvider 的 FUSE 层**（它只服务自己注册过的
 uid/pid，模块 fork 出的挂载子进程无论 root 还是降权到应用 uid 都拿不到解析）。
 MediaProvider 就绪窗口在冷开机后可达数分钟，窗口内恢复必然失败。模块会把失败记进
-`tmp/own_private_pending/<包名>` 并按退避（3s×3→15s→30s）把该包重新排进增量挂载，
-成功后标记自动删除；日志按 `own private restore retry pkg=... round=N` /
-`own private restored` 追踪。预算分两类：窗口内的必然失败（快照里 `root_view` 链
-不可达）不消耗预算、只按轮次退避（总轮数上限 120，约 55 分钟）；视图就绪后仍失败
-才计入 20 次的放弃预算。若出现 `retry exhausted`，按 `ready_failures=` 区分：为 0
-说明是窗口过长，非 0 说明恢复存在数据面/锚点层面的真问题，需按快照进一步定位。窗口期内应用仍可经模块数据面访问自有 media 子树（功能不受影响），只是
-跨进程共享（如 XRadiant 这类被其它进程消费的 sqlite 库）要等恢复落位后才回到同一层
-内核缓存。
+`tmp/own_private_pending/<包名>` 并按退避（3s×4→15s→60s→5min）持续重新排进增量挂载，
+不再按固定次数放弃；成功后标记自动删除。日志按
+`own private restore retry pkg=... round=N` / `own private restored` 追踪。窗口内的
+必然失败只推进轮次，不增加 `ready_failures`；视图就绪后仍失败才增加该计数，用于进一步
+拉长退避和区分问题类型。`ready_failures=0` 时优先检查 MP 就绪窗口，非 0 时按快照检查
+数据面/锚点。MediaProvider 视图目录仍在、只是后端目录被绕过视图删除时也会恢复 media
+bind，不能仅因后端目录缺失就跳过；否则应用会继续写 namespace 沙盒镜像，而另一进程经
+MP 读取真实媒体目录。pending marker 同时记录 `rounds`、`ready_failures` 和
+`pending_mask`（data/media/obb 与 refresh 原因位），单一目录恢复成功不会清掉其它目录的失败重试。
+MediaProvider 自己处理这类私有入口时也必须按
+`private_backend_input` 放行，不能再次套用 writer fallback；否则恢复 bind 虽在位，
+内部 open 仍会落回 `Android/data/<pkg>/sdcard` 镜像。
+
+MediaProvider 自行重启/崩溃换代后，已成功的 `Android/media/<pkg>` 恢复 bind 仍指向
+上一代 FUSE 连接；`mountinfo` 的 `root` 字符串不变，挂载状态文件也仍然健康，旧实现
+因此会把它误判成“已恢复”，应用继续写旧视图，另一侧读新视图。现在 daemon 在每轮
+reconcile 都比较 MediaProvider PID 集合，变化时给当前运行且存在自有 media 目录的应用排队刷新；恢复流程再
+按恢复 bind 的 `major:minor` 与当前系统视图比较，不一致就摘掉旧 bind 重绑。现场日志：
+`media provider generation changed; queued own private refresh count=...` 与
+`own private restore stale generation target=... old_dev=... current_dev=...`。
+周期 reconcile 是 5 分钟安全网；配置变化、应用重挂或 `srxctl reconcile-app` 会立即触发
+同一判据。
 
 ## 公共存储里凭空多出应用自己的目录（沙盒根组漂移）
 
