@@ -16,7 +16,7 @@ use super::metadata::{
     fix_existing_path_metadata, last_errno, rename_noreplace, truncate_path, utimens_path,
 };
 use super::perf::DirectoryCacheMissReason;
-use super::policy::OperationKind;
+use super::policy::{OperationKind, RedirectPolicy};
 use super::{
     ATTR_TTL, CachedDirCandidates, DIR_CANDIDATE_CACHE_TTL, DirEntry, DirEntryCandidate,
     DirectorySourceSignature, DirectorySourceState, ENTRY_TTL, FUSE_READ_BUFFER, FuseRedirectFs,
@@ -37,8 +37,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Instant, SystemTime};
 
 /// sqlite `-shm` 边车的最小合法尺寸（一个 wal-index 区域）。
@@ -233,6 +233,66 @@ fn sqlite_shm_wal_index_stale(real_shm_path: &Path) -> bool {
 
 /// backend 单次 pwrite 短写后被循环补写观测到的累计次数。
 static SHORT_WRITE_RECOVERED: AtomicU64 = AtomicU64::new(0);
+
+/// 自有 media SQLite 走到宿主 FUSE，说明 `Android/media/<pkg>` 的 MP 恢复 bind
+/// 当前不在位（在位时请求会被子挂载截走）。这是两层页缓存分裂的前置条件，必须
+/// 让现场一眼可见，而不是等应用报 `SQLITE_CORRUPT` 再反推。
+fn warn_host_fuse_media_sqlite(policy: &RedirectPolicy, rel: &str, op: &str) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 8 || seen.is_multiple_of(256) {
+        log::warn!(
+            "media sqlite reached host fuse before mp restore pkg={} rel={} op={} seen={}",
+            policy.package_name,
+            rel,
+            op,
+            seen
+        );
+    }
+}
+
+/// 同一包 2 秒内只排一次重挂，避免 SQLite 重试风暴把标记目录写爆。
+fn should_refresh_media_sqlite_restore(package: &str) -> bool {
+    static LAST_REFRESH: LazyLock<Mutex<HashMap<String, i64>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let now = crate::platform::paths::monotonic_ms();
+    let Ok(mut last) = LAST_REFRESH.try_lock() else {
+        return false;
+    };
+    if last
+        .get(package)
+        .is_some_and(|last_ms| now.saturating_sub(*last_ms) < 2_000)
+    {
+        return false;
+    }
+    if last.len() >= 256 {
+        last.clear();
+    }
+    last.insert(package.to_owned(), now);
+    true
+}
+
+/// 完整存储视图上，自有 media SQLite 走到宿主 FUSE = MP 恢复 bind 不在位。
+///
+/// 这里必须拒绝而不是继续写 `private_real_root`：另一侧会经 MP 读同一路径，两层
+/// inode/页缓存不同，SQLite 会把旧 size 判成损坏。`EAGAIN` 是可重试语义，应用
+/// 重开时若 bind 已恢复就会落到正确的 MP 层；同时排一次刷新让 daemon 尽快重挂。
+fn refuse_host_fuse_media_sqlite(policy: &RedirectPolicy, rel: &str, op: &str) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 8 || seen.is_multiple_of(256) {
+        log::warn!(
+            "media sqlite refused on host fuse before mp restore pkg={} rel={} op={} errno=EAGAIN seen={}",
+            policy.package_name,
+            rel,
+            op,
+            seen
+        );
+    }
+    if should_refresh_media_sqlite_restore(&policy.package_name) {
+        crate::mount::own_private_pending::note_refresh(&policy.package_name);
+    }
+}
 
 /// 把 `data` 完整写入 backend 的 `offset`，返回写入总长度（恒等于 `data.len()`）。
 ///
@@ -823,6 +883,16 @@ impl Filesystem for FuseRedirectFs {
             reply.error(Errno::ENOENT);
             return;
         }
+        let media_sqlite_userspace_only =
+            policy.should_exclude_media_sqlite_passthrough_rel(&backend.rel);
+        if media_sqlite_userspace_only {
+            if policy.is_full_storage_view() {
+                refuse_host_fuse_media_sqlite(policy.as_ref(), &backend.rel, "open");
+                reply.error(Errno::EAGAIN);
+                return;
+            }
+            warn_host_fuse_media_sqlite(policy.as_ref(), &backend.rel, "open");
+        }
         let mut open_flags = flags.0 | libc::O_CLOEXEC;
         open_flags &= !libc::O_CREAT;
         let file = match Self::open_backend_file(&backend.path, open_flags, 0) {
@@ -859,13 +929,12 @@ impl Filesystem for FuseRedirectFs {
                 self.requester_attribution(req, &policy).as_ref(),
             );
         }
-        // `-shm` 禁止 passthrough：setattr 的 ftruncate 钳制只覆盖 FUSE SETATTR 通道，
-        // passthrough backing fd 上的 ftruncate 绕过宿主直落 f2fs，应用 WAL 能力探针
-        // 会借此反复制造毒化 inode（自愈只能救到下一次打开）。
-        let shm_userspace_only = policy
-            .should_exclude_media_sqlite_shm_passthrough_rel(&backend.rel)
+        // SQLite 家族禁止 passthrough：passthrough backing fd 上的 write/ftruncate
+        // 绕过宿主直落 f2fs，不更新 FUSE inode 的 size；只排 `-shm` 会让 `.db`/`-wal`
+        // 与另一条通道各持一代缓存，SQLite 读到旧 size 后判损坏并删库。
+        let passthrough_excluded = media_sqlite_userspace_only
             || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
-        if self.passthrough_enabled.load(Ordering::Relaxed) && !shm_userspace_only {
+        if self.passthrough_enabled.load(Ordering::Relaxed) && !passthrough_excluded {
             match self.backing_for_open_file(fh, &file, || reply.open_backing(&file)) {
                 Ok(backing) => {
                     reply.opened_passthrough(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE, &backing)
@@ -1495,6 +1564,16 @@ impl Filesystem for FuseRedirectFs {
             backend.is_app_private_backend,
             false,
         );
+        let media_sqlite_userspace_only =
+            policy.should_exclude_media_sqlite_passthrough_rel(&backend.rel);
+        if media_sqlite_userspace_only {
+            if policy.is_full_storage_view() {
+                refuse_host_fuse_media_sqlite(policy.as_ref(), &backend.rel, "create");
+                reply.error(Errno::EAGAIN);
+                return;
+            }
+            warn_host_fuse_media_sqlite(policy.as_ref(), &backend.rel, "create");
+        }
         let file = match Self::open_backend_file_for_create(
             &backend.path,
             flags | libc::O_CREAT | libc::O_CLOEXEC,
@@ -1570,13 +1649,11 @@ impl Filesystem for FuseRedirectFs {
             fh
         };
         policy.emit_monitor_create(&backend, self.requester_attribution(req, &policy).as_ref());
-        // 与 open 同理：新建的 `-shm` 也不得给 passthrough backing，否则应用首个
-        // WAL 能力探针（自愈重建后必然紧随一次建连）就会把全新 inode 再次截成
-        // 毒化尺寸，自愈循环永不收敛。
-        let shm_userspace_only = policy
-            .should_exclude_media_sqlite_shm_passthrough_rel(&backend.rel)
+        // 与 open 同理：新建的 SQLite 主库/边车也不得给 passthrough backing，否则
+        // 首个写操作就把 inode 交回内核直通，另一条通道再次读到旧 size。
+        let passthrough_excluded = media_sqlite_userspace_only
             || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
-        if self.passthrough_enabled.load(Ordering::Relaxed) && !shm_userspace_only {
+        if self.passthrough_enabled.load(Ordering::Relaxed) && !passthrough_excluded {
             match self.backing_for_open_file(fh, &file, || reply.open_backing(&file)) {
                 Ok(backing) => {
                     reply.created_passthrough(

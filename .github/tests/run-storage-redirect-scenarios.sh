@@ -776,7 +776,7 @@ scenario_title() {
     42) echo "文件变更生命周期：沙盒、放行、映射与前缀相邻路径的变更、元数据和链接语义" ;;
     43) echo "存储视图根条目集合与系统视图逐项一致：根级隐藏 MediaProvider 内部目录且不返回点条目" ;;
     44) echo "监视接管：未配置规则的应用在他人规则变更后被接入模块视图，其根条目集合仍与系统视图逐项一致" ;;
-    45) echo "SQLite 边车幽灵节点：-journal 名字被绕过视图删除后仍可重新创建，无需重启 MediaProvider" ;;
+    45) echo "SQLite 幽灵名称与自有 media bind：后端目录被绕过视图删除后恢复且无需重启 MediaProvider" ;;
   esac
 }
 
@@ -5184,7 +5184,42 @@ run_sandbox_root_metadata_scenario() {
 run_sqlite_sidecar_ghost_scenario() {
   local scenario="$1"
   local label="scenario-${scenario}"
-  adb_su "printf %s '$SRT_SIDECAR_HELPER' | base64 -d | sh -s -- run '$APP_ID' '$SRT_MARKER_DIR'"
+  local first_output="${SRT_ARTIFACT_DIR}/${label}-media-ghost-first-result.txt"
+  local second_output="${SRT_ARTIFACT_DIR}/${label}-media-ghost-second-result.txt"
+  local first_line view_file view_dir backend_file backend_dir sandbox_dir
+  local second_line second_view pid restored attempt
+
+  run_service_case "$scenario" "media-ghost-first" "sqlite_open" "^PASS \[sqlite_open\]" --es keep_artifacts true --es exercise_sidecars true >/dev/null || return 1
+  first_line="$(grep "^PASS \[sqlite_open\]" "$first_output" | tail -1)"
+  view_file="$(printf "%s\n" "$first_line" | sed -n "s/.*opened path=\([^ ]*\).*/\1/p")"
+  [ -n "$view_file" ] || return 1
+  view_dir="$(dirname "$view_file")"
+  backend_file="$(printf "%s" "$view_file" | sed "s#^/storage/emulated/0#/data/media/0#")"
+  backend_dir="$(dirname "$backend_file")"
+  sandbox_dir="${BACKEND_ROOT}/Android/data/${APP_ID}/sdcard${view_dir#/storage/emulated/0}"
+  adb_su "test -f '$backend_file' && test -f '$backend_file-journal' && test ! -e '$sandbox_dir/data.db' && test ! -e '$sandbox_dir/data.db-journal'" >/dev/null || return 1
+  adb_su "rm -rf '$backend_dir' && test ! -e '$backend_dir'" >/dev/null || return 1
+  adb_su "/data/adb/modules/storage.redirect.x/bin/srxctl reconcile-app '$APP_ID'" >/dev/null || return 1
+
+  restored=0
+  for attempt in $(seq 1 20); do
+    pid="$(app_pid)"
+    if [ -n "$pid" ] && adb_su "grep -F ' /storage/emulated/0/Android/media/$APP_ID ' '/proc/$pid/mountinfo' | grep -F ' /0/Android/media/$APP_ID ' | grep -F ' fuse /dev/fuse '" >/dev/null 2>&1; then
+      restored=1
+      break
+    fi
+    sleep_ms 250
+  done
+  [ "$restored" -eq 1 ] || return 1
+
+  # 复用第一阶段的文件路径：后端目录已被绕过视图删除，但 MP 可能还记着这个
+  # 主库/边车名字；第二次 sqlite_open 必须从应用视图重新建立同名数据库。
+  run_service_case "$scenario" "media-ghost-second" "sqlite_open" "^PASS \[sqlite_open\]" --es keep_artifacts true --es file_path "$view_file" --es exercise_sidecars true >/dev/null || return 1
+  second_line="$(grep "^PASS \[sqlite_open\]" "$second_output" | tail -1)"
+  second_view="$(printf "%s\n" "$second_line" | sed -n "s/.*opened path=\([^ ]*\).*/\1/p")"
+  [ "$second_view" = "$view_file" ] || return 1
+  adb_su "test -f '$backend_file' && test -f '$backend_file-journal' && test ! -e '$sandbox_dir/data.db' && test ! -e '$sandbox_dir/data.db-journal'" >/dev/null || return 1
+  adb_su "rm -rf '$view_dir' '$backend_dir'" >/dev/null || true
 }
 
 # 场景 43：存储视图根的条目集合必须与系统视图逐项一致。

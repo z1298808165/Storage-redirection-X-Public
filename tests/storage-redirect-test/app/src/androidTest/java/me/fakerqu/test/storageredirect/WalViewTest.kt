@@ -109,6 +109,21 @@ class WalViewTest {
         }
       }
       assertEquals(listOf("1", "2", "3"), peer("observe", false))
+
+      // 删除后同名重建必须成功：Android 的 SQLite 损坏处理器会删掉主库，若另一侧
+      // 仍把该名字记成不可创建，重建会一直 SQLITE_CANTOPEN，只有重启 MP 才恢复。
+      assertTrue(SQLiteDatabase.deleteDatabase(file))
+      assertFalse(file.exists())
+      SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+        assertTrue(db.enableWriteAheadLogging())
+        db.execSQL("CREATE TABLE commits(seq INTEGER PRIMARY KEY)")
+        db.execSQL("INSERT INTO commits VALUES(4)")
+        db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use {
+          assertTrue(it.moveToFirst())
+          assertEquals(0, it.getInt(0))
+        }
+      }
+      assertEquals(listOf("4"), peer("observe", false))
     } finally {
       if (createdDirectory) {
         SQLiteDatabase.deleteDatabase(file)

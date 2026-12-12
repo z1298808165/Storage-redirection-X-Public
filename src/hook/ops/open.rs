@@ -287,8 +287,23 @@ where
     // 而原生 open 不做任何额外的存在性查询。
     let existed_before =
         hub.is_monitor_enabled() && std::path::Path::new(final_path.as_ref()).exists();
+    let sqlite_database_create = monitor::has_write_intent_flags(flags)
+        && flags & libc::O_CREAT != 0
+        && !is_redirected
+        && paths::is_sqlite_database_path(path_for_decision.as_ref());
     let mut result = call_original(call_target.path);
     let mut error_no = runtime::errno_for_result(result);
+
+    if result < 0
+        && error_no == libc::ENOENT
+        && sqlite_database_create
+        && crate::hook::media_fuse::ensure_private_owner_sqlite_database_name(
+            path_for_decision.as_ref(),
+        )
+    {
+        result = call_original(call_target.path);
+        error_no = runtime::errno_for_result(result);
+    }
 
     if let Some(retry) = maybe_retry_system_writer_read_fallback(
         hub,
@@ -412,8 +427,24 @@ where
     if is_system_writer && paths::is_sqlite_sidecar_path(path_for_decision.as_ref()) {
         crate::hook::media_fuse::prepare_private_owner_sqlite_sidecar(path_for_decision.as_ref());
     }
+    let sqlite_database_create = monitor::has_write_intent_flags(flags)
+        && flags & libc::O_CREAT != 0
+        && !is_redirected
+        && paths::is_sqlite_database_path(path_for_decision.as_ref());
     let mut result = call_original(call_target.dirfd, call_target.path);
     let mut error_no = runtime::errno_for_result(result);
+
+    if result < 0
+        && error_no == libc::ENOENT
+        && sqlite_database_create
+        && crate::hook::media_fuse::ensure_private_owner_sqlite_database_name(
+            path_for_decision.as_ref(),
+        )
+    {
+        result = call_original(call_target.dirfd, call_target.path);
+        error_no = runtime::errno_for_result(result);
+    }
+
     if let Some(retry) = maybe_retry_system_writer_read_fallback(
         hub,
         op_name,

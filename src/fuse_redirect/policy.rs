@@ -1601,6 +1601,15 @@ impl RedirectPolicy {
         self.normalized_full_storage_rel(rel).is_empty()
     }
 
+    /// 本会话是否是**完整存储视图**（而不是 `Android/media/<pkg>` 之类的 scoped 根）。
+    ///
+    /// 宿主 FUSE 的 SQLite fail-closed 只应作用于完整视图：scoped 根可能被用户显式
+    /// 配置为错误层，不能把那条既有行为顺带改掉。视图根上提后挂载根是用户根的父级，
+    /// relative_child_path 同样得到空串，因此两种完整视图形态都收敛到这一个判据。
+    pub(super) fn is_full_storage_view(&self) -> bool {
+        self.mount_rel.is_empty()
+    }
+
     pub(super) fn real_backend_for_rel(&self, rel: &str) -> PathBuf {
         let rel = self.normalized_full_storage_rel(rel);
         self.real_backend_for_storage_rel(&rel)
@@ -1648,16 +1657,26 @@ impl RedirectPolicy {
         }
     }
 
-    /// 自有 media sqlite `-shm` 是否必须走宿主用户态通道（禁止 passthrough backing）。
+    /// 自有 media SQLite 家族是否必须走宿主用户态通道（禁止 passthrough backing）。
     ///
-    /// `-shm` 的毒化防御（ftruncate 钳制）只覆盖 FUSE SETATTR 通道；passthrough
-    /// backing fd 上的 ftruncate 绕过宿主直落 f2fs。应用的 WAL 能力探针恰以截小
-    /// `-shm` 判定介质可用性，放行 passthrough 会让每次建连的探针重新制造毒化
-    /// inode，自愈只能救到下一次打开——表现就是跨应用共享库反复掉登录。
-    /// 与 [`Self::should_heal_media_sqlite_shm_rel`] 同一判定集合（纯路径形态，
-    /// 不含尺寸）。
-    pub(super) fn should_exclude_media_sqlite_shm_passthrough_rel(&self, rel: &str) -> bool {
-        self.should_heal_media_sqlite_shm_rel(rel)
+    /// 不能只排除 `-shm`：passthrough backing fd 上的 `write`/`ftruncate` 直接落
+    /// f2fs，不会更新 FUSE 内核 inode 的 `i_size` 与属性缓存；同一库的 `.db`、
+    /// `-wal`、`-journal` 只要有一个成员还在 passthrough，另一条通道（用户态
+    /// FUSE 或 MediaProvider FUSE）就可能长期持有旧 size，SQLite 会据此判定
+    /// `database disk image is malformed` 并删库。MediaProvider 的 `pf_getattr`
+    /// 以无限 attr timeout 回复，外部写入不会让它自然过期，因此必须从写入口
+    /// 保证整族同层，而不是依赖缓存超时。
+    ///
+    /// 判定集合：只限本会话自有 `Android/media/<pkg>/` 下的 SQLite 主库与边车。
+    /// 跨属主 media 访问必须保持真实视图；其 `-shm` 毒化自愈判据仍由
+    /// [`Self::should_heal_media_sqlite_shm_rel`] 单独维护，两者不能共用集合。
+    pub(super) fn should_exclude_media_sqlite_passthrough_rel(&self, rel: &str) -> bool {
+        // 这里只处理本会话自己的 media SQLite。跨属主访问（例如 peer 应用经 MP
+        // 读取另一个应用的 Android/media）必须继续走真实视图；把它一并
+        // fail-closed 会让正常的跨应用共享读取收到 EAGAIN。跨属主 `-shm` 的毒化
+        // 自愈仍由 should_heal_media_sqlite_shm_rel 单独负责。
+        is_own_media_sqlite_relative_path(rel, &self.package_name)
+            && paths::is_sqlite_database_or_sidecar_path(rel)
     }
 
     /// 是否应把 mmap 密集日志库的文件排除出 passthrough（强制用户态通道）。

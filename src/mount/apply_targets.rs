@@ -254,16 +254,43 @@ pub(super) fn mountinfo_has_own_private_restore_layer(
     target: &str,
     expected_root: &str,
 ) -> bool {
+    mountinfo_own_private_restore_layer_dev(content, target, expected_root).is_some()
+}
+
+/// 返回 `target` 上 root 精确等于 `expected_root` 的恢复 bind 的超级块设备号。
+///
+/// 恢复 bind 的幂等判据不能只看 root 字符串：MediaProvider 重启后，旧 bind 仍指向
+/// 上一代 FUSE 连接，root 字符串不变，但 `major:minor` 已经换代。只比 root 会把
+/// 陈旧连接当成“已恢复”，应用继续写旧 MP 视图，另一侧读新视图，最终 SQLite 读到
+/// 旧 size 后判损坏。调用方拿到 dev 后与当前系统视图源的 dev 比较，不一致就重绑。
+pub(super) fn mountinfo_own_private_restore_layer_dev<'a>(
+    content: &'a str,
+    target: &str,
+    expected_root: &str,
+) -> Option<&'a str> {
     let normalized_target = paths::normalize(target);
-    content.lines().any(|line| {
+    let mut matches = Vec::new();
+    for line in content.lines() {
         let Some(entry) = mountinfo::parse_entry(line) else {
-            return false;
+            continue;
         };
-        paths::eq_ignore_case(
+        if !paths::eq_ignore_case(
             &paths::normalize(&mountinfo::unescape_field(entry.target)),
             &normalized_target,
-        ) && paths::eq_ignore_case(&mountinfo::unescape_field(entry.root), expected_root)
-    })
+        ) || !paths::eq_ignore_case(&mountinfo::unescape_field(entry.root), expected_root)
+        {
+            continue;
+        }
+        matches.push(entry);
+    }
+    // 同一路径可能叠着多代恢复 bind（失败重试或 MP 多次重启）；必须按父链取栈顶，
+    // 不能按文件序取第一条，否则会拿旧层 dev 与新 MP 比较，导致误判/反复重绑。
+    mountinfo::topmost_by_stack(
+        &matches,
+        |entry| entry.mount_id,
+        |entry| entry.parent_mount_id,
+    )
+    .map(|entry| entry.dev)
 }
 
 pub(super) fn detach_mount_if_present(target: &str) {

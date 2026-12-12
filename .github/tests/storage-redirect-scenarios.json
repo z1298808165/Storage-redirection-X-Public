@@ -267,8 +267,8 @@
     {
       "id": 45,
       "config_mode": "auto",
-      "bash_title": "SQLite 边车幽灵节点：-journal 名字被绕过视图删除后仍可重新创建，无需重启 MediaProvider",
-      "powershell_title": "sqlite sidecar ghost node: journal name stays creatable after backend-only removal without restarting MediaProvider"
+      "bash_title": "SQLite 幽灵名称与自有 media bind：后端目录被绕过视图删除后恢复且无需重启 MediaProvider",
+      "powershell_title": "sqlite ghost names and own media bind: backend-only removal recovers without restarting MediaProvider"
     }
   ]
 }

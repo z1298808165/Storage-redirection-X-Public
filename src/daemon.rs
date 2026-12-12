@@ -79,12 +79,14 @@ const RECONCILE_SUMMARY_LOG_HEARTBEAT: u64 = 100;
 
 static UNINTERRUPTIBLE_SKIP_LOG_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// 上一轮 reconcile 观察到的 MediaProvider 进程 pid 集合（排序后）。
+/// 最近一次可靠观察到的 MediaProvider 进程代际（排序后的 pid + 启动时钟）。
 ///
-/// 集合变化即 MediaProvider 发生重启/换代：宿主命名空间里的 media 视图绑定仍指向
-/// 已死亡的旧 FUSE 连接，必须清空宿主策略预登记指纹表，让本轮预登记全量重跑并
-/// 重新绑定新连接。集合稳定时不清空，配合预登记指纹实现稳态零 fork。
-static LAST_MEDIA_PROVIDER_PIDS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// 空进程集合只表示当前不可观测，不能覆盖最后一个非空代际；否则 MP 从
+/// “旧进程 → 短暂消失 → 新进程”恢复时会被误当成首次出现，旧恢复 bind 永不刷新。
+static LAST_MEDIA_PROVIDER_GENERATION: Mutex<Option<Vec<(i32, u64)>>> = Mutex::new(None);
+
+/// 当前是否处于“已观察到 MediaProvider 缺席”的连续区间，用于避免每轮重复失效宿主策略。
+static MEDIA_PROVIDER_ABSENT: AtomicBool = AtomicBool::new(false);
 
 /// 开机全量预登记是否已在 MediaProvider 就绪后补登记过一次。
 ///
@@ -1385,6 +1387,7 @@ fn reconcile_running_apps(
         cursor.cycle_refused.clear();
     }
     let mut seen = HashSet::new();
+    let mut observed_packages = HashSet::new();
     let mut applied = 0usize;
     let mut disabled = 0usize;
     let mut skipped = 0usize;
@@ -1394,6 +1397,7 @@ fn reconcile_running_apps(
     let mut failed = false;
     let mut plans = Vec::new();
     let mut media_processes = Vec::new();
+    let mut media_generations = Vec::new();
     let mut media_like_names: Vec<String> = Vec::new();
     let incremental_change = changed_packages.is_some() && !full_change;
     let uses_batch_cursor = !incremental_change && mode != ReconcileMode::Forced;
@@ -1442,6 +1446,9 @@ fn reconcile_running_apps(
             if !seen.insert(proc.pid) {
                 continue;
             }
+            // 即使该进程随后因 D 状态等条件被跳过，它也仍然“存在”。marker 只能在
+            // 包已完全退出/不再枚举到时清理，不能把暂时跳过的运行进程当成卸载。
+            observed_packages.insert(proc.package_name.clone());
             if !full_change
                 && let Some(packages) = changed_packages
                 && !packages.iter().any(|package| package == &proc.package_name)
@@ -1452,6 +1459,11 @@ fn reconcile_running_apps(
             // 这里借本轮已有的枚举结果记下它，避免自愈逻辑重复扫描 /proc。
             if media_hook_heal::is_media_provider_process(&proc.package_name) {
                 media_processes.push((proc.pid, proc.uid));
+                // PID 可能在重启后复用；连同启动时钟一起比较才是稳定代际。
+                media_generations.push((
+                    proc.pid,
+                    crate::platform::process_start_time_ticks(proc.pid).unwrap_or(0),
+                ));
             } else if proc.package_name.contains("providers.media")
                 || proc.package_name.contains("process.media")
             {
@@ -1471,6 +1483,28 @@ fn reconcile_running_apps(
             ));
         }
 
+        // 到期 marker 已并入 changed_packages；若枚举后没有对应计划，说明进程已退出、
+        // 配置已停用或当前不满足恢复条件。marker 只在本次进程生命周期有意义，下一次
+        // 启动会重新走挂载，此时必须清掉，避免无计划条目永久唤醒 daemon。
+        if let Some(packages) = changed_packages {
+            let planned_packages: HashSet<&str> = plans
+                .iter()
+                .map(|plan| plan.request.package_name.as_str())
+                .collect();
+            for package in packages {
+                if !planned_packages.contains(package.as_str())
+                    && !observed_packages.contains(package)
+                    && crate::mount::own_private_pending::is_pending(package)
+                {
+                    crate::mount::own_private_pending::clear(package);
+                    log::debug!(
+                        "own private pending cleared without reconcile plan pkg={}",
+                        package
+                    );
+                }
+            }
+        }
+
         // 单个 apps/<package>.json 增量事件不改变 MediaProvider 进程集合；跳过媒体自愈和
         // PID 换代判定，避免一次 MT 配置切换清空全局宿主预登记缓存并触碰媒体视图。
         let media_related_change = full_change
@@ -1482,23 +1516,67 @@ fn reconcile_running_apps(
                         || package.contains("process.media")
                 })
             });
-        let media_ready = if media_related_change {
+        // MediaProvider 换代检测**不能**放在 `media_related_change` 条件里：没有配置
+        // 变化的周期 reconcile 恰恰是 MP 自行重启/崩溃换代的常见时机；放进条件里会让
+        // 旧 `Android/media/<pkg>` 恢复 bind 永远停在上一代连接上，直到应用重启。
+        // 缓存续跑轮没有重新枚举 /proc，不能把“没有新快照”当成 MP 缺席；代际检测
+        // 只在完成本轮进程枚举时执行，真正的换代由下一次完整枚举捕获。
+        if !cache_hit {
+            // 检测本身只比较 pid 集合；空快照只代表当前不可观测，不能覆盖最后已知代际。
+            media_generations.sort_unstable();
+            if media_generations.is_empty() {
+                // 只有从“已知存在”第一次进入缺席态时才需要失效宿主策略；持续缺席不重复刷。
+                if !MEDIA_PROVIDER_ABSENT.swap(true, Ordering::AcqRel) {
+                    let had_known_generation = LAST_MEDIA_PROVIDER_GENERATION
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_some();
+                    if had_known_generation {
+                        invalidate_pre_registered_host_policies();
+                        log::warn!(
+                            "media provider generation unavailable; preserved last known generation"
+                        );
+                    }
+                }
+            } else {
+                let previous_generation = LAST_MEDIA_PROVIDER_GENERATION
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .replace(media_generations.clone());
+                MEDIA_PROVIDER_ABSENT.store(false, Ordering::Release);
+                if previous_generation
+                    .as_ref()
+                    .is_some_and(|previous| previous != &media_generations)
+                {
+                    // 已成功的 `Android/media/<pkg>` 恢复 bind 仍指向旧 MP 连接；root
+                    // 字符串不变，挂载状态看起来仍然健康。这里只刷新本轮在运行、且确有
+                    // media 目录的计划；停用或未启动应用下次启动会重新建立挂载。
+                    invalidate_pre_registered_host_policies();
+                    let candidates: std::collections::HashSet<String> = plans
+                        .iter()
+                        .map(|plan| plan.request.package_name.clone())
+                        .collect();
+                    let mut queued = 0usize;
+                    for package in candidates {
+                        if !crate::mount::own_private_media_dir_exists(&package) {
+                            continue;
+                        }
+                        crate::mount::own_private_pending::note_refresh(&package);
+                        queued += 1;
+                    }
+                    log::warn!(
+                        "media provider generation changed; queued own private refresh count={queued}"
+                    );
+                }
+            }
+        }
+
+        let media_ready = if !cache_hit && media_related_change {
             media_hook_heal::heal_if_needed(
                 SettingsHub::instance(),
                 &media_processes,
                 &media_like_names,
             );
-            // MediaProvider 换代检测必须先于预登记循环：本轮就要用重绑后的视图登记策略。
-            let mut media_pids: Vec<i32> = media_processes.iter().map(|(pid, _)| *pid).collect();
-            media_pids.sort_unstable();
-            let mut last_media_pids = LAST_MEDIA_PROVIDER_PIDS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *last_media_pids != media_pids {
-                *last_media_pids = media_pids;
-                drop(last_media_pids);
-                invalidate_pre_registered_host_policies();
-            }
             !media_processes.is_empty()
         } else {
             false
@@ -1568,7 +1646,11 @@ fn reconcile_running_apps(
         // 更新为新配置，若先走幂等跳过，会把“策略尚未登记”误判成 current，宿主仍持有旧
         // UID 策略，随后应用访问映射路径只得到 ENOENT。fast update 成功后无需重挂；失败
         // 才继续下面的幂等判定与完整恢复路径。
-        let update = if incremental_change {
+        let pending_retry =
+            crate::mount::own_private_pending::is_pending(&plan.request.package_name);
+        // 真实 pending 恢复不能被宿主 fast update 短路，必须让规划器重新检查
+        // Android/{data,media,obb} 的恢复层与代际。
+        let update = if incremental_change && !pending_retry {
             crate::daemon_mount::try_fast_update_shared_host(&plan.request, plan.start_time_ticks)
         } else {
             crate::daemon_mount::HostUpdate::NotApplicable
@@ -1577,7 +1659,9 @@ fn reconcile_running_apps(
             applied += 1;
             continue;
         }
-        if should_skip_as_current(mode, incremental_change, plan.is_mount_current, update) {
+        if !pending_retry
+            && should_skip_as_current(mode, incremental_change, plan.is_mount_current, update)
+        {
             skipped += 1;
             continue;
         }
@@ -1823,6 +1907,8 @@ struct ReconcilePlan {
     start_time_ticks: Option<u64>,
     has_mount_state: bool,
     promote_fallback: bool,
+    /// Android/media/<pkg> 的恢复 bind 属于上一代 MediaProvider，必须走执行路径。
+    media_restore_stale: bool,
     /// 状态健康且记录的配置指纹与当前配置一致：本轮配置已经落地。
     is_mount_current: bool,
 }
@@ -1851,14 +1937,28 @@ impl ReconcilePlan {
         let promote = check_mount_targets
             && has_mount_state
             && crate::daemon_mount::shared_host_ready_for_fallback(&request);
-        let is_mount_current =
-            is_noop || (!promote && crate::daemon_mount::has_current_mount_state(&request));
+        // 状态文件与配置指纹只能证明模块挂载还在，不能证明 Android/media/<pkg>
+        // 的恢复 bind 仍属于当前 MP 代际。代际已变时必须让计划走执行路径，否则
+        // execute_mount_request 里的 stale 检查永远不会被调用。
+        // 无状态/无规则的计划本来就会执行，不需要为每个应用额外读取 mountinfo。
+        let media_restore_stale = has_mount_state
+            && !is_noop
+            && crate::mount::own_private_media_restore_is_stale(
+                request.pid,
+                request.uid,
+                &request.package_name,
+            );
+        let is_mount_current = is_noop
+            || (!promote
+                && !media_restore_stale
+                && crate::daemon_mount::has_current_mount_state(&request));
         let start_time_ticks = crate::platform::process_start_time_ticks(request.pid);
         Self {
             request,
             start_time_ticks,
             has_mount_state,
             promote_fallback: promote,
+            media_restore_stale,
             is_mount_current,
         }
     }
@@ -1878,7 +1978,7 @@ impl ReconcilePlan {
 
     fn should_run_in_missing_only(&self) -> bool {
         self.request.operation == MountOperation::Reload
-            && (!self.has_mount_state || self.promote_fallback)
+            && (!self.has_mount_state || self.promote_fallback || self.media_restore_stale)
     }
 
     /// 计划已被本轮执行落地：续跑轮复用同一批计划对象，必须就地更新判定字段，
@@ -1889,6 +1989,7 @@ impl ReconcilePlan {
                 self.is_mount_current = true;
                 self.has_mount_state = true;
                 self.promote_fallback = false;
+                self.media_restore_stale = false;
             }
             MountOperation::Disable => {
                 self.is_mount_current = false;

@@ -22,6 +22,95 @@ mod planner_paths;
 #[path = "mount/propagation.rs"]
 pub(crate) mod propagation;
 
+/// `Android/media/<pkg>` 的恢复 bind 是否停在上一代 MediaProvider 连接上。
+///
+/// 重挂前的“已当前”判定只看状态文件与配置指纹；MediaProvider 重启后这些都仍然
+/// 匹配，但应用命名空间里的恢复 bind 还指向旧 FUSE 超级块。这里按 mountinfo 里
+/// 恢复 bind 的 `major:minor` 与当前 init 命名空间系统视图的 `major:minor` 比较，
+/// 不一致就要求调用方继续走规划器重绑，而不是短路返回。
+// quality-allow(lint-suppression): 仅 daemon 可执行档的重挂判定使用，lib 目标共享编译。
+#[allow(dead_code)]
+pub fn own_private_media_restore_is_stale(pid: i32, uid: i32, package_name: &str) -> bool {
+    if pid <= 0 || package_name.is_empty() {
+        return false;
+    }
+    let user_id = crate::platform::user_id_from_uid(uid);
+    if user_id < 0 {
+        return false;
+    }
+    let target = format!("/storage/emulated/{user_id}/Android/media/{package_name}");
+    let expected_root = format!("/{user_id}/Android/media/{package_name}");
+    let Ok(content) = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")) else {
+        return false;
+    };
+    let Some(old_dev) =
+        apply_targets::mountinfo_own_private_restore_layer_dev(&content, &target, &expected_root)
+    else {
+        return false;
+    };
+    let source =
+        format!("/proc/1/root/mnt/user/{user_id}/emulated/{user_id}/Android/media/{package_name}");
+    let Ok(metadata) = std::fs::metadata(&source) else {
+        // 有恢复 bind、但当前系统视图源暂时不存在（MP 正在重建媒体目录）：旧 bind
+        // 已不可服务，必须让调用方继续走重挂，而不是把它当成“已当前”跳过。
+        log::warn!(
+            "media restore source unavailable pid={} pkg={} source={}",
+            pid,
+            package_name,
+            source
+        );
+        return true;
+    };
+    use std::os::unix::fs::MetadataExt as _;
+    let current_dev = format!(
+        "{}:{}",
+        libc::major(metadata.dev()),
+        libc::minor(metadata.dev())
+    );
+    let stale = old_dev != current_dev;
+    if stale {
+        log::warn!(
+            "media restore bind stale before remount pid={} pkg={} old_dev={} current_dev={}",
+            pid,
+            package_name,
+            old_dev,
+            current_dev
+        );
+    }
+    stale
+}
+
+/// 该包在任一用户下是否存在 Android/media/<pkg> 后端或系统视图目录。
+///
+/// MediaProvider 换代刷新只对有自有 media 目录的应用有意义。后端目录可能已被
+/// 绕过视图删除而系统视图目录仍在；只看后端会漏掉这种幽灵态，使旧 bind 继续保留。
+// quality-allow(lint-suppression): 仅 daemon 可执行档的换代刷新使用，lib 目标共享编译。
+#[allow(dead_code)]
+pub fn own_private_media_dir_exists(package_name: &str) -> bool {
+    if package_name.is_empty() || package_name.contains('/') || package_name.contains("..") {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir("/data/media") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let user = entry.file_name().to_string_lossy().into_owned();
+        if user.parse::<i32>().is_err() {
+            continue;
+        }
+        let backend = entry.path().join("Android/media").join(package_name);
+        if backend.is_dir() {
+            return true;
+        }
+        let view =
+            format!("/proc/1/root/mnt/user/{user}/emulated/{user}/Android/media/{package_name}");
+        if std::path::Path::new(&view).is_dir() {
+            return true;
+        }
+    }
+    false
+}
+
 /// `open_tree(2)` 的 `OPEN_TREE_CLONE`：克隆出一个游离（未附着到任何命名空间）的挂载。
 const OPEN_TREE_CLONE: libc::c_uint = 0x0000_0001;
 /// 等待克隆子进程结论的有界窗口（毫秒）。

@@ -2702,7 +2702,7 @@ function Get-ScenarioTitle {
         42 { "file mutation, metadata and symlink semantics across sandbox, allow, mapping and prefix sibling" }
         43 { "storage root listing matches system view entry by entry; mediaprovider internal dirs hidden and no dot entries" }
         44 { "monitor-captured app: after another app's rule change the app is attached to the module view and its root listing still matches the system view" }
-        45 { "sqlite sidecar ghost node: journal name stays creatable after backend-only removal without restarting MediaProvider" }
+        45 { "sqlite ghost names and own media bind: backend-only removal recovers without restarting MediaProvider" }
     }
 }
 
@@ -4652,11 +4652,70 @@ function Invoke-SidecarFixture([string]$Operation) {
 
 function Invoke-SqliteSidecarGhostScenario {
     param([int]$Scenario)
-    $ok = Invoke-SidecarFixture 'run'
-    if (-not $ok) { $script:Failures.Add("scenario-$Scenario/sidecar") }
+    $first = Invoke-ServiceCase $Scenario "media-ghost-first" "sqlite_open" @{ keep_artifacts = "true"; exercise_sidecars = "true" } "^PASS \[sqlite_open\]"
+    if (-not $first.Ok) {
+        $script:Failures.Add("scenario-$Scenario/media-ghost-first")
+        return $false
+    }
+    $pathMatch = [regex]::Match([string]$first.Text, "opened path=(\S+)")
+    if (-not $pathMatch.Success) {
+        $script:Failures.Add("scenario-$Scenario/media-ghost-first-path-missing")
+        return $false
+    }
+    $viewFile = $pathMatch.Groups[1].Value
+    $viewDir = Split-Path -Parent $viewFile
+    $backendFile = $viewFile -replace "^/storage/emulated/0", "/data/media/0"
+    $backendDir = Split-Path -Parent $backendFile
+    $sandboxDir = "/data/media/0/Android/data/$AppId/sdcard" + $viewDir.Substring("/storage/emulated/0".Length)
+    if (-not (Test-Su "test -f '$backendFile' && test -f '$backendFile-journal' && test ! -e '$sandboxDir/data.db' && test ! -e '$sandboxDir/data.db-journal'")) {
+        $script:Failures.Add("scenario-$Scenario/media-ghost-first-layer")
+        return $false
+    }
+    if (-not (Test-Su "rm -rf '$backendDir' && test ! -e '$backendDir'")) {
+        $script:Failures.Add("scenario-$Scenario/media-ghost-remove-backend")
+        return $false
+    }
+    $receipt = (Invoke-Su "/data/adb/modules/storage.redirect.x/bin/srxctl reconcile-app '$AppId'") -join [Environment]::NewLine
+    Write-Host "  - scenario-${Scenario}/media-restore reconcile=$receipt"
+    if ($LASTEXITCODE -ne 0) {
+        $script:Failures.Add("scenario-$Scenario/media-restore-reconcile-failed")
+        return $false
+    }
+    $restored = $false
+    for ($attempt = 1; $attempt -le 20; $attempt++) {
+        $appPid = Get-AppPid
+        if (-not [string]::IsNullOrWhiteSpace($appPid) -and (Test-Su "grep -F ' /storage/emulated/0/Android/media/$AppId ' '/proc/$appPid/mountinfo' | grep -F ' /0/Android/media/$AppId ' | grep -F ' fuse /dev/fuse '")) {
+            $restored = $true
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $restored) {
+        $script:Failures.Add("scenario-$Scenario/media-bind-not-restored")
+        return $false
+    }
+    # 复用第一阶段的文件路径：后端目录已被绕过视图删除，但 MP 可能还记着这个
+    # 主库/边车名字；第二次 sqlite_open 必须从应用视图重新建立同名数据库。
+    $second = Invoke-ServiceCase $Scenario "media-ghost-second" "sqlite_open" @{ keep_artifacts = "true"; file_path = $viewFile; exercise_sidecars = "true" } "^PASS \[sqlite_open\]"
+    if (-not $second.Ok) {
+        $script:Failures.Add("scenario-$Scenario/media-ghost-second")
+        return $false
+    }
+    $secondMatch = [regex]::Match([string]$second.Text, "opened path=(\S+)")
+    if (-not $secondMatch.Success) {
+        $script:Failures.Add("scenario-$Scenario/media-ghost-second-path-missing")
+        return $false
+    }
+    $secondView = $secondMatch.Groups[1].Value
+    if ($secondView -ne $viewFile) {
+        $script:Failures.Add("scenario-$Scenario/media-ghost-second-path-changed")
+        return $false
+    }
+    $ok = Test-Su "test -f '$backendFile' && test -f '$backendFile-journal' && test ! -e '$sandboxDir/data.db' && test ! -e '$sandboxDir/data.db-journal'"
+    if (-not $ok) { $script:Failures.Add("scenario-$Scenario/media-ghost-second-layer") }
+    Invoke-Su "rm -rf '$viewDir' '$backendDir'" | Out-Null
     $ok
 }
-
 function Add-ScenarioFailure {
     param($Scenario, [int]$FailuresBefore, [string]$ErrorMessage)
     $script:Failures.Add("$Scenario exception: $ErrorMessage")
