@@ -43,6 +43,7 @@ std::mutex g_hook_mutex;
 std::unordered_map<void *, void *> g_hook_stubs;
 
 using IsAppAccessiblePathFn = bool (*)(void *, const std::string &, uint32_t);
+using IsUserAccessiblePathFn = bool (*)(void *, void *, const std::string &);
 using IsPackageOwnedPathFn = bool (*)(const std::string &, const std::string &);
 using IsBpfBackingPathFn = bool (*)(const std::string &);
 using ShouldOpenWithFuseFn = bool (*)(void *, int, bool, const std::string &);
@@ -70,6 +71,7 @@ using FusePassthroughEnableFn = int (*)(void *, unsigned int);
 using FusePassthroughOpenFn = int (*)(void *, int);
 
 IsAppAccessiblePathFn g_orig_is_app_accessible_path = nullptr;
+IsUserAccessiblePathFn g_orig_is_user_accessible_path = nullptr;
 IsPackageOwnedPathFn g_orig_is_package_owned_path = nullptr;
 IsBpfBackingPathFn g_orig_is_bpf_backing_path = nullptr;
 ShouldOpenWithFuseFn g_orig_should_open_with_fuse = nullptr;
@@ -78,6 +80,7 @@ FuseReplyCreateFn g_orig_fuse_reply_create = nullptr;
 FusePassthroughEnableFn g_orig_fuse_passthrough_enable = nullptr;
 FusePassthroughOpenFn g_orig_fuse_passthrough_open = nullptr;
 void *g_fuse_fix_is_app_accessible_stub = nullptr;
+void *g_fuse_fix_is_user_accessible_stub = nullptr;
 void *g_fuse_fix_is_package_owned_stub = nullptr;
 void *g_fuse_fix_is_bpf_backing_stub = nullptr;
 void *g_fuse_fix_should_open_with_fuse_stub = nullptr;
@@ -321,16 +324,34 @@ bool SrxFuseFixIsAppAccessiblePath(void *fuse, const std::string &path,
     return false;
   bool enabled = g_fuse_fix_enabled.load(std::memory_order_relaxed);
   bool has_ignorable = HasDefaultIgnorableCodePoint(path);
-  bool allowed = g_orig_is_app_accessible_path(fuse, path, uid);
-  if (!enabled)
+  if (!enabled) {
+    bool allowed = g_orig_is_app_accessible_path(fuse, path, uid);
     return allowed || ShouldAllowSrxAccessiblePath(path, uid);
-  if (has_ignorable) {
-    std::string clean = RemoveDefaultIgnorableCodePoints(path);
-    bool clean_allowed = g_orig_is_app_accessible_path(fuse, clean, uid);
-    return allowed || clean_allowed || ShouldAllowSrxAccessiblePath(clean, uid) ||
-           ShouldAllowSrxAccessiblePath(path, uid);
   }
-  return allowed || ShouldAllowSrxAccessiblePath(path, uid);
+  if (has_ignorable) {
+    // 内核 casefold 会移除这些码点；原始路径的判定正是绕过入口，不能作为放行依据。
+    std::string clean = RemoveDefaultIgnorableCodePoints(path);
+    return g_orig_is_app_accessible_path(fuse, clean, uid) ||
+           ShouldAllowSrxAccessiblePath(clean, uid);
+  }
+  return g_orig_is_app_accessible_path(fuse, path, uid) ||
+         ShouldAllowSrxAccessiblePath(path, uid);
+}
+
+bool SrxFuseFixIsUserAccessiblePath(void *req, void *fuse,
+                                    const std::string &path) {
+  if (g_orig_is_user_accessible_path == nullptr)
+    return false;
+  bool enabled = g_fuse_fix_enabled.load(std::memory_order_relaxed);
+  bool has_ignorable = HasDefaultIgnorableCodePoint(path);
+  if (!enabled)
+    return g_orig_is_user_accessible_path(req, fuse, path);
+  if (has_ignorable) {
+    // 清理后再进入原判定，避免用户路径入口继续继承零宽字符绕过。
+    std::string clean = RemoveDefaultIgnorableCodePoints(path);
+    return g_orig_is_user_accessible_path(req, fuse, clean);
+  }
+  return g_orig_is_user_accessible_path(req, fuse, path);
 }
 
 bool SrxFuseFixIsPackageOwnedPath(const std::string &path,
@@ -497,7 +518,9 @@ void *ResolveDefaultSymbol(const char *name) {
   return dlsym(RTLD_DEFAULT, name);
 }
 
-int SrxFuseFixInstall(void *is_app_accessible_path, void *is_package_owned_path,
+int SrxFuseFixInstall(void *is_app_accessible_path,
+                      void *is_user_accessible_path,
+                      void *is_package_owned_path,
                       void *is_bpf_backing_path,
                       void *should_open_with_fuse, void *reply_open_slot,
                       void *reply_create_slot, void *passthrough_enable_slot,
@@ -513,6 +536,13 @@ int SrxFuseFixInstall(void *is_app_accessible_path, void *is_package_owned_path,
           reinterpret_cast<void *>(SrxFuseFixIsAppAccessiblePath),
           reinterpret_cast<void **>(&g_orig_is_app_accessible_path),
           &g_fuse_fix_is_app_accessible_stub)) {
+    installed++;
+  }
+  if (InstallFuseFixHook(
+          is_user_accessible_path,
+          reinterpret_cast<void *>(SrxFuseFixIsUserAccessiblePath),
+          reinterpret_cast<void **>(&g_orig_is_user_accessible_path),
+          &g_fuse_fix_is_user_accessible_stub)) {
     installed++;
   }
   if (InstallFuseFixHook(
@@ -659,6 +689,7 @@ extern "C" void srx_fuse_fix_set_enabled(bool enabled) {
 extern "C" bool srx_fuse_fix_is_installed() {
   std::lock_guard lock(g_hook_mutex);
   return g_fuse_fix_is_app_accessible_stub != nullptr ||
+         g_fuse_fix_is_user_accessible_stub != nullptr ||
          g_fuse_fix_is_package_owned_stub != nullptr ||
          g_fuse_fix_is_bpf_backing_stub != nullptr ||
          g_fuse_fix_should_open_with_fuse_stub != nullptr ||
@@ -674,16 +705,18 @@ extern "C" bool srx_fuse_fix_equals_ignore_case(std::string_view lhs,
 }
 
 extern "C" int srx_fuse_fix_install(void *is_app_accessible_path,
+                                      void *is_user_accessible_path,
                                       void *is_package_owned_path,
                                       void *is_bpf_backing_path,
                                       void *should_open_with_fuse,
                                       void *reply_open_slot,
                                       void *reply_create_slot,
                                       void *passthrough_enable_slot,
-                                       void *passthrough_open_slot,
-                                       bool allow_process_wide_fallback) {
-  return SrxFuseFixInstall(is_app_accessible_path, is_package_owned_path,
-                           is_bpf_backing_path, should_open_with_fuse,
+                                      void *passthrough_open_slot,
+                                      bool allow_process_wide_fallback) {
+  return SrxFuseFixInstall(is_app_accessible_path, is_user_accessible_path,
+                           is_package_owned_path, is_bpf_backing_path,
+                           should_open_with_fuse,
                            reply_open_slot, reply_create_slot,
                            passthrough_enable_slot, passthrough_open_slot,
                            allow_process_wide_fallback);
