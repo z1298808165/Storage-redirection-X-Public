@@ -390,7 +390,7 @@ reconcile 都比较 MediaProvider PID 集合，变化时给当前运行且存在
 | 症状 | 原因 | 解决 |
 |------|------|------|
 | MediaProvider SIGABRT | Hooker.dex 残缺（缺少内部类） | 验证 dex 大小大于等于 10KB |
-| MediaProvider FUSE 零宽修复未生效 | `fuse_fix_enabled` 被关闭，或 MediaProvider 尚未重启加载最新 hook | 保持 `fuse_fix_enabled=true`，重启 MediaProvider 或设备后重新验证 |
+| MediaProvider FUSE 零宽修复未生效 | 全局 `fuse_fix_enabled` 被关闭；MediaProvider 尚未重启加载最新 hook；或当前平台只使用 `libappfuse`、没有加载 FuseFixer 目标库 `libfuse_jni`。目标应用无需单独开启重定向 | 保持 `fuse_fix_enabled=true` 并重启 MediaProvider；仍出现 `libfuse_jni.so not loaded` 时，记录为当前平台不适用，不能宣称修复已生效 |
 | android.process.media SIGBUS | Java hook 安装在非 MediaProvider 的 shared UID 进程中 | 检查 `is_media_provider_package` 逻辑 |
 | 模块加载后无任何日志 | NDK/LSPlant 未正确链接 | 验证 so 大小大于等于 1.8MB |
 

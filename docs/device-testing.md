@@ -574,7 +574,7 @@ adb -s $Serial pull /data/anr/trace_XX trace_storage_redirect.txt
 | 测试 APP | 否 | `adb install -r` 后 force-stop 再启动即可。 |
 | SRX 模块 .so / daemon | 是 | 重新打包 zip 并 `ksud module install`，重启后生效。 |
 | SRX 应用配置 JSON | 通常否 | 配置热重载会生效；已运行目标 APP 建议 force-stop 后重启。 |
-| 全局设置 `fuse_fix_enabled` | 建议是 | MediaProvider FUSE 状态可能需要重启进程或设备才完全刷新。 |
+| 全局设置 `fuse_fix_enabled` | 建议是 | MediaProvider FUSE 状态可能需要重启进程或设备才完全刷新。CI 模拟器显式设置 `SRT_FUSE_FIX_ENABLED=false`，只验证配置属性和函数判据；只有 MediaProvider 实际加载 `libfuse_jni` 且 Hook 安装成功，才可宣称 native 修复生效。 |
 
 ## 常见问题排查
 

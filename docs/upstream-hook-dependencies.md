@@ -49,7 +49,7 @@ srx_inline_hook = { git = "https://github.com/Kindness-Kismet/srx_inline_hook.gi
 
 - `src/hook/stats.rs`：初始化 hook 引擎、批量注册 open/stat/access/mkdir/rename/read 等 PLT hook，并处理 checked 注册和清理结果。
 - `src/hook/runtime.rs`：通过 `with_prev_func` 回调原函数，并判断 fork child 场景。
-- `src/hook/fuse_fix.rs`：对 MediaProvider/FUSE 相关 native 比较函数安装 PLT hook，并保留已提交的 checked 注册任务。
+- `src/hook/fuse_fix.rs`：对 MediaProvider/FUSE 相关 native 比较函数安装 PLT hook，覆盖 `is_app_accessible_path`、`is_user_accessible_path`、包属主/BPF 路径判定及开放入口，并保留已提交的 checked 注册任务。
 
 ### `srx_inline_hook`
 
