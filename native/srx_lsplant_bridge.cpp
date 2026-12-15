@@ -43,7 +43,6 @@ std::mutex g_hook_mutex;
 std::unordered_map<void *, void *> g_hook_stubs;
 
 using IsAppAccessiblePathFn = bool (*)(void *, const std::string &, uint32_t);
-using IsUserAccessiblePathFn = bool (*)(void *, void *, const std::string &);
 using IsPackageOwnedPathFn = bool (*)(const std::string &, const std::string &);
 using IsBpfBackingPathFn = bool (*)(const std::string &);
 using ShouldOpenWithFuseFn = bool (*)(void *, int, bool, const std::string &);
@@ -71,7 +70,6 @@ using FusePassthroughEnableFn = int (*)(void *, unsigned int);
 using FusePassthroughOpenFn = int (*)(void *, int);
 
 IsAppAccessiblePathFn g_orig_is_app_accessible_path = nullptr;
-IsUserAccessiblePathFn g_orig_is_user_accessible_path = nullptr;
 IsPackageOwnedPathFn g_orig_is_package_owned_path = nullptr;
 IsBpfBackingPathFn g_orig_is_bpf_backing_path = nullptr;
 ShouldOpenWithFuseFn g_orig_should_open_with_fuse = nullptr;
@@ -80,7 +78,6 @@ FuseReplyCreateFn g_orig_fuse_reply_create = nullptr;
 FusePassthroughEnableFn g_orig_fuse_passthrough_enable = nullptr;
 FusePassthroughOpenFn g_orig_fuse_passthrough_open = nullptr;
 void *g_fuse_fix_is_app_accessible_stub = nullptr;
-void *g_fuse_fix_is_user_accessible_stub = nullptr;
 void *g_fuse_fix_is_package_owned_stub = nullptr;
 void *g_fuse_fix_is_bpf_backing_stub = nullptr;
 void *g_fuse_fix_should_open_with_fuse_stub = nullptr;
@@ -247,6 +244,38 @@ bool ShouldAllowOwnAndroidPrivatePathAccess(const std::string &path,
                                                                uid);
 }
 
+bool IsAndroidPrivatePath(const std::string &path) {
+  static constexpr char kPrefix[] = "/storage/";
+  const size_t prefix_length = sizeof(kPrefix) - 1;
+  if (path.size() <= prefix_length ||
+      path.compare(0, prefix_length, kPrefix) != 0)
+    return false;
+
+  size_t pos = prefix_length;
+  const size_t volume_end = path.find('/', pos);
+  if (volume_end == std::string::npos || volume_end == pos)
+    return false;
+  pos = volume_end + 1;
+  const size_t user_end = path.find('/', pos);
+  if (user_end == std::string::npos || user_end == pos)
+    return false;
+  for (size_t index = pos; index < user_end; ++index) {
+    if (path[index] < '0' || path[index] > '9')
+      return false;
+  }
+
+  pos = user_end + 1;
+  for (const char *special : {"Android/data", "Android/obb"}) {
+    const size_t length = strlen(special);
+    if (path.size() - pos != length)
+      continue;
+    if (strncasecmp(path.c_str() + pos, special, length) != 0)
+      continue;
+    return true;
+  }
+  return false;
+}
+
 bool ShouldAllowSrxAccessiblePath(const std::string &path, uint32_t uid) {
   return ShouldAllowPrivateOwnerSqliteAccess(path, uid) ||
          ShouldAllowPublicMappingAccess(path, uid) ||
@@ -330,28 +359,21 @@ bool SrxFuseFixIsAppAccessiblePath(void *fuse, const std::string &path,
   }
   if (has_ignorable) {
     // 内核 casefold 会移除这些码点；原始路径的判定正是绕过入口，不能作为放行依据。
+    // FUSE 的 opendir/readdir 后续仍会把原始 path 交给 Java 判定，因此命中
+    // Android/data、obb 这类专用目录时必须直接拒绝，不能只返回清理后的判定。
+    // AOSP 对系统 UID 与 FuseDaemon 自身 UID 先返回 true；直接拒绝只针对普通
+    // 应用 UID，避免零宽探测修复影响系统内部访问。
     std::string clean = RemoveDefaultIgnorableCodePoints(path);
+    constexpr uint32_t kAidAppStart = 10000;
+    bool privileged = uid < kAidAppStart ||
+                      uid == static_cast<uint32_t>(getuid());
+    if (!privileged && IsAndroidPrivatePath(clean))
+      return false;
     return g_orig_is_app_accessible_path(fuse, clean, uid) ||
            ShouldAllowSrxAccessiblePath(clean, uid);
   }
   return g_orig_is_app_accessible_path(fuse, path, uid) ||
          ShouldAllowSrxAccessiblePath(path, uid);
-}
-
-bool SrxFuseFixIsUserAccessiblePath(void *req, void *fuse,
-                                    const std::string &path) {
-  if (g_orig_is_user_accessible_path == nullptr)
-    return false;
-  bool enabled = g_fuse_fix_enabled.load(std::memory_order_relaxed);
-  bool has_ignorable = HasDefaultIgnorableCodePoint(path);
-  if (!enabled)
-    return g_orig_is_user_accessible_path(req, fuse, path);
-  if (has_ignorable) {
-    // 清理后再进入原判定，避免用户路径入口继续继承零宽字符绕过。
-    std::string clean = RemoveDefaultIgnorableCodePoints(path);
-    return g_orig_is_user_accessible_path(req, fuse, clean);
-  }
-  return g_orig_is_user_accessible_path(req, fuse, path);
 }
 
 bool SrxFuseFixIsPackageOwnedPath(const std::string &path,
@@ -377,7 +399,11 @@ bool SrxFuseFixIsBpfBackingPath(const std::string &path) {
   if (!enabled)
     return g_orig_is_bpf_backing_path(path);
   if (has_ignorable) {
+    // 零宽裸专用目录不能安装 backing；否则后续请求会绕过 FUSE daemon 的
+    // app accessible 拒绝。这里强制走 daemon，让上层直接返回 ENOENT。
     std::string clean = RemoveDefaultIgnorableCodePoints(path);
+    if (IsAndroidPrivatePath(clean))
+      return false;
     return g_orig_is_bpf_backing_path(clean);
   }
   return g_orig_is_bpf_backing_path(path);
@@ -519,7 +545,6 @@ void *ResolveDefaultSymbol(const char *name) {
 }
 
 int SrxFuseFixInstall(void *is_app_accessible_path,
-                      void *is_user_accessible_path,
                       void *is_package_owned_path,
                       void *is_bpf_backing_path,
                       void *should_open_with_fuse, void *reply_open_slot,
@@ -536,13 +561,6 @@ int SrxFuseFixInstall(void *is_app_accessible_path,
           reinterpret_cast<void *>(SrxFuseFixIsAppAccessiblePath),
           reinterpret_cast<void **>(&g_orig_is_app_accessible_path),
           &g_fuse_fix_is_app_accessible_stub)) {
-    installed++;
-  }
-  if (InstallFuseFixHook(
-          is_user_accessible_path,
-          reinterpret_cast<void *>(SrxFuseFixIsUserAccessiblePath),
-          reinterpret_cast<void **>(&g_orig_is_user_accessible_path),
-          &g_fuse_fix_is_user_accessible_stub)) {
     installed++;
   }
   if (InstallFuseFixHook(
@@ -689,7 +707,6 @@ extern "C" void srx_fuse_fix_set_enabled(bool enabled) {
 extern "C" bool srx_fuse_fix_is_installed() {
   std::lock_guard lock(g_hook_mutex);
   return g_fuse_fix_is_app_accessible_stub != nullptr ||
-         g_fuse_fix_is_user_accessible_stub != nullptr ||
          g_fuse_fix_is_package_owned_stub != nullptr ||
          g_fuse_fix_is_bpf_backing_stub != nullptr ||
          g_fuse_fix_should_open_with_fuse_stub != nullptr ||
@@ -705,8 +722,7 @@ extern "C" bool srx_fuse_fix_equals_ignore_case(std::string_view lhs,
 }
 
 extern "C" int srx_fuse_fix_install(void *is_app_accessible_path,
-                                      void *is_user_accessible_path,
-                                      void *is_package_owned_path,
+                                    void *is_package_owned_path,
                                       void *is_bpf_backing_path,
                                       void *should_open_with_fuse,
                                       void *reply_open_slot,
@@ -714,7 +730,7 @@ extern "C" int srx_fuse_fix_install(void *is_app_accessible_path,
                                       void *passthrough_enable_slot,
                                       void *passthrough_open_slot,
                                       bool allow_process_wide_fallback) {
-  return SrxFuseFixInstall(is_app_accessible_path, is_user_accessible_path,
+  return SrxFuseFixInstall(is_app_accessible_path,
                            is_package_owned_path, is_bpf_backing_path,
                            should_open_with_fuse,
                            reply_open_slot, reply_create_slot,

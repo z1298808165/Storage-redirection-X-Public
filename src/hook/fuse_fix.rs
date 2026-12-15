@@ -19,10 +19,6 @@ const IS_APP_ACCESSIBLE_PATH_SYMBOLS: &[&str] = &[
     "_ZN13mediaprovider4fuseL22is_app_accessible_pathEP4fuseRKNSt6__ndk112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEj",
     "_ZN13mediaprovider4fuseL22is_app_accessible_pathEP4fuseRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEj",
 ];
-const IS_USER_ACCESSIBLE_PATH_SYMBOLS: &[&str] = &[
-    "_ZN13mediaprovider4fuseL23is_user_accessible_pathEP8fuse_reqPK4fuseRKNSt6__ndk112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEE",
-    "_ZN13mediaprovider4fuseL23is_user_accessible_pathEP8fuse_reqPK4fuseRKNSt3__112basic_stringIcNS6_11char_traitsIcEENS6_9allocatorIcEEEE",
-];
 const IS_PACKAGE_OWNED_PATH_SYMBOLS: &[&str] = &[
     "_ZL21is_package_owned_pathRKNSt6__ndk112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEES7_",
     "_ZL21is_package_owned_pathRKNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEES7_",
@@ -56,7 +52,6 @@ const LONG_TAIL_RETRY_INTERVAL_MS: i64 = 10 * 60 * 1000;
 unsafe extern "C" {
     fn srx_fuse_fix_install(
         is_app_accessible_path: *mut c_void,
-        is_user_accessible_path: *mut c_void,
         is_package_owned_path: *mut c_void,
         is_bpf_backing_path: *mut c_void,
         should_open_with_fuse: *mut c_void,
@@ -260,7 +255,6 @@ fn install_target_if_enabled() {
     crate::hook::ops::read::ensure_fuse_engine_read_patch();
 
     let is_app_accessible_path = find_any(&elf, IS_APP_ACCESSIBLE_PATH_SYMBOLS);
-    let is_user_accessible_path = find_any(&elf, IS_USER_ACCESSIBLE_PATH_SYMBOLS);
     let is_package_owned_path = find_any(&elf, IS_PACKAGE_OWNED_PATH_SYMBOLS);
     let is_bpf_backing_path = find_any(&elf, IS_BPF_BACKING_PATH_SYMBOLS);
     let should_open_with_fuse = find_any(&elf, SHOULD_OPEN_WITH_FUSE_SYMBOLS);
@@ -268,30 +262,24 @@ fn install_target_if_enabled() {
     let reply_create_slot = find_first_plt_slot(&elf, "fuse_reply_create");
     let passthrough_enable_slot = find_first_plt_slot(&elf, "fuse_passthrough_enable");
     let passthrough_open_slot = find_first_plt_slot(&elf, "fuse_passthrough_open");
-    let (
-        is_app_accessible_path,
-        is_user_accessible_path,
-        is_package_owned_path,
-        is_bpf_backing_path,
-    ) = if native_probe.as_deref() == Some("extended") {
-        (
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    } else {
-        (
-            is_app_accessible_path,
-            is_user_accessible_path,
-            is_package_owned_path,
-            is_bpf_backing_path,
-        )
-    };
-    // 默认与 reply 档：core-4 + reply×2。真机 2026-10-20 A/B（QQ 相机录制）：
+    let (is_app_accessible_path, is_package_owned_path, is_bpf_backing_path) =
+        if native_probe.as_deref() == Some("extended") {
+            (
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } else {
+            (
+                is_app_accessible_path,
+                is_package_owned_path,
+                is_bpf_backing_path,
+            )
+        };
+    // 默认与 reply 档：core-3 + reply×2。真机 2026-10-20 A/B（QQ 相机录制）：
     // should_open_with_fuse 与 passthrough×2 单独安装即可令录制「首次成功后续
     // 全败」（签名核对无误，疑为 inline 跳板对这几个函数的扰动），reply×2 与
-    // core-4 无此问题；默认安装剔除三者，全量保留在 all/all_compare 调试档。
+    // core-3 无此问题；默认安装剔除三者，全量保留在 all/all_compare 调试档。
     let extended_slots_disabled = !matches!(
         native_probe.as_deref(),
         Some("all") | Some("all_compare") | Some("late")
@@ -359,7 +347,6 @@ fn install_target_if_enabled() {
     let installed = unsafe {
         srx_fuse_fix_install(
             is_app_accessible_path,
-            is_user_accessible_path,
             is_package_owned_path,
             is_bpf_backing_path,
             should_open_with_fuse,
@@ -376,11 +363,10 @@ fn install_target_if_enabled() {
             .unwrap_or_else(|err| err.into_inner())
             .clone();
         log::info!(
-            "fuse fix installed pkg={} hooks={} app_accessible={} user_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} process_wide_fallback={}",
+            "fuse fix installed pkg={} hooks={} app_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} process_wide_fallback={}",
             package_name,
             installed,
             !is_app_accessible_path.is_null(),
-            !is_user_accessible_path.is_null(),
             !is_package_owned_path.is_null(),
             !is_bpf_backing_path.is_null(),
             !should_open_with_fuse.is_null(),
@@ -394,9 +380,8 @@ fn install_target_if_enabled() {
         INSTALL_ATTEMPTED.store(false, Ordering::Release);
         RETRY_COUNT.fetch_add(1, Ordering::Relaxed);
         log::warn!(
-            "fuse fix install failed app_accessible={} user_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} rc={}",
+            "fuse fix install failed app_accessible={} package_owned={} bpf_backing={} should_open_with_fuse={} reply_open_slot={} reply_create_slot={} passthrough_enable_slot={} passthrough_open_slot={} rc={}",
             !is_app_accessible_path.is_null(),
-            !is_user_accessible_path.is_null(),
             !is_package_owned_path.is_null(),
             !is_bpf_backing_path.is_null(),
             !should_open_with_fuse.is_null(),
