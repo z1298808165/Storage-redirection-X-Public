@@ -660,7 +660,7 @@ function Remove-ExcludedScenarios {
     $excluded = New-Object System.Collections.Generic.List[int]
     foreach ($part in @($excludeRaw -split "[,\s;]+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
         $value = 0
-        if (-not [int]::TryParse($part, [ref]$value) -or $value -lt 1 -or $value -gt 45) {
+        if (-not [int]::TryParse($part, [ref]$value) -or $value -lt 1 -or $value -gt 46) {
             throw "无效排除场景：$part"
         }
         $excluded.Add($value) | Out-Null
@@ -673,20 +673,20 @@ function Remove-ExcludedScenarios {
 function Get-ScenarioList {
     $requested = New-Object System.Collections.Generic.List[int]
     foreach ($scenario in $Scenarios) {
-        if ($scenario -lt 1 -or $scenario -gt 45) { throw "无效场景：$scenario" }
+        if ($scenario -lt 1 -or $scenario -gt 46) { throw "无效场景：$scenario" }
         $requested.Add($scenario) | Out-Null
     }
     if ($requested.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($env:SRT_SCENARIOS)) {
         $parts = @($env:SRT_SCENARIOS -split "[,\s;]+" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         if ($parts.Count -eq 1 -and $parts[0] -eq "all") {
-            return @(Remove-ExcludedScenarios -ScenarioList @(1..45))
+            return @(Remove-ExcludedScenarios -ScenarioList @(1..46))
         }
         if ($parts -contains "all") {
             throw "all 选择器不能与其它场景号混用"
         }
         foreach ($part in $parts) {
             $scenario = [int]$part
-            if ($scenario -lt 1 -or $scenario -gt 45) { throw "无效场景：$scenario" }
+            if ($scenario -lt 1 -or $scenario -gt 46) { throw "无效场景：$scenario" }
             $requested.Add($scenario) | Out-Null
         }
     }
@@ -695,7 +695,7 @@ function Get-ScenarioList {
     }
 
     # 默认范围与显式 all 使用同一完整范围，避免手写清单漏掉新增场景。
-    @(Remove-ExcludedScenarios -ScenarioList @(1..45))
+    @(Remove-ExcludedScenarios -ScenarioList @(1..46))
 }
 
 function Apply-ScenarioConfig {
@@ -827,6 +827,11 @@ function Apply-ScenarioConfig {
             # 系统 MP FUSE 视图。本场景验证的是「边车名字被绕过视图删除后能否重新创建」，
             # 与业务规则无关，所以不能再加任何 allowed/mapping。
             Write-DeviceConfig '{"users":{"0":{"enabled":true}}}'
+        }
+        46 {
+            # Issue #26 双视图尺寸一致性：映射路径经模块 FUSE 视图写入，
+            # 后端由 root 经 /data/media 直写增长，视图立即 stat/read 最新尺寸。
+            Write-DeviceConfig '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe26":"Download/Test26"}}}}'
         }
         default { throw "未知场景 $Scenario" }
     }
@@ -2703,6 +2708,7 @@ function Get-ScenarioTitle {
         43 { "storage root listing matches system view entry by entry; mediaprovider internal dirs hidden and no dot entries" }
         44 { "monitor-captured app: after another app's rule change the app is attached to the module view and its root listing still matches the system view" }
         45 { "sqlite ghost names and own media bind: backend-only removal recovers without restarting MediaProvider" }
+        46 { "FUSE dual view: view stat/read stay fresh after backend growth" }
     }
 }
 
@@ -2848,6 +2854,37 @@ function Invoke-NestedMappingChainScenario {
     $ok = (Invoke-ServiceCase "scenario-$Scenario" "nested-mapping-list" "file_list_dir" @{ file_dir = "$NestedMappingRequestRoot/QQfile_recv" } '^PASS \[file_list_dir\].*entries=nested\.bin$').Ok -and $ok
     $ok = (Require-File "scenario-$Scenario" "nested-mapping-target" $target) -and $ok
     $ok = (Require-Missing "scenario-$Scenario" "nested-mapping-request" $file) -and $ok
+    $ok
+}
+function Invoke-FuseDualViewSizeScenario {
+    # Issue #26：多视图并发写时 FUSE 视图不得把 attr 缓存或直通页缓存冻结在旧尺寸上。
+    # 探针序列：应用经 FUSE 视图创建 0 字节文件 → root 绕过视图直写后端增长文件 →
+    # 视图内 stat 与 read 必须立即看到与后端一致的最新尺寸；随后在 attr 有效期窗口内
+    # 再次增长，覆盖冻结回归。
+    param([int]$Scenario)
+    $requestDir = "$RealRoot/Download/SrtProbe26"
+    # 夹具目录只在后端 f2fs 路径创建：/storage 可见路径取决于系统 FUSE 状态，
+    # CI 的 Android 36 分片曾在该路径 mkdir 返回 ENOENT（其他场景同口径走后端）。
+    $requestBackendDir = "$BackendRoot/Download/SrtProbe26"
+    $targetDir = "$BackendRoot/Download/Test26"
+    $requestPath = "$requestDir/.probe26_dual_view.bin"
+    $backendPath = "$targetDir/.probe26_dual_view.bin"
+    Invoke-Su "mkdir -p '$requestBackendDir' '$targetDir' && chmod 777 '$requestBackendDir' '$targetDir' && rm -f '$backendPath'" | Out-Null
+    $ok = $true
+
+    $create = Invoke-ServiceCase "scenario-$Scenario" "dual-view-create" "file_create" @{ file_path = $requestPath } '^PASS \[file_create\]'
+    $ok = $create.Ok -and $ok
+
+    # 后端直写 1 MiB（模拟相机线程经后端 f2fs fd 增长同一文件），视图必须立刻看到新尺寸。
+    Invoke-Su "dd if=/dev/urandom of='$backendPath' bs=1048576 count=1 conv=notrunc 2>/dev/null" | Out-Null
+    $ok = (Invoke-ServiceCase "scenario-$Scenario" "dual-view-stat-1m" "file_stat" @{ file_path = $requestPath } '^PASS \[file_stat\].*size=1048576,').Ok -and $ok
+    $ok = (Invoke-ServiceCase "scenario-$Scenario" "dual-view-read-1m" "file_read" @{ file_path = $requestPath } '^PASS \[file_read\].*bytesRead=1048576$').Ok -and $ok
+
+    # 立刻在上一轮 attr 有效期内追加到 2 MiB：stat/read 仍必须返回最新尺寸（不得冻结在上一轮）。
+    Invoke-Su "dd if=/dev/zero of='$backendPath' bs=1048576 count=1 seek=1 conv=notrunc 2>/dev/null" | Out-Null
+    $ok = (Invoke-ServiceCase "scenario-$Scenario" "dual-view-stat-2m" "file_stat" @{ file_path = $requestPath } '^PASS \[file_stat\].*size=2097152,').Ok -and $ok
+    $ok = (Invoke-ServiceCase "scenario-$Scenario" "dual-view-read-2m" "file_read" @{ file_path = $requestPath } '^PASS \[file_read\].*bytesRead=2097152$').Ok -and $ok
+
     $ok
 }
 
@@ -4878,6 +4915,7 @@ function Invoke-Scenario {
         43 { Invoke-StorageRootViewParityScenario $Scenario }
         44 { Invoke-MonitorCaptureRootViewScenario $Scenario }
         45 { Invoke-SqliteSidecarGhostScenario $Scenario }
+        46 { Invoke-FuseDualViewSizeScenario $Scenario }
         default { Invoke-StandardScenario $Scenario }
     }
     $ok = ($scenarioOk -is [bool] -and $scenarioOk) -and $ok

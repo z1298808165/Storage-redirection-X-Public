@@ -364,15 +364,11 @@ impl Filesystem for FuseRedirectFs {
         // max_pages（128KiB/4KiB=32 页），每个 worker 的接收缓冲最多只会被
         // 写满一个请求的量。此前取 4 MiB 时 max_pages=256，宿主 16 个 worker
         // 各被写满 1 MiB，常驻合计 16.5MB——这是宿主 RES 的主要来源。
-        // 大块 I/O 由 writeback 缓存与 passthrough 直通承担，不依赖这个值。
         let max_write_enabled = config.set_max_write(128 * 1024).is_ok();
-        // 内核写回缓存：小块写先落内核页缓存、按大块回传，砍掉每请求同步往返。
-        // 真机 2026-10-15：同步往返模式下 4K 写 6.9MB/s（每请求 ~550μs），远低于系统
-        // FUSE 的 353MB/s。注意 writeback_cache 不是 legacy mount data 选项（传了会
-        // EINVAL），只能在 INIT 应答里请求 FUSE_WRITEBACK_CACHE 能力位。
-        let writeback_enabled = config
-            .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
-            .is_ok();
+        // 不申请 FUSE_WRITEBACK_CACHE：写回缓存把 i_size 与页缓存钉在内核 inode
+        // 上，相机先经后端 fd 写大 `.pending-*`，再经本 FUSE 打开同一文件复制/
+        // 改名时，读方命中打开瞬间的旧尺寸即截断出损坏图（Issue #26）。关闭后
+        // 写请求同步往返，大块 I/O 吞吐由 passthrough 直通承担。
         // passthrough 必须在 INIT 应答里申请能力位，否则内核拒绝所有 backing 注册，
         // open_backing 首败即触发会话级关闭，数据面永远走 daemon 往返（真机 2026-10-15：
         // 大文件 1.9GB 写期间宿主会话 daemon CPU 124%，487MB/s 封顶；内核直通后大 IO
@@ -382,10 +378,8 @@ impl Filesystem for FuseRedirectFs {
             passthrough_enabled && config.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok();
         self.passthrough_enabled
             .store(passthrough_negotiated, Ordering::Relaxed);
-        self.writeback_enabled
-            .store(writeback_enabled, Ordering::Relaxed);
         log::info!(
-            "fuse init pkg={} kernel_abi={} passthrough_supported={} passthrough_enabled={} passthrough_negotiated={} probe_state={:?} passthrough_disabled_by_marker={} stack_depth={} max_background={} congestion={} max_write={} writeback={}",
+            "fuse init pkg={} kernel_abi={} passthrough_supported={} passthrough_enabled={} passthrough_negotiated={} probe_state={:?} passthrough_disabled_by_marker={} stack_depth={} max_background={} congestion={} max_write={} writeback=false",
             self.policy.session().package_name,
             config.kernel_abi(),
             passthrough_supported,
@@ -396,8 +390,7 @@ impl Filesystem for FuseRedirectFs {
             stack_depth_enabled,
             max_background_enabled,
             congestion_enabled,
-            max_write_enabled,
-            writeback_enabled
+            max_write_enabled
         );
         Ok(())
     }
@@ -934,10 +927,13 @@ impl Filesystem for FuseRedirectFs {
         // 与另一条通道各持一代缓存，SQLite 读到旧 size 后判损坏并删库。
         let passthrough_excluded = media_sqlite_userspace_only
             || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
+        // 直通 backing 按 (dev, ino) 复用：内核 passthrough 要求同一 FUSE inode
+        // 的所有 open 回复复用同一 backing_id，按读写分桶注册第二个 backing 会让
+        // open 返回 EIO（Android 17 / kernel 6.12 实测，场景 42 回归）。
         if self.passthrough_enabled.load(Ordering::Relaxed) && !passthrough_excluded {
             match self.backing_for_open_file(fh, &file, || reply.open_backing(&file)) {
                 Ok(backing) => {
-                    reply.opened_passthrough(FileHandle(fh), FopenFlags::FOPEN_KEEP_CACHE, &backing)
+                    reply.opened_passthrough(FileHandle(fh), FopenFlags::empty(), &backing)
                 }
                 Err(error) => {
                     self.passthrough_enabled.store(false, Ordering::Relaxed);
@@ -1653,6 +1649,8 @@ impl Filesystem for FuseRedirectFs {
         // 首个写操作就把 inode 交回内核直通，另一条通道再次读到旧 size。
         let passthrough_excluded = media_sqlite_userspace_only
             || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
+        // 与 open 同理：backing 按 (dev, ino) 复用，不能按读写意图分桶注册第二个
+        // backing——内核 passthrough 对同一 inode 多 backing 直接回 EIO。
         if self.passthrough_enabled.load(Ordering::Relaxed) && !passthrough_excluded {
             match self.backing_for_open_file(fh, &file, || reply.open_backing(&file)) {
                 Ok(backing) => {

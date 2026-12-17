@@ -420,6 +420,21 @@ CI 测试流为共享宿主增加**轻量时间点快照**：每个 Android job 
 - 可参考 Fuse-Proxy 的 zygisk 通知转被动模式，降低 `/proc` 扫描开销。
 - 在双 ABI 部署完整性和兼容性得到验证前，继续保留周期扫描兜底。
 
+### attr 缓存与写回缓存：归零与禁用（Issue #26）
+
+`ATTR_TTL` 为 `Duration::ZERO`，且会话不再申请 `FUSE_WRITEBACK_CACHE`；open/create 应答也不再携带
+`FOPEN_KEEP_CACHE`。原因仍是双视图并发写：应用经 FUSE 视图创建文件后，MediaProvider/相机线程可经
+后端 fd 直接写大同一文件；attr 缓存或页缓存在 TTL 内会把视图读方冻结在打开瞬间的 `i_size` 上
+（Issue #26：旧构建实测视图 stat 冻结为 0，写入被截断成残图）。代价是每次 stat 都穿透到 daemon，且
+小块写改为同步往返，大块吞吐由 passthrough 直通承担。直通 backing 注册键保持 `(dev, ino)` 粒度：
+内核 FUSE passthrough 要求同一 inode 的所有 open 回复复用同一 `backing_id`，按读写意图分桶再注册
+第二个 backing 会让 open 返回 EIO；内核会为每个 open 按该 fd 的 `f_flags` 建立独立 `backing_file`，
+因此读写句柄共享注册项不会共用文件位置或权限。
+
+回归：设备场景 46（见 [设备与测试流](device-testing.md)）复测双视图尺寸与读取字节数；源码守卫
+`.github/tests/test_fuse_cache_consistency.py` 锁定 writeback 能力位、`ATTR_TTL`、`FOPEN_KEEP_CACHE`
+与 backing 按 inode 复用不被回退。
+
 ### entry 缓存有效期（`ENTRY_TTL`）：实测数据与保持 0 的理由
 
 `ENTRY_TTL` 现为 `Duration::ZERO`（`src/fuse_redirect/mod.rs`），与 AOSP MediaProvider 的

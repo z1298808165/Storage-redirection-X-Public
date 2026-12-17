@@ -59,7 +59,7 @@ MediaProvider 的 hook 就绪记录按 PID 分开保存，并同时核对 boot i
 
 - `basic/all` 通过。
 - native Rust 单元测试与 ZN 回调夹具通过，输出 `ZN_FIXTURE_SUMMARY` 且 `failed=0`。
-- 当前模块跑完 scenario 1-45。场景脚本不按 FUSE 支持能力跳过场景，后端按各场景配置选择，实际后端由运行时日志和 mountinfo 记录。
+- 当前模块跑完 scenario 1-46。场景脚本不按 FUSE 支持能力跳过场景，后端按各场景配置选择，实际后端由运行时日志和 mountinfo 记录。
 - 脚本最后输出 `ALL_SCENARIOS_PASSED`。
 - PowerShell 入口在应用停止后确认进程退出及旧独占 FUSE 子进程回收；死进程的状态账本由 daemon 按五分钟节流异步清理，不以账本文件立即消失作为退出判据。
 - 本地完整回归退出前执行白名单清理，恢复原全局配置、测试 APP 配置和一次性设备权限快照，并按平台条件处理 MediaProvider；CI/Release 使用临时模拟器并设置 SRT_SKIP_FINAL_CLEANUP=0，清理任一步非零都会输出 FAIL [cleanup] 并让整轮返回非零。
@@ -181,8 +181,8 @@ Remove-Item Env:SRT_SCENARIOS
 | 变量或参数 | 用途 |
 | --- | --- |
 | `-SkipBasicAll` | 跳过 `basic/all`，只跑场景脚本。 |
-| `-Scenarios 9,17` / `SRT_SCENARIOS=9,17` | 只跑指定场景，范围为 1-45。 |
-| `SRT_SCENARIOS=all` | 按当前场景清单执行全部场景；当前等价于 1-45。与其它场景号混用会报错。不设置时默认也是全场景。 |
+| `-Scenarios 9,17` / `SRT_SCENARIOS=9,17` | 只跑指定场景，范围为 1-46。 |
+| `SRT_SCENARIOS=all` | 按当前场景清单执行全部场景；当前等价于 1-46。与其它场景号混用会报错。不设置时默认也是全场景。 |
 | `SRT_VERSION_SCENARIO_EXCLUDE=39` | 版本级场景排除：从已确定的范围里剔除指定场景（默认仍是全场景）。它是剔除而不是替换，因此不会收窄 `SRT_SCENARIOS` 或 dispatch 输入的范围；仅用于某个版本确实无法验证的场景，当前矩阵未使用。 |
 | `-FreshAppPerCase` / `SRT_FRESH_APP_PER_CASE=1` | 显式要求每个服务用例前都冷启动测试 APP，用于验证最严格的冷启动覆盖。本地 PowerShell 默认跟随 CI 矩阵：Android 35/36 默认复用应用进程；Android 37 默认只对 1,2,29,32,33 逐用例冷启动。需要调试复用进程时可设 `SRT_FRESH_APP_PER_CASE=0`；scenario 29 会临时保持同一进程以验证配置热更新。 |
 | `SRT_FAIL_FAST=1` | 某个场景失败后立即停止当前 Android 测试 job。CI/Release 默认开启，便于尽快暴露首个失败点。 |
@@ -210,7 +210,7 @@ Remove-Item Env:SRT_SCENARIOS
 - 场景数按场景清单条目数取，**不能**数字面 token：全量时 `SRT_SCENARIOS` 的值是 `all`，按 token 数只能算出 1，看门狗会被压到 990 秒而把全量跑腰斩。
 - 步骤级与 job 级由 `prepare` 的 `Resolve scenario scope` 步骤按同一次范围产出，CI 与 Release 共用同一份解析脚本，所以场景数增长时两边一起自适应，不必手工同步数字。
 - 步骤预算在基础设置与场景看门狗之外预留 3 分钟；模拟器启动也占用步骤预算，单独的 `emulator-boot-timeout`（A15/A16 1500 秒、A17 1800 秒）不扩大步骤预算。
-- 嵌套关系在约 209 个场景时失效（step 已触顶 345 分钟，看门狗仍在按 1.5n 增长）。当前 45 个场景远未到边界，但场景加到 200 个之前必须把矩阵拆成多个 test-flow job 分片，而不是继续抬高上限。
+- 嵌套关系在约 209 个场景时失效（step 已触顶 345 分钟，看门狗仍在按 1.5n 增长）。当前 46 个场景远未到边界，但场景加到 200 个之前必须把矩阵拆成多个 test-flow job 分片，而不是继续抬高上限。
 
 ### 场景范围的触发条件
 
@@ -218,7 +218,7 @@ Remove-Item Env:SRT_SCENARIOS
 
 | 触发入口 | 写法 | 实际范围 |
 | --- | --- | --- |
-| 默认（push、未传参） | — | 全场景 1-45 |
+| 默认（push、未传参） | — | 全场景 1-46 |
 | 手动触发 workflow | `workflow_dispatch` 的 `scenarios` 输入：`29`、`29,34`、`all` | 指定场景；`all` 表示全量 |
 | 提交信息标记 | 标题或正文写「单场景 29」「单场景 29,34」 | 只跑指定场景 |
 | 本地运行 | `SRT_SCENARIOS=29`（sh）或 `-Scenarios 29`（PowerShell） | 同上 |
@@ -246,9 +246,9 @@ SRT_SCENARIOS=24 bash .github/tests/run-storage-redirect-scenarios.sh
 ```
 
 - 一次验证只选一种入口，禁止「带标记推送 + 手动派发」同时进行；出现两轮 run 时先确认事件来源，不要用取消第二轮掩盖范围错误。
-- 窄场景验证不产生可发布资产（`publish_ci=false`），不能作为发布门禁通过的依据；合并或发布前必须有一次全量 1-45 通过记录。
+- 窄场景验证不产生可发布资产（`publish_ci=false`），不能作为发布门禁通过的依据；合并或发布前必须有一次全量 1-46 通过记录。
 
-4 KiB 分片在 Android 15/16/17 执行编号场景 1-45，16 KiB 分片执行场景 1、2 并验证管理器页大小；普通全量还执行基础套件以及 `android-contracts.json` 中不需要额外设备准备的仪器用例。窄跑和探针不冒充全量。纯管理端设备验证运行 Android 15 和 16 KiB 烟测；每个实际设备分片上传绑定提交、运行、构件摘要和场景编号的终态回执，门禁核对预期分片。仪器用例同时校验 AndroidJUnitRunner 返回的具体方法及其终态。
+4 KiB 分片在 Android 15/16/17 执行编号场景 1-46，16 KiB 分片执行场景 1、2 并验证管理器页大小；普通全量还执行基础套件以及 `android-contracts.json` 中不需要额外设备准备的仪器用例。窄跑和探针不冒充全量。纯管理端设备验证运行 Android 15 和 16 KiB 烟测；每个实际设备分片上传绑定提交、运行、构件摘要和场景编号的终态回执，门禁核对预期分片。仪器用例同时校验 AndroidJUnitRunner 返回的具体方法及其终态。
 
 手动派发可勾选 `device_audit` 在独占 Android 15 追加有准备条件的测试，不发布。这条链创建单独用户，运行按用户的清单和配置编辑、原生／受限媒体权限、映射预览、实际系统选择器、跨进程 WAL、包生命周期及恢复检查。共享 FUSE 的隔离用户和 namespace bind 分开运行。机器不满足前提、没有预期挂载、用例意外跳过或清理失败时，不能签发成功回执。不要在真实用户设备上运行故障或升级审计。
 
@@ -316,6 +316,9 @@ Android 17（API 37.0）有三处执行环境差异：
 | 43 | 存储视图根的条目集合必须与系统视图逐项一致：根级不出现 MediaProvider 内部目录（`.transforms`、`.picker_transcoded`）与模块探针残留，readdir 不返回 `.`/`..`，名字级的对照点目录仍可见，深层同名目录仍可见；配置变更触发 reconcile 后内容保持不变。 |
 | 44 | 监视接管链路：应用没有任何配置、只开文件监视，冷启动停在系统视图；改「另一个应用」的规则触发 reconcile 后它被接入模块视图，此时根条目集合仍须与系统视图逐项一致（无内部目录、无点条目、单层挂载）。接管后还会在应用私有树里造一次覆盖挂载（源目录 bind 到 `/data/media/<user>/Android/data/<包名>/files/SrtOverlayBacked`，等价系统把下载暂存目录 bind 到 `.siexternal`），该目录经可见路径 `/storage/emulated/<user>/...` 的模块视图必须与 init 侧 `/data/media/<user>` 的视图逐项一致。 |
 | 45 | SQLite 名称幽灵与 media bind 恢复：默认重定向（空规则）下经 MediaProvider 视图在 `Android/media/<包名>` 建出 `.db` 与 `-journal`，让 MP 记住这两个名字；随后**绕过视图**从后端 `/data/media/<user>/...` 分别删掉 `-journal` 和 `.db`，每次都先断言后端确实不存在（幽灵态成立，排除「删除根本没生效」的空转），再经视图同名 `O_CREAT` 必须成功且后端出现同名文件。MP 把已消失的名字记成不可创建时，边车补位必须让名字重新可解析；场景还删除后端 Android/media/<包名> 父目录、保留 MP 视图，执行 srxctl reconcile-app 后要求恢复 bind，并验证 SQLite 主库只落在真实后端、沙盒镜像无同库文件。主库重建覆盖「删库后建不回来、只能重启 MP」这一用户可见形态（2026-12-02/12-12 XRadiant 现场）。 |
+| 46 | FUSE 双视图尺寸一致性（Issue #26 回归护栏）：映射 `Download/SrtProbe26` → `Download/Test26`，应用经 FUSE 视图创建 0 字节 `.probe26_dual_view.bin`，root 绕过视图经 `/data/media` 后端直写 1 MiB，视图内 `file_stat` 与 `file_read` 必须立刻分别返回 `size=1048576` 与 `bytesRead=1048576`；紧接着在 10 秒 attr 有效期内再次追加到 2 MiB，`file_stat`/`file_read` 必须返回 `size=2097152` 与 `bytesRead=2097152`。旧版把 attr 缓存冻结在打开时的 0 字节（旧构建实测 `size=0`），场景据此抓到回归。 |
+
+场景 46 是 Issue #26 双视图尺寸冻结的设备回归护栏：应用经模块 FUSE 视图建出 0 字节文件后，另一路直接写后端使文件长到 1 MiB，再在 attr 有效期内追加到 2 MiB，两次都要求视图内 stat/read 立刻看到真实尺寸与完整字节数。视图侧修复（禁用 `FUSE_WRITEBACK_CACHE`、`ATTR_TTL` 归零、去掉 `FOPEN_KEEP_CACHE`、直通 backing 按 `(dev, ino)` 复用）中，writeback 禁用、attr 归零与 backing 按 inode 复用由 `.github/tests/test_fuse_cache_consistency.py` 源码守卫锁定；设备场景只断言可观测行为，不依赖 runner 清空 `running.log` 后会话初始化行是否仍在日志里。
 
 场景 45 复刻「后端目录被绕过视图删除，但 MP 仍保留同名节点」的现场，并同时验证自有 media 恢复 bind。配置刻意用默认重定向的空规则：自有 `Android/media/<包名>` 走系统 MP FUSE 视图，MP 的节点簿记才会卷入，这与业务映射规则无关。步骤是先用 `sqlite_open` 建库、显式触碰同名 `-journal` 边车并记录应用视图路径与后端落点，再直接删掉整个后端包目录；删完必须**先**断言后端不存在，随后执行 `reconcile-app` 并等到当前 MP FUSE 恢复 bind 出现。第二次 `sqlite_open` 必须复用第一次的同一库路径并再次触碰同名 `-journal`，从应用视图重新建出同名数据库与边车，并再次回查后端落点、确认 namespace 沙盒镜像里没有同库文件。最后同时清理视图与后端夹具：视图侧删除在 FUSE 会话失效时会静默失败，清理不干净会让下一轮误判，因此清理失败单独归因，不能伪装成产品缺陷。
 

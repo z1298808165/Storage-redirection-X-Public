@@ -269,6 +269,12 @@
       "config_mode": "auto",
       "bash_title": "SQLite 幽灵名称与自有 media bind：后端目录被绕过视图删除后恢复且无需重启 MediaProvider",
       "powershell_title": "sqlite ghost names and own media bind: backend-only removal recovers without restarting MediaProvider"
+    },
+    {
+      "id": 46,
+      "config_mode": "standard",
+      "bash_title": "FUSE 双视图：后端直写增长后视图 stat/read 立即看到最新尺寸，attr 与页缓存不冻结",
+      "powershell_title": "FUSE dual view: view stat/read stay fresh after backend growth"
     }
   ]
 }

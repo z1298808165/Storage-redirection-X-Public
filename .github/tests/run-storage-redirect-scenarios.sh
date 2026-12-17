@@ -553,6 +553,11 @@ apply_config() {
       # FUSE 视图。本场景验证的是边车名字被绕过视图删除后能否重新创建，与业务规则无关。
       write_config '{"users":{"0":{"enabled":true}}}'
       ;;
+    46)
+      # Issue #26 双视图尺寸一致性：映射路径经模块 FUSE 视图写入，后端由 root 经
+      # /data/media 直写增长，视图立即 stat/read 最新尺寸。
+      write_config '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe26":"Download/Test26"}}}}'
+      ;;
     3)
       write_config '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe":"Download/Test"}}}}'
       ;;
@@ -777,6 +782,7 @@ scenario_title() {
     43) echo "存储视图根条目集合与系统视图逐项一致：根级隐藏 MediaProvider 内部目录且不返回点条目" ;;
     44) echo "监视接管：未配置规则的应用在他人规则变更后被接入模块视图，其根条目集合仍与系统视图逐项一致" ;;
     45) echo "SQLite 幽灵名称与自有 media bind：后端目录被绕过视图删除后恢复且无需重启 MediaProvider" ;;
+    46) echo "FUSE 双视图：后端直写增长后视图 stat/read 立即看到最新尺寸，attr 与页缓存不冻结" ;;
   esac
 }
 
@@ -1017,7 +1023,7 @@ prune_version_scenario_excludes() {
         return 1
         ;;
     esac
-    if [ "$item" -lt 1 ] || [ "$item" -gt 45 ]; then
+    if [ "$item" -lt 1 ] || [ "$item" -gt 46 ]; then
       echo "invalid exclude scenario: $item" >&2
       return 1
     fi
@@ -1053,7 +1059,7 @@ build_scenario_list() {
     local normalized="${SRT_SCENARIOS//,/ }"
     normalized="${normalized//;/ }"
     if [ "$(printf '%s' "$normalized" | awk '{$1=$1; print}')" = "all" ]; then
-      scenarios=($(seq 1 45))
+      scenarios=($(seq 1 46))
     else
       local scenario
       for scenario in $normalized; do
@@ -1063,7 +1069,7 @@ build_scenario_list() {
             return 1
             ;;
         esac
-        if [ "$scenario" -lt 1 ] || [ "$scenario" -gt 45 ]; then
+        if [ "$scenario" -lt 1 ] || [ "$scenario" -gt 46 ]; then
           echo "invalid scenario: $scenario" >&2
           return 1
         fi
@@ -1071,7 +1077,7 @@ build_scenario_list() {
       done
     fi
   else
-    scenarios=($(seq 1 45))
+    scenarios=($(seq 1 46))
   fi
 
   prune_version_scenario_excludes || return 1
@@ -4885,6 +4891,36 @@ run_qq_alias_mapped_existing_file_scenario() {
     check_file_missing "qq-alias-private" "$request"
 }
 
+run_fuse_dual_view_size_scenario() {
+  # Issue #26：多视图并发写时 FUSE 视图不得把 attr 缓存或直通页缓存冻结在旧尺寸上。
+  # 探针序列：应用经 FUSE 视图创建 0 字节文件 → root 绕过视图直写后端增长文件 →
+  # 视图内 stat 与 read 必须立即看到与后端一致的最新尺寸；随后在 attr 有效期窗口内
+  # 再次增长，覆盖冻结回归。
+  local scenario="$1"
+  local request_dir="${REAL_ROOT}/Download/SrtProbe26"
+  # 夹具目录只在后端 f2fs 路径创建：/storage 可见路径取决于系统 FUSE 状态，
+  # CI 的 Android 36 分片曾在该路径 mkdir 返回 ENOENT（其他场景同口径走后端）。
+  local request_backend_dir="${BACKEND_ROOT}/Download/SrtProbe26"
+  local target_dir="${BACKEND_ROOT}/Download/Test26"
+  local request_path="${request_dir}/.probe26_dual_view.bin"
+  local backend_path="${target_dir}/.probe26_dual_view.bin"
+  adb_su "mkdir -p '$request_backend_dir' '$target_dir' && chmod 777 '$request_backend_dir' '$target_dir' && rm -f '$backend_path'" >/dev/null || return 1
+
+  run_service_case "$scenario" "dual-view-create" "file_create" '^PASS \[file_create\]' --es file_path "$request_path" || return 1
+
+  # 后端直写 1 MiB（模拟相机线程经后端 f2fs fd 增长同一文件），视图必须立刻看到新尺寸。
+  adb_su "dd if=/dev/urandom of='$backend_path' bs=1048576 count=1 conv=notrunc 2>/dev/null" >/dev/null || return 1
+  run_service_case "$scenario" "dual-view-stat-1m" "file_stat" '^PASS \[file_stat\].*size=1048576,' --es file_path "$request_path" || return 1
+  run_service_case "$scenario" "dual-view-read-1m" "file_read" '^PASS \[file_read\].*bytesRead=1048576$' --es file_path "$request_path" || return 1
+
+  # 立刻在上一轮 attr 有效期内追加到 2 MiB：stat/read 仍必须返回最新尺寸（不得冻结在上一轮）。
+  adb_su "dd if=/dev/zero of='$backend_path' bs=1048576 count=1 seek=1 conv=notrunc 2>/dev/null" >/dev/null || return 1
+  run_service_case "$scenario" "dual-view-stat-2m" "file_stat" '^PASS \[file_stat\].*size=2097152,' --es file_path "$request_path" || return 1
+  run_service_case "$scenario" "dual-view-read-2m" "file_read" '^PASS \[file_read\].*bytesRead=2097152$' --es file_path "$request_path" || return 1
+
+  return 0
+}
+
 run_nested_mapping_chain_scenario() {
   # 与场景 34/35/36 同源的平台限制：本场景的**父映射目标**
   # （…/Android/data/<包名>/sandbox）仍在应用自有的包目录之下，
@@ -5771,6 +5807,10 @@ run_scenario() {
       echo "step 5/7: 验证 SQLite 边车名字被绕过视图删除后仍可重新创建"
       run_sqlite_sidecar_ghost_scenario "$scenario"
       ;;
+    46)
+      echo "step 5/7: 验证 FUSE 双视图在后端直写增长后 stat/read 保持最新"
+      run_fuse_dual_view_size_scenario "$scenario"
+      ;;
     23)
       echo "step 5/7: 执行未启用重定向普通应用与系统代写文件监视记录验证"
       local status=0
@@ -6001,6 +6041,7 @@ export -f set_download_test_network
 export -f wait_download_provider_ready
 export -f run_file_mutation_lifecycle_scenario
 export -f run_sqlite_sidecar_ghost_scenario
+export -f run_fuse_dual_view_size_scenario
 export -f run_file_link_control
 export -f run_file_mutation_metadata_scenario
 export UID_ATTRIB_REL UID_ATTRIB_PROBE_REL

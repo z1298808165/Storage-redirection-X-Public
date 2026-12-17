@@ -48,11 +48,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
-/// attr 有效期：与原生 MP FuseDaemon 对齐（10s）。writeback 回写模式下内核在
-/// 本地维护 inode 的 i_size，应用轮询 stat 命中未过期的内核缓存时拿到的是
-/// 真实尺寸；TTL 过短（旧值 250ms）会让每次轮询穿透到后端 lstat，读到回刷
-/// 滞后的旧尺寸——QQ 相机录制即因此读到 size=0/截断值而判「录制异常」。
-const ATTR_TTL: Duration = Duration::from_secs(10);
+/// attr 有效期：0（完全不缓存）。缓存 attr 在多视图并发写场景会冻结过期尺寸：
+/// 相机先经后端 fd 把 `.pending-*` 写大，另一路再经本 FUSE 打开同一文件复制时，
+/// 命中 TTL 内的内核 GETATTR 缓存只能拿到打开瞬间的旧 i_size，read 在旧尺寸处
+/// 截断——JPEG 被 live-photo 覆盖成残图、缩略图损坏均由此而来。代价是每次
+/// stat 都穿透到 daemon，数据正确性优先于元数据往返开销。
+const ATTR_TTL: Duration = Duration::ZERO;
 /// entry 有效期：与原生一致取 0（不缓存查找结果，负查询亦不缓存）。
 const ENTRY_TTL: Duration = Duration::ZERO;
 const ROOT_INO: u64 = 1;
@@ -100,11 +101,6 @@ struct FuseRedirectFs {
     state: RwLock<FuseState>,
     perf: FusePerfStats,
     passthrough_enabled: AtomicBool,
-    /// 会话是否协商了 FUSE_WRITEBACK_CACHE：写进内核页缓存、延迟回刷后端。
-    /// 决定文件 open/create 应答是否必须携带 FOPEN_KEEP_CACHE——缺失时内核在
-    /// 每次 open 都失效该 inode 页缓存，第二个 fd 读正在写的文件会经 GETATTR
-    /// 取到回刷滞后的后端 size（截断视图），读方（如录制 I 帧提取）据此判坏。
-    writeback_enabled: AtomicBool,
 }
 
 struct FuseState {
@@ -257,6 +253,12 @@ impl OpenFile {
     }
 }
 
+// 直通 backing 复用键必须保持 (dev, ino) 粒度，不能按读写意图分桶：内核
+// FUSE passthrough 要求同一 FUSE inode 的所有 open 回复复用同一 backing_id，
+// 同一 inode 注册第二个 backing 会让 open 直接返回 EIO（Linux 6.12 / Android 17
+// 实测：可写 fd 仍打开时再以只读打开同一文件即触发，场景 42 回归）。
+// 后端 fd 对写意图统一升级 O_RDWR（见 open_backend_file），内核按各 open 的
+// 实际文件标志约束读写权限。
 struct RegisteredBacking {
     id: Arc<fuser::BackingId>,
     handles: usize,
@@ -466,7 +468,6 @@ impl FuseRedirectFs {
             policy,
             perf,
             passthrough_enabled: AtomicBool::new(false),
-            writeback_enabled: AtomicBool::new(false),
             state: RwLock::new(FuseState {
                 next_ino: ROOT_INO + 1,
                 next_fh: 1,
@@ -491,20 +492,16 @@ impl FuseRedirectFs {
         })
     }
 
-    /// 文件 open/create 应答的 FOPEN 标志：writeback 回写模式下必须携带
-    /// FOPEN_KEEP_CACHE。缺失时内核每次 open 都失效该 inode 的页缓存，第二个
-    /// fd 读「正在写的文件」会经 GETATTR 取到回刷滞后的后端 size（截断视图），
-    /// 例如录制中 I 帧提取管线打开 growing mp4 直接判坏。与 passthrough open
-    /// 应答（恒带 KEEP_CACHE）保持一致。
+    /// 文件 open/create 应答的 FOPEN 标志：恒为空。KEEP_CACHE 会把内核页缓存
+    /// 钉在该 fd 的打开瞬间视图上，多视图并发写时读方持续命中过期内容；未启用
+    /// writeback 时内核本就每次 open 失效页缓存，无需再加任何缓存标志。
     pub(super) fn file_open_flags(&self) -> FopenFlags {
-        if self.writeback_enabled.load(Ordering::Relaxed) {
-            FopenFlags::FOPEN_KEEP_CACHE
-        } else {
-            FopenFlags::empty()
-        }
+        FopenFlags::empty()
     }
 
     // 同一后端 inode 的并存句柄复用注册，直到最后一个 release 才注销。
+    // 键必须保持 (dev, ino)：内核 FUSE passthrough 要求同一 inode 的所有 open
+    // 复用同一 backing_id（按读写分桶注册第二个 backing 会让 open 返回 EIO）。
     fn backing_for_open_file(
         &self,
         fh: u64,
@@ -1192,18 +1189,17 @@ impl FuseRedirectFs {
 
     fn open_backend_file(path: &Path, flags: i32, mode: u32) -> Result<File, Errno> {
         let _slow = slow_probe::SlowFsGuard::start("open_backend_file", path);
-        // FUSE writeback 回写模式下的部分页写，内核要先读原页（read-modify-write），
-        // 该读仍由本 daemon 应答。backend 若照搬应用的 O_WRONLY 打开，pread 会返回
-        // EBADF，内核 write_begin 失败后在应用侧呈现为诡异的 pwrite 短写（夸克下载
-        // 引擎的 TNet 日志与下载目标都是 O_WRONLY，短写让其进入重建文件死循环）。
-        // daemon 以自身权限打开 backend，写意图一律升级为 O_RDWR；O_PATH 打开保持
-        // 原样（其 fd 不可读写是内核语义，升级反而破坏路径探测）。
+        // backend 若照搬应用的 O_WRONLY 打开，任何需要对同一 fd 回读的路径都会
+        // 拿到 EBADF，在应用侧呈现为诡异的短写（夸克下载引擎的 TNet 日志与下载
+        // 目标都是 O_WRONLY，短写让其进入重建文件死循环）。daemon 以自身权限打开
+        // backend，写意图一律升级为 O_RDWR；O_PATH 打开保持原样（其 fd 不可读写
+        // 是内核语义，升级反而破坏路径探测）；O_RDONLY 不升级，保持只读语义。
         let mut backend_flags = flags | libc::O_CLOEXEC;
         if backend_flags & libc::O_PATH == 0 && backend_flags & libc::O_ACCMODE != libc::O_RDONLY {
             backend_flags = (backend_flags & !libc::O_ACCMODE) | libc::O_RDWR;
         }
-        // 后端绝不能带 O_APPEND：FUSE WRITE 请求携带的是内核算好的绝对偏移（writeback
-        // 回写时更是按页重写已有区段），daemon 以 pwrite(offset) 落盘；而 Linux 在
+        // 后端绝不能带 O_APPEND：FUSE WRITE 请求携带的是内核算好的绝对偏移，daemon
+        // 以 pwrite(offset) 落盘；而 Linux 在
         // O_APPEND fd 上的 pwrite 忽略 offset、一律追加到末尾。于是每次回写都把同一段
         // 数据重复接到后端尾部（真机：视图 500 字节、后端 12750 字节，微信 xlog 视图与
         // 后端尺寸分叉）。追加语义由内核在 FUSE 层维护（O_APPEND 打开时内核按 i_size
