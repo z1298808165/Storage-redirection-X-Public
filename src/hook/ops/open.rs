@@ -381,7 +381,6 @@ where
     let is_system_writer = hub.with_package_name(policy::is_system_writer_package);
     let mut is_redirected = false;
     let mut final_path: Cow<'_, str> = Cow::Borrowed(path_for_decision.as_ref());
-    let mut should_call_with_absolute = false;
 
     let redirect_result = resolve_open_redirect_path(
         hub,
@@ -402,7 +401,6 @@ where
     if redirect_result.is_redirect() {
         final_path = Cow::Owned(redirect_result.new_path);
         is_redirected = true;
-        should_call_with_absolute = is_relative;
     }
 
     // 「打开前是否已存在」只用于文件监视记录（record_open_result 在监视关闭时立即返回）。
@@ -415,7 +413,7 @@ where
         pathname,
         final_path.as_ref(),
         is_relative,
-        should_call_with_absolute,
+        is_redirected,
     );
 
     runtime::ensure_redirect_parent_directory(
@@ -522,18 +520,18 @@ impl OpenCallTarget {
         pathname: *const c_char,
         final_path: &str,
         _is_relative: bool,
-        should_call_with_absolute: bool,
+        is_redirected: bool,
     ) -> Self {
-        let call_dirfd = if should_call_with_absolute {
-            AT_FDCWD
-        } else {
-            dirfd
-        };
-        // 未重定向时保留原始 dirfd 与相对路径，避免把 dirfd 语义换成绝对路径。
-        if !should_call_with_absolute {
-            return Self::borrowed(call_dirfd, pathname);
+        // 未重定向时保留原始 dirfd 与 pathname：决策路径可能折叠了 `.`/`..`，
+        // 内核在符号链接下解析这些段，改写会改变实际目标；相对路径还必须与
+        // 调用方的 dirfd 语义一致。
+        if !is_redirected {
+            return Self::borrowed(dirfd, pathname);
         }
-        Self::from_final_path(call_dirfd, pathname, final_path)
+        // 命中重定向后 final_path 是 daemon 视角的绝对路径，无论原始 pathname
+        // 相对还是绝对，都必须丢弃原 dirfd 语义、统一以 AT_FDCWD 打开
+        // （Issue #27：旧实现仅对相对路径改写，绝对路径命中重定向时被静默绕过）。
+        Self::from_final_path(AT_FDCWD, pathname, final_path)
     }
 
     fn borrowed(dirfd: c_int, path: *const c_char) -> Self {
