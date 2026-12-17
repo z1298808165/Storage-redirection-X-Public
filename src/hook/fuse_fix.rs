@@ -218,6 +218,14 @@ fn install_target_if_enabled() {
         INSTALL_ATTEMPTED.store(false, Ordering::Release);
         return;
     }
+    // Android 17 的 MediaProvider 早于 boot_completed 启动。这里不要消耗重试，
+    // 保持武装等待 libfuse_jni 映射或 boot 后触发；否则早启动失败会把后续
+    // 自动补装推进长尾死胡同。
+    if crate::platform::android_api_level() >= 37 && !crate::platform::is_boot_completed() {
+        log::info!("fuse fix waiting for Android 17 boot before install");
+        INSTALL_ATTEMPTED.store(false, Ordering::Release);
+        return;
+    }
     if !enabled && !DISABLED_LOGGED.swap(true, Ordering::Relaxed) {
         log::info!(
             "zero-width fuse fix disabled; media fuse compatibility hooks remain installable installed={}",

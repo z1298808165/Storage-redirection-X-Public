@@ -37,6 +37,62 @@ pub(super) use crate::platform::proc_identity::RequestIdentity as RequesterIdent
 const MAX_MAPPING_HOPS: usize = 8;
 
 const READ_ONLY_DENY_EXTRA: &str = "deny_reason=read_only_rule";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AndroidPrivateCategory {
+    Data,
+    Obb,
+}
+
+#[derive(Debug)]
+struct AndroidPrivatePath {
+    category: AndroidPrivateCategory,
+    package: Option<String>,
+}
+
+/// `Android/data|obb` 路径在宿主视图上的原生语义类别。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AndroidPrivateAccess {
+    /// 非私有路径、自有包、同 UID 组或系统直通/代写会话：按常规策略解析。
+    Allowed,
+    /// 裸 `Android/data` / `Android/obb` 目录节点：原生允许 stat 与 access(F_OK|X_OK)，
+    /// 列目录与读/写探测按 EACCES。
+    BareNode,
+    /// 其他应用包目录：原生整体 ENOENT。
+    Foreign,
+}
+
+/// 判断 Unicode 码点是否属于内核 casefold 的默认可忽略集合。
+///
+/// 这份集合与 native FuseFixer 的 `IsDefaultIgnorableCodePoint` 保持一致；只
+/// 用于 Android/data|obb 的前 2~3 段判定，避免零宽字符让宿主策略误判路径。
+fn is_default_ignorable_code_point(ch: char) -> bool {
+    ch == '\u{00AD}'
+        || ch == '\u{034F}'
+        || ch == '\u{061C}'
+        || ('\u{115F}'..='\u{1160}').contains(&ch)
+        || ('\u{17B4}'..='\u{17B5}').contains(&ch)
+        || ('\u{180B}'..='\u{180E}').contains(&ch)
+        || ('\u{200B}'..='\u{200F}').contains(&ch)
+        || ('\u{202A}'..='\u{202E}').contains(&ch)
+        || ('\u{2060}'..='\u{206F}').contains(&ch)
+        || ch == '\u{3164}'
+        || ('\u{FE00}'..='\u{FE0F}').contains(&ch)
+        || ch == '\u{FEFF}'
+        || ch == '\u{FFA0}'
+        || ('\u{FFF0}'..='\u{FFF8}').contains(&ch)
+        || ('\u{1BCA0}'..='\u{1BCA3}').contains(&ch)
+        || ('\u{1D173}'..='\u{1D17A}').contains(&ch)
+        || ('\u{E0000}'..='\u{E0FFF}').contains(&ch)
+}
+
+fn canonical_android_component(component: &str) -> String {
+    let stripped: String = component
+        .chars()
+        .filter(|ch| !is_default_ignorable_code_point(*ch))
+        .collect();
+    stripped.chars().flat_map(char::to_lowercase).collect()
+}
 const DUPLICATE_MONITOR_CREATE_WINDOW_MS: i64 = 1500;
 const MAX_RECENT_MONITOR_CREATES: usize = 256;
 static NAMESPACE_POLICY_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -174,6 +230,10 @@ pub(super) fn package_uid(package: &str) -> Option<i32> {
 pub(super) enum BackendKind {
     Real,
     Redirect,
+    /// 他包 Android 私有目录对当前应用不可见：`resolve_relative` 返回 None
+    /// （lookup 回 ENOENT）。裸 `Android/data|obb` 目录节点不走 Denied，而是保持
+    /// Real 可见性，由 callbacks 在 opendir/access 上按原生语义分级 EACCES。
+    Denied,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1160,6 +1220,7 @@ impl RedirectPolicy {
             return None;
         }
         let mut backend = match decision.kind {
+            BackendKind::Denied => return None,
             BackendKind::Real => match &own_mapping_target {
                 Some(mapped_target) => {
                     self.backend_path_for_storage(mapped_target, BackendKind::Real)?
@@ -1385,7 +1446,22 @@ impl RedirectPolicy {
         let delegate_foreign_private = !is_sandbox
             && is_system_write_delegate_session(&self.package_name)
             && self.is_foreign_private_storage_path(storage_path);
-        let kind = if is_sandbox {
+        // 监视与仅映射会话原本会把 Android/data|obb 私有目录直接落到真实根。
+        // 他包目录按原生语义整体拒绝（ENOENT）；裸 Android/data|obb 节点保持原生
+        // 可见性（stat 成功，列目录与读写探测由 callbacks 回 EACCES），也不会被
+        // sandboxed_paths 吸入沙盒；显式 path_mappings 命中时保持「映射优先」
+        // （场景 15 契约），系统直通与代写会话例外。
+        let android_private = if (self.is_monitor_only || self.is_mapping_mode_only) && !mapping_hit
+        {
+            self.android_private_access(storage_path)
+        } else {
+            AndroidPrivateAccess::Allowed
+        };
+        let kind = if android_private == AndroidPrivateAccess::Foreign {
+            BackendKind::Denied
+        } else if android_private == AndroidPrivateAccess::BareNode {
+            BackendKind::Real
+        } else if is_sandbox {
             BackendKind::Redirect
         } else if self.is_monitor_only
             || mapping_hit
@@ -1487,12 +1563,11 @@ impl RedirectPolicy {
             .all(|root| !is_strict_subpath(root, &parent_full))
     }
 
-    // mapping_mode_only 仍然可能使用覆盖整个共享存储根的 scoped FUSE。
-    // 此时若把所有未命中沙盒规则的路径都直接落到 real_root，会绕过系统
-    // MediaProvider 对其它应用 Android/data|media|obb/<pkg> 的可见性隔离。
-    // 应用自有私有目录由上层的 is_own_private_storage_path 保持真实落点；
-    // 其它应用的私有目录必须继续走 redirect 后端，使其在目录枚举和显式访问
-    // 中都不会暴露真实文件。
+    // monitor-only / mapping_mode_only 的宿主视图必须与系统 MediaProvider 对
+    // Android/data|obb 的可见性隔离一致：他包目录按原生语义整体拒绝（ENOENT）；
+    // 裸 Android/data|obb 节点保持可见（stat 成功），列目录与 R_OK/W_OK 探测
+    // 由 callbacks 按 EACCES 分级；应用自有私有目录与同 UID 组兄弟包名保持
+    // 真实落点；Android/media 属于跨应用共享区，不在此拦截。
     //
     // 例外：系统代写代理（MediaProvider/DownloadProvider/MTP/外部存储 provider）
     // 本来就是平台写其它应用私有目录的受信通道——HyperOS 商店下载即依赖
@@ -1500,15 +1575,73 @@ impl RedirectPolicy {
     // （真机 2026-10-23：该写被判 Redirect 吸进下载提供者沙盒，商店校验侧
     // 读真实路径永远落空，`error=3` 无限重下）。代写会话的外来私有路径按
     // 真实落点解析，保持与原生 MediaProvider FUSE 一致的语义。
-    fn is_foreign_private_storage_path(&self, storage_path: &str) -> bool {
-        let Some(relative) = paths::relative_child_path(storage_path, &self.storage_root) else {
-            return false;
-        };
+    fn classify_android_private_path(&self, storage_path: &str) -> Option<AndroidPrivatePath> {
+        let relative = paths::relative_child_path(storage_path, &self.storage_root)?;
         let mut parts = relative.split('/').filter(|part| !part.is_empty());
-        let Ok(["Android", "data" | "media" | "obb", package_name]) = parts.next_chunk() else {
+        let android = canonical_android_component(parts.next()?);
+        if android != "android" {
+            return None;
+        }
+        let category = match canonical_android_component(parts.next()?).as_str() {
+            "data" => AndroidPrivateCategory::Data,
+            "obb" => AndroidPrivateCategory::Obb,
+            _ => return None,
+        };
+        // 只归一前三段；更深层文件名交给后端 casefold，不因临时文件名里的
+        // ZWJ/Emoji 触发误判。
+        let package = parts.next().map(canonical_android_component);
+        Some(AndroidPrivatePath { category, package })
+    }
+
+    /// 归一化后判定 `Android/data|obb` 私有访问的原生语义类别。
+    ///
+    /// 裸专用目录节点（`Android/data` / `Android/obb` 本身）在原生 MediaProvider FUSE
+    /// 上仍可 stat、`access(F_OK)`/`access(X_OK)` 成功，但列目录与读/写探测返回
+    /// `EACCES`；其他应用的包目录整体返回 `ENOENT`。自有目录与同 UID 组兄弟包名
+    /// 放行。`Android/media` 是同 user 跨应用共享区，不在这里拦截。
+    fn android_private_access(&self, storage_path: &str) -> AndroidPrivateAccess {
+        if self.is_system_fallback || is_system_write_delegate_session(&self.package_name) {
+            return AndroidPrivateAccess::Allowed;
+        }
+        let Some(private) = self.classify_android_private_path(storage_path) else {
+            return AndroidPrivateAccess::Allowed;
+        };
+        let Some(owner) = private.package else {
+            return AndroidPrivateAccess::BareNode;
+        };
+        if paths::eq_ignore_case(owner.as_str(), &self.package_name) {
+            return AndroidPrivateAccess::Allowed;
+        }
+        if paths::is_valid_package_name(owner.as_str())
+            && package_uid(owner.as_str())
+                .is_some_and(|app_id| app_id % 100000 == self.uid % 100000)
+        {
+            return AndroidPrivateAccess::Allowed;
+        }
+        AndroidPrivateAccess::Foreign
+    }
+
+    fn is_foreign_private_storage_path(&self, storage_path: &str) -> bool {
+        let Some(private) = self.classify_android_private_path(storage_path) else {
             return false;
         };
-        !paths::eq_ignore_case(package_name, &self.package_name)
+        // `Android/media` 是跨应用共享区，不应作为外来私有目录劫持进沙盒。
+        if private.category != AndroidPrivateCategory::Data
+            && private.category != AndroidPrivateCategory::Obb
+        {
+            return false;
+        }
+        let Some(owner) = private.package else {
+            return false;
+        };
+        if paths::eq_ignore_case(owner.as_str(), &self.package_name) {
+            return false;
+        }
+        // sharedUserId 组内兄弟包名的路径按 UID 判定是自有目录；代写代理例外
+        // 由调用方处理。
+        !paths::is_valid_package_name(owner.as_str())
+            || !package_uid(owner.as_str())
+                .is_some_and(|app_id| app_id % 100000 == self.uid % 100000)
     }
 
     /// `Android` 与 `Android/media` 子树在原生语义下是**同 user 内跨应用共享**的公共区。
@@ -1527,21 +1660,24 @@ impl RedirectPolicy {
     /// ① 功能面：依赖读取其它应用 `Android/media` 的组件（插件/共享素材）看不到内容；
     /// ② 隐蔽面：应用一行 `readdir` 就能发现"这台设备只装了我一个包"。
     fn is_shared_media_subtree_path(&self, storage_path: &str) -> bool {
-        let Some(relative) = paths::relative_child_path(storage_path, &self.storage_root) else {
+        // `Android` 与 `Android/media` 按同一套零宽/大小写归一口径判定，避免
+        // `Android\u{200B}` 或非 ASCII 大小写绕过共享 media 语义。
+        let relative = paths::relative_child_path(storage_path, &self.storage_root);
+        let Some(relative) = relative else {
             return false;
         };
         let mut parts = relative.split('/').filter(|part| !part.is_empty());
         let Some(android) = parts.next() else {
             return false;
         };
-        if !paths::eq_ignore_case(android, "Android") {
+        if canonical_android_component(android) != "android" {
             return false;
         }
         match parts.next() {
             // `Android` 这一层本身是普通目录（原型 1023:1023 02771，列举 data/media/obb）。
             // 留在沙盒里会让它显示成沙盒属性（真机实测 10284:1078 02770）。
             None => true,
-            Some(category) => paths::eq_ignore_case(category, "media"),
+            Some(category) => canonical_android_component(category) == "media",
         }
     }
 
@@ -1581,7 +1717,7 @@ impl RedirectPolicy {
     /// 同口径。保留 `<user>/` 会拼出 `/data/media/<user>/<user>/...`——readdir 枚举恒空、
     /// lookup 报「不是目录」（CI Test-flow 场景 4 共享宿主布局下映射目标直列失败的根因）。
     /// obb/其它用户段不会到这里：它们在 resolve_relative 与 readdir 都走直通分支。
-    fn normalized_full_storage_rel(&self, rel: &str) -> String {
+    pub(super) fn normalized_full_storage_rel(&self, rel: &str) -> String {
         let rel = rel.trim_matches('/');
         let rel = if self.view_lifted {
             self.lifted_view_rel(rel).unwrap_or(rel)
@@ -1819,6 +1955,7 @@ impl RedirectPolicy {
         Some(match kind {
             BackendKind::Real => self.real_backend_for_storage_rel(rel),
             BackendKind::Redirect => self.redirect_backend_for_storage_rel(rel),
+            BackendKind::Denied => unreachable!("denied paths are rejected before backend"),
         })
     }
 
@@ -1838,6 +1975,30 @@ impl RedirectPolicy {
             self.storage_root.clone()
         } else {
             paths::join(&self.storage_root, rel)
+        }
+    }
+
+    /// 返回宿主视图对 Android/data|obb 私有路径的原生 errno 类别。
+    ///
+    /// 仅用于 monitor-only / mapping-mode-only 这类此前会直通真实根的会话；
+    /// - `Some(true)`：裸专用目录节点（列目录与读/写探测 EACCES）
+    /// - `Some(false)`：他包目录（整体 ENOENT）
+    /// - `None`：非私有、自有包、同 UID 组、显式映射命中或其它会话模式
+    pub(super) fn android_private_denial_kind(&self, rel: &str) -> Option<bool> {
+        // 与 backend_decision 的拦截门控保持一致：只有 monitor-only / mapping_mode_only
+        // 会话原本会把私有目录直通真实根；显式 path_mappings 命中时保持映射优先，
+        // 其余模式继续走各自的重定向/沙盒解析，避免 opendir/access 与 lookup 判定分叉。
+        if !(self.is_monitor_only || self.is_mapping_mode_only) {
+            return None;
+        }
+        let storage_path = self.storage_path_for_rel(rel);
+        if self.resolve_mapping(&storage_path).is_some() {
+            return None;
+        }
+        match self.android_private_access(&storage_path) {
+            AndroidPrivateAccess::BareNode => Some(true),
+            AndroidPrivateAccess::Foreign => Some(false),
+            AndroidPrivateAccess::Allowed => None,
         }
     }
 

@@ -69,6 +69,28 @@ ls() {
                     )
                     self.assertEqual(absent, result.returncode == 0, result.stderr)
 
+    def test_scan_tolerates_directory_vanishing_before_find(self):
+        checker = (ROOT / ".github/tests/check-public-fixtures.sh").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=ROOT / "temp" if (ROOT / "temp").exists() else ROOT) as directory:
+            target = Path(directory) / "Download/SrtVanish"
+            target.mkdir(parents=True)
+            mocks = f'''find() {{
+  if [ "$1" = "{target.as_posix()}" ]; then
+    rmdir "{target.as_posix()}" 2>/dev/null || true
+    echo "find: $1: No such file or directory" >&2
+    return 1
+  fi
+  return 0
+}}
+'''
+            result = subprocess.run(
+                [BASH, "-c", mocks + checker, "_", "scan", target.as_posix()],
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+
     @unittest.skipUnless(os.name == "posix" and shutil.which("pwsh"), "需要 POSIX 文件系统和 PowerShell")
     def test_preexisting_directories_survive_cleanup_and_permission_changes(self):
         scripts = ROOT / ".github/tests"

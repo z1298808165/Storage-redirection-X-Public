@@ -122,6 +122,13 @@ pub(super) fn should_defer_media_boot_extras_for_state(
         && !is_boot_completed
 }
 
+/// Android 17 的 MediaProvider 是惰性启动：specialize 早于开机完成，且 heal
+/// 在 API 37+ 不重启 Provider。此时不能清掉 fuse fix 武装标志，否则早启动
+/// 死胡同；`fuse_fix.rs` 在 boot 完成前不消耗重试，等待 libfuse_jni/dlopen。
+pub(super) fn should_keep_fuse_fix_armed_before_boot() -> bool {
+    crate::platform::android_api_level() >= 37
+}
+
 pub(super) fn should_install_java_hook_for_writer(context: &SystemWriterContext) -> bool {
     if super::mp_hooks_disabled() {
         return false;

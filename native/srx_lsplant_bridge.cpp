@@ -244,7 +244,11 @@ bool ShouldAllowOwnAndroidPrivatePathAccess(const std::string &path,
                                                                uid);
 }
 
-bool IsAndroidPrivatePath(const std::string &path) {
+bool IsAndroidPrivatePath(std::string path) {
+  std::string normalized = path;
+  while (!normalized.empty() && normalized.back() == '/')
+    normalized.pop_back();
+  path = std::move(normalized);
   static constexpr char kPrefix[] = "/storage/";
   const size_t prefix_length = sizeof(kPrefix) - 1;
   if (path.size() <= prefix_length ||
@@ -706,14 +710,11 @@ extern "C" void srx_fuse_fix_set_enabled(bool enabled) {
 
 extern "C" bool srx_fuse_fix_is_installed() {
   std::lock_guard lock(g_hook_mutex);
-  return g_fuse_fix_is_app_accessible_stub != nullptr ||
-         g_fuse_fix_is_package_owned_stub != nullptr ||
-         g_fuse_fix_is_bpf_backing_stub != nullptr ||
-         g_fuse_fix_should_open_with_fuse_stub != nullptr ||
-         g_fuse_fix_reply_open_stub != nullptr ||
-         g_fuse_fix_reply_create_stub != nullptr ||
-         g_fuse_fix_passthrough_enable_stub != nullptr ||
-         g_fuse_fix_passthrough_open_stub != nullptr;
+  // installed 只代表零宽修复的核心判据；reply/passthrough 兼容 hook 不应
+  // 掩盖核心路径 hook 失败，否则会永久屏蔽重试。
+  return g_fuse_fix_is_app_accessible_stub != nullptr &&
+         g_fuse_fix_is_package_owned_stub != nullptr &&
+         g_fuse_fix_is_bpf_backing_stub != nullptr;
 }
 
 extern "C" bool srx_fuse_fix_equals_ignore_case(std::string_view lhs,

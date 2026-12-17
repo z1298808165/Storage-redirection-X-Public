@@ -14,7 +14,7 @@ use route::RouteConfigSnapshot;
 use writer_state::{
     SystemWriterContext, mark_media_hook_deferred, record_media_hook_install_state,
     resolve_system_writer_context, should_defer_media_boot_extras,
-    should_install_java_hook_for_writer,
+    should_install_java_hook_for_writer, should_keep_fuse_fix_armed_before_boot,
 };
 
 use crate::config::{SettingsHub, watcher};
@@ -834,9 +834,15 @@ impl RuntimeFlow {
         }
 
         self.is_system_writer_boot_lite = self.is_system_writer_hook_redirect;
-        if self.should_install_fuse_fix {
-            self.should_install_fuse_fix = false;
-            self.should_keep_module_loaded = false;
+        // Android 17 不能靠 heal 重启 Provider，必须保持 fuse fix 武装并在
+        // boot 完成后由 libfuse_jni/dlopen 触发安装；旧版本沿用推迟清零。
+        if !should_keep_fuse_fix_armed_before_boot() {
+            if self.should_install_fuse_fix {
+                self.should_install_fuse_fix = false;
+                self.should_keep_module_loaded = false;
+            }
+        } else {
+            self.should_keep_module_loaded = true;
         }
         mark_media_hook_deferred();
         log::warn!(

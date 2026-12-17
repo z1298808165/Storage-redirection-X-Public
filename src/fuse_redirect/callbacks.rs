@@ -41,6 +41,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Instant, SystemTime};
 
+fn dir_candidate_cache_key(policy: &super::policy::RedirectPolicy, rel: &str) -> String {
+    format!("{:016x}|{}|{}", policy.fingerprint, policy.uid, rel)
+}
+
 /// sqlite `-shm` 边车的最小合法尺寸（一个 wal-index 区域）。
 ///
 /// 与 MediaProvider 侧 hook 的 `SQLITE_SHM_MIN_SIZE`（`hook/media_fuse.rs`）保持同一
@@ -556,6 +560,22 @@ impl Filesystem for FuseRedirectFs {
             reply.opened(FileHandle(fh), FopenFlags::FOPEN_CACHE_DIR);
             return;
         }
+        if let Some(bare_private) = policy.android_private_denial_kind(&rel) {
+            let errno = if bare_private {
+                Errno::EACCES
+            } else {
+                Errno::ENOENT
+            };
+            log::debug!(
+                "fuse android private opendir denied pkg={} uid={} rel={:?} errno={}",
+                policy.package_name,
+                req.uid(),
+                rel,
+                errno.code()
+            );
+            reply.error(errno);
+            return;
+        }
         let mut scan_ns = 0u64;
         let mut retries = 0u64;
         let (fh, entry_count) = loop {
@@ -570,13 +590,16 @@ impl Filesystem for FuseRedirectFs {
             let cache_lock_started = track_dir_perf.then(Instant::now);
             let cached = {
                 let state = self.state.read().unwrap_or_else(|err| err.into_inner());
-                state.dir_candidate_cache.get(&rel).map(|cached| {
-                    (
-                        cached.created_at,
-                        cached.candidates.clone(),
-                        cached.sources.clone(),
-                    )
-                })
+                state
+                    .dir_candidate_cache
+                    .get(&dir_candidate_cache_key(&policy, &rel))
+                    .map(|cached| {
+                        (
+                            cached.created_at,
+                            cached.candidates.clone(),
+                            cached.sources.clone(),
+                        )
+                    })
             };
             lock_wait_ns = lock_wait_ns.saturating_add(elapsed_ns(cache_lock_started));
             let (cached_candidates, cache_miss_reason) = match cached {
@@ -646,7 +669,10 @@ impl Filesystem for FuseRedirectFs {
             if !from_cache {
                 let estimated_bytes =
                     estimate_cached_dir_candidates_bytes(&rel, &candidates, &sources);
-                if let Some(previous) = state.dir_candidate_cache.remove(&rel) {
+                if let Some(previous) = state
+                    .dir_candidate_cache
+                    .remove(&dir_candidate_cache_key(&policy, &rel))
+                {
                     state.dir_candidate_cache_bytes = state
                         .dir_candidate_cache_bytes
                         .saturating_sub(previous.estimated_bytes);
@@ -687,7 +713,7 @@ impl Filesystem for FuseRedirectFs {
                         .dir_candidate_cache_bytes
                         .saturating_add(estimated_bytes);
                     state.dir_candidate_cache.insert(
-                        rel,
+                        dir_candidate_cache_key(&policy, &rel),
                         CachedDirCandidates {
                             created_at: Instant::now(),
                             estimated_bytes,
@@ -2131,6 +2157,30 @@ impl Filesystem for FuseRedirectFs {
         {
             policy = owner_policy;
         }
+        // Android/data|obb 私有目录在 monitor-only/mapping-only 宿主视图上必须
+        // 保持原生可见性：裸目录节点可 stat、access(F_OK|X_OK) 放行，列目录与
+        // R_OK/W_OK 探测回 EACCES；他包目录整体回 ENOENT。
+        if let Some(rel) = self.path_for_ino(ino)
+            && let Some(bare_private) = policy.android_private_denial_kind(&rel)
+            && (!bare_private
+                || mask.contains(AccessFlags::R_OK)
+                || mask.contains(AccessFlags::W_OK))
+        {
+            let errno = if bare_private {
+                Errno::EACCES
+            } else {
+                Errno::ENOENT
+            };
+            log::debug!(
+                "fuse android private access denied pkg={} uid={} rel={:?} errno={}",
+                policy.package_name,
+                req.uid(),
+                rel,
+                errno.code()
+            );
+            reply.error(errno);
+            return;
+        }
         // W_OK 探测与真正的写入同一口径：按 Write 解析，让 Real 直写门控参与判定。
         let operation = if mask.contains(AccessFlags::W_OK) {
             OperationKind::Write
@@ -2409,7 +2459,7 @@ fn append_backend_dir_entries(
             // 可能相等，因此这条放宽不会让重定向侧条目被误判为真实侧后端。
             paths_eq(&item.path(), &child_backend.path)
                 || policy.is_real_backend_path_for_storage_rel(
-                    &policy.full_storage_rel(&child_rel),
+                    &policy.normalized_full_storage_rel(&child_rel),
                     &item.path(),
                 )
         };

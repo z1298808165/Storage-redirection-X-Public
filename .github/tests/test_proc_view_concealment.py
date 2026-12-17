@@ -585,9 +585,9 @@ class AndroidMediaVisibilityTest(unittest.TestCase):
                 "fn has_real_child_rule("
             )
         ]
-        self.assertIn('paths::eq_ignore_case(category, "media")', body)
-        self.assertNotIn('"data"', body)
-        self.assertNotIn('"obb"', body)
+        self.assertIn('canonical_android_component(category) == "media"', body)
+        self.assertNotIn("=> AndroidPrivateCategory::Data", body)
+        self.assertNotIn("=> AndroidPrivateCategory::Obb", body)
 
 
 class AttributePresentationTest(unittest.TestCase):
