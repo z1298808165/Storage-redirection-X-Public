@@ -23,7 +23,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -34,7 +33,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.shadow.Shadow
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -42,24 +40,30 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.github.suqi8.coui.kmp.basic.DropdownImpl
-import io.github.suqi8.coui.kmp.basic.DropdownItem
-import io.github.suqi8.coui.kmp.basic.ListPopupColumn
-import io.github.suqi8.coui.kmp.basic.PopupPositionProvider
-import io.github.suqi8.coui.kmp.overlay.OverlayListPopup
+import com.itos.coui.dialog.CouiDialogAction
+import com.itos.coui.dialog.CouiSingleChoiceItem
+import com.itos.coui.dialog.SingleChoiceDialog as CouiSingleChoiceDialog
+import com.itos.coui.menu.CouiMenuAnchor
+import com.itos.coui.menu.CouiMenuItem
+import com.itos.coui.menu.Menu as CouiMenu
+import com.itos.coui.menu.rememberCouiWindowBackdrop
 import org.srx.manager.CenteredDialog
+import org.srx.manager.SrxDialogButton
 import org.srx.manager.data.ConfigTemplate
 import org.srx.manager.glassSurfaceColor
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.coui.CouiSettingRow
+import org.srx.manager.ui.coui.LocalCouiBlurEnabled
+import org.srx.manager.ui.coui.SrxCouiDialog
+import org.srx.manager.ui.theme.SrxIcon
 import org.srx.manager.ui.theme.SrxShapes
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
 import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.basic.DropdownImpl as MiuixDropdownImpl
-import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.ListPopupColumn as MiuixListPopupColumn
 import top.yukonga.miuix.kmp.basic.PopupPositionProvider as MiuixPopupPositionProvider
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.overlay.OverlayListPopup as MiuixOverlayListPopup
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -72,9 +76,42 @@ internal fun TemplatePickerDialog(
     onDismiss: () -> Unit,
     onPick: (ConfigTemplate) -> Unit,
 ) {
-  // 统一接入 CenteredDialog：与 COUI 一致地''贴底对齐但离开底边''。
-  // OverlayBottomSheet 是 edge-to-edge 贴死屏底，官方参数无法留白。
-  CenteredDialog(show = show, title = title, onDismiss = onDismiss) {
+  if (isSrxThemeCoui()) {
+    if (templates.isEmpty()) {
+      SrxCouiDialog(
+          show = show,
+          title = title,
+          summary = emptyText,
+          onDismissRequest = onDismiss,
+      )
+    } else {
+      val windowBackdrop = if (LocalCouiBlurEnabled.current) rememberCouiWindowBackdrop() else null
+      CouiSingleChoiceDialog(
+          visible = show,
+          title = title,
+          items =
+              templates.map { template ->
+                CouiSingleChoiceItem(value = template.id, text = template.name)
+              },
+          selectedValue = null,
+          onItemSelected = { id ->
+            templates.firstOrNull { it.id == id }?.let(onPick)
+            onDismiss()
+          },
+          onDismissRequest = onDismiss,
+          placement = com.itos.coui.dialog.CouiDialogPlacement.Bottom,
+          backdrop = windowBackdrop,
+      )
+    }
+    return
+  }
+  // Miuix：统一接入 CenteredDialog，贴底对齐但离开底边；OverlayBottomSheet 是 edge-to-edge 贴死屏底。
+  CenteredDialog(
+      show = show,
+      title = title,
+      onDismiss = onDismiss,
+      actions = listOf(SrxDialogButton("关闭", onDismiss)),
+  ) {
     if (templates.isEmpty()) {
       Text(
           emptyText,
@@ -109,9 +146,40 @@ internal fun AutoTemplatePickerDialog(
       remember(templates, currentTemplateId) {
         currentTemplateId.isNotBlank() && templates.any { it.id == currentTemplateId }
       }
+  if (isSrxThemeCoui()) {
+    val windowBackdrop = if (LocalCouiBlurEnabled.current) rememberCouiWindowBackdrop() else null
+    val options = buildList {
+      add(CouiSingleChoiceItem(value = "", text = "仅开启重定向"))
+      templates.forEach { template ->
+        add(CouiSingleChoiceItem(value = template.id, text = template.name))
+      }
+    }
+    CouiSingleChoiceDialog(
+        visible = show,
+        title = "新应用默认配置",
+        message = "选择一个模板后，新安装应用会自动使用该模板生成配置。",
+        items = options,
+        selectedValue =
+            if (currentTemplateExists && currentTemplateId.isNotBlank()) currentTemplateId else "",
+        onItemSelected = { id ->
+          onDismiss()
+          onPick(id)
+        },
+        onDismissRequest = onDismiss,
+        actionRows = listOf(listOf(CouiDialogAction("取消", onDismiss))),
+        placement = com.itos.coui.dialog.CouiDialogPlacement.Bottom,
+        backdrop = windowBackdrop,
+    )
+    return
+  }
   val listMaxHeight =
       (LocalConfiguration.current.screenHeightDp.dp * 0.48f).coerceIn(220.dp, 340.dp)
-  CenteredDialog(show = show, title = "新应用默认配置", onDismiss = onDismiss) {
+  CenteredDialog(
+      show = show,
+      title = "新应用默认配置",
+      onDismiss = onDismiss,
+      actions = listOf(SrxDialogButton("关闭", onDismiss)),
+  ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
       Text(
           text = "选择一个模板后，新安装应用会自动使用该模板生成配置。",
@@ -170,7 +238,7 @@ internal fun AutoRedirectTemplateStatusRow(
     ) {
       // 二级行用同一套圆角底座，但小一号（22dp/7dp）并整体右缩进，
       // 既与一级行同一语言，又能一眼看出层级；之前的 34dp 圆形既不一致又偏大。
-      SettingsRowIcon(SrxIcons.Widget, size = 22.dp, radius = 7.dp)
+      SettingsRowIcon(SrxIcon.Widget, size = 22.dp, radius = 7.dp)
       Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(
             "自动配置模板",
@@ -210,21 +278,12 @@ internal fun SettingSelectRow(
     leading: @Composable (() -> Unit)? = null,
 ) {
   if (isSrxThemeCoui()) {
-    // 文档规则 4：行本身交给官方 ArrowPreference；值文本走 endActions。
-    io.github.suqi8.coui.kmp.preference.ArrowPreference(
+    CouiSettingRow(
         title = title,
         summary = summary,
-        startAction = leading,
-        endActions = {
-          Text(
-              text = value,
-              color = org.srx.manager.ui.theme.LocalSrxColorScheme.current.onSurfaceVariantSummary,
-              // 行尾值与行标题同源（14sp 常规），不再单独加粗/缩小。
-              style = org.srx.manager.ui.coui.SrxCouiType.rowValue(),
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-          )
-        },
+        leading = leading,
+        value = value,
+        showChevron = true,
         onClick = onClick,
     )
     return
@@ -270,7 +329,7 @@ internal fun SettingSelectRow(
  * 与 [SettingSelectRow] 同外观的二级菜单行。
  * - Miuix：整行直接用官方 `GlassDropdownPreference` —— 行的排版、值文本、箭头、`popupViewGlass` 弹层材质、 4dp→24dp
  *   圆角形变与弧形位移、进出场与宿主生命周期全部由库负责，和「底栏样式」那一行完全同源。
- * - COUI：官方 `ArrowPreference` 行 + COUI 自己的 `OverlayListPopup`。
+ * - COUI：统一设置行 + 官方 `Menu`（由触点锚点定位于下方或上翻）。
  */
 @Composable
 internal fun <T> SettingMenuRow(
@@ -306,7 +365,7 @@ internal fun <T> SettingMenuRow(
     return
   }
 
-  // COUI：走统一下拉行（官方 BasicComponent 行 + 官方 OverlayListPopup + 触摸点锚定），
+  // COUI：走统一设置行 + 官方 Menu + 触点锚定，
   // 与主题页的顶栏/底栏样式行同一个实现，弹层跟随手指位置。
   org.srx.manager.SrxDropdownRow(
       title = title,
@@ -335,32 +394,6 @@ private fun <T> optionsWithCurrent(
   return (options + (selected to currentLabel)) to options.size
 }
 
-/** COUI 下拉位置：以行的窗口坐标为锚，交给库的 DropdownPositionProvider。 */
-private class CouiMenuAnchor(
-    private val boundsState:
-        androidx.compose.runtime.MutableState<androidx.compose.ui.unit.IntRect?>,
-) : PopupPositionProvider {
-  override fun calculatePosition(
-      anchorBounds: androidx.compose.ui.unit.IntRect,
-      windowBounds: androidx.compose.ui.unit.IntRect,
-      layoutDirection: androidx.compose.ui.unit.LayoutDirection,
-      popupContentSize: androidx.compose.ui.unit.IntSize,
-      popupMargin: androidx.compose.ui.unit.IntRect,
-      alignment: PopupPositionProvider.Align,
-  ): IntOffset =
-      io.github.suqi8.coui.kmp.basic.ListPopupDefaults.DropdownPositionProvider.calculatePosition(
-          boundsState.value ?: anchorBounds,
-          windowBounds,
-          layoutDirection,
-          popupContentSize,
-          popupMargin,
-          alignment,
-      )
-
-  override fun getMargins(): androidx.compose.foundation.layout.PaddingValues =
-      io.github.suqi8.coui.kmp.basic.ListPopupDefaults.DropdownPositionProvider.getMargins()
-}
-
 @Composable
 private fun TemplatePickRow(
     template: ConfigTemplate,
@@ -374,7 +407,7 @@ private fun TemplatePickRow(
       onClick = onClick,
       leading = {
         SelectableDialogIcon(
-            icon = SrxIcons.File,
+            icon = SrxIcon.File,
             selected = selected,
             shape = RoundedCornerShape(SrxShapes.inner),
         )
@@ -391,7 +424,7 @@ private fun AutoTemplateDefaultRow(selected: Boolean, onClick: () -> Unit) {
       onClick = onClick,
       leading = {
         SelectableDialogIcon(
-            icon = SrxIcons.Ok,
+            icon = SrxIcon.Ok,
             selected = selected,
             shape = CircleShape,
         )
@@ -506,7 +539,7 @@ private fun SelectableDialogRow(
 
 @Composable
 private fun SelectableDialogIcon(
-    icon: ImageVector,
+    icon: SrxIcon,
     selected: Boolean,
     shape: Shape,
     tint: Color = MiuixTheme.colorScheme.primary,
@@ -537,7 +570,12 @@ private fun SelectableDialogIcon(
               ),
       contentAlignment = Alignment.Center,
   ) {
-    Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+    SrxThemeIcon(
+        icon = icon,
+        contentDescription = null,
+        tint = tint,
+        modifier = Modifier.size(18.dp),
+    )
   }
 }
 
@@ -563,8 +601,8 @@ private fun SelectionCheckMark(selected: Boolean) {
                   .background(MiuixTheme.colorScheme.primary, CircleShape),
           contentAlignment = Alignment.Center,
       ) {
-        Icon(
-            SrxIcons.Ok,
+        SrxThemeIcon(
+            icon = SrxIcon.Ok,
             contentDescription = null,
             tint = Color.White,
             modifier = Modifier.size(14.dp),
@@ -583,37 +621,25 @@ internal fun <T> SrxAnchoredOptionMenu(
     selected: T,
     onSelect: (T) -> Unit,
     bounds: androidx.compose.ui.unit.IntRect?,
+    couiAnchor: CouiMenuAnchor? = null,
 ) {
   val coui = isSrxThemeCoui()
-  val boundsState = remember(bounds) { mutableStateOf(bounds) }
   if (coui) {
-    // COUI：交还给它自己的 Popup，动画与材质由库保证。
-    OverlayListPopup(
-        show = expanded,
+    // COUI：由官方 Menu 负责 POPUP、材质与进退场；调用方只需把触点锚点挂在触发器上。
+    CouiMenu(
+        expanded = expanded,
         onDismissRequest = onDismiss,
-        popupPositionProvider = CouiMenuAnchor(boundsState),
-    ) {
-      ListPopupColumn {
-        options.forEach { (option, label) ->
-          DropdownImpl(
-              item =
-                  DropdownItem(
-                      text = label,
-                      selected = option == selected,
-                      enabled = true,
-                  ),
-              optionSize = options.size,
-              index = options.indexOfFirst { it.first == option },
-              isSelected = option == selected,
-              reserveIconSlot = false,
-              onSelectedIndexChange = {
-                onDismiss()
-                if (option != selected) onSelect(option)
-              },
-          )
-        }
-      }
-    }
+        items =
+            options.map { (option, label) ->
+              CouiMenuItem(value = option, text = label, selected = option == selected)
+            },
+        onItemClick = { item ->
+          onDismiss()
+          if (item.value != selected) onSelect(item.value)
+        },
+        showSelectionCheckmark = true,
+        anchor = couiAnchor,
+    )
     return
   }
 

@@ -344,8 +344,16 @@ val hasReleaseSigning = hasReleaseSigningValues && releaseStoreFile?.isFile == t
 
 android {
   namespace = "org.srx.manager"
-  sourceSets.getByName("main").resources.srcDir(rootProject.file("assets/zygisk_module/restore"))
-  sourceSets.getByName("androidTest").java.srcDir(rootProject.file("java_src"))
+  sourceSets
+      .getByName("main")
+      .resources
+      .directories
+      .add(rootProject.file("assets/zygisk_module/restore").absolutePath)
+  sourceSets
+      .getByName("androidTest")
+      .java
+      .directories
+      .add(rootProject.file("java_src").absolutePath)
 
   compileSdk {
     version =
@@ -437,7 +445,6 @@ dependencies {
 
   implementation(platform(libs.androidx.compose.bom))
   implementation(libs.androidx.compose.ui)
-  implementation(libs.androidx.compose.ui.tooling.preview)
 
   implementation(libs.miuix.ui)
   implementation(libs.miuix.icons.symbol)
@@ -445,11 +452,8 @@ dependencies {
   implementation(libs.miuix.blur)
   implementation(libs.miuix.glass)
   implementation(libs.miuix.material)
-  implementation(libs.coui.ui)
+  implementation(libs.coui)
   implementation(libs.coui.icons)
-  implementation(libs.coui.blur)
-  implementation(libs.coui.nav)
-  implementation(libs.coui.preference)
   implementation(libs.kyant.backdrop)
   implementation(libs.markwon.core)
   implementation(libs.appiconloader)
@@ -461,25 +465,22 @@ dependencies {
   androidTestImplementation("androidx.test:core:1.7.0")
 
   testImplementation(libs.junit)
-
-  debugImplementation(libs.androidx.compose.ui.test.manifest)
-  debugImplementation(libs.androidx.compose.ui.tooling)
 }
 
 val safeDebugUnitTestDir = gradle.gradleUserHomeDir.resolve("srx-core/testDebugUnitTest")
 val safeDebugUnitTestClasses = safeDebugUnitTestDir.resolve("test-classes")
 val safeDebugUnitTestRuntime = safeDebugUnitTestDir.resolve("runtime")
-val safeDebugUnitTestJavaRes = safeDebugUnitTestDir.resolve("java-res")
+val safeDebugUnitTestJavaRes = safeDebugUnitTestDir.resolve("java-res.jar")
 
-val syncDebugUnitTestClasspathForArgfile by
-    tasks.registering(Sync::class) {
+val syncDebugUnitTestClasspathForArgfile =
+    tasks.register<Sync>("syncDebugUnitTestClasspathForArgfile") {
       duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 
       dependsOn(
           "compileDebugUnitTestKotlin",
           "compileDebugUnitTestJavaWithJavac",
           "bundleDebugClassesToRuntimeJar",
-          "processDebugJavaRes",
+          "mergeDebugJavaResource",
           "processDebugResources",
       )
 
@@ -510,13 +511,17 @@ val syncDebugUnitTestClasspathForArgfile by
             )
         )
       }
-      into("java-res") {
-        from(layout.buildDirectory.dir("intermediates/java_res/debug/processDebugJavaRes/out"))
+      from(
+          layout.buildDirectory.file(
+              "intermediates/merged_java_res/debug/mergeDebugJavaResource/base.jar"
+          )
+      ) {
+        rename { "java-res.jar" }
       }
     }
 
-val testDebugUnitTestSafeClasspath by
-    tasks.registering(Test::class) {
+val testDebugUnitTestSafeClasspath =
+    tasks.register<Test>("testDebugUnitTestSafeClasspath") {
       description =
           "Runs manager unit tests from an ASCII classpath for Java argfile compatibility."
       dependsOn(syncDebugUnitTestClasspathForArgfile)

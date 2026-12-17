@@ -29,18 +29,19 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.srx.manager.CenteredDialog
-import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
+import org.srx.manager.SrxDialogButton
+import org.srx.manager.SrxDialogButtonRole
 import org.srx.manager.SrxTextField
 import org.srx.manager.data.FileMonitorFilters
 import org.srx.manager.data.SrxConfigNormalizer
 import org.srx.manager.glassSurfaceColor
 import org.srx.manager.srxSuccessColor
 import org.srx.manager.ui.component.ShatterRow
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.theme.SrxIcon
 import org.srx.manager.ui.theme.SrxShapes
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.Text
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // 文件监视过滤规则的编辑入口。
@@ -104,27 +105,24 @@ internal fun FileMonitorFilterDialog(
   val shatteringKey = shatteringRemoval?.value
   CenteredDialog(
       show = show,
+      title = "文件监视过滤",
       onDismiss = onDismiss,
+      actions =
+          if (autoSave) {
+            listOf(SrxDialogButton("关闭", onDismiss))
+          } else {
+            listOf(
+                SrxDialogButton("取消", onDismiss),
+                SrxDialogButton("保存", { saveDraft(silent = false) }, SrxDialogButtonRole.Primary),
+            )
+          },
   ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-      Text(
-          "文件监视过滤",
-          modifier = Modifier.weight(1f),
-          fontWeight = FontWeight.Black,
-          fontSize = 17.sp,
-          lineHeight = 21.sp,
-      )
-      Text(
-          "${paths.size + operations.size + intents.size} 条规则",
-          color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-          fontSize = 11.sp,
-          fontWeight = FontWeight.Bold,
-      )
-    }
+    Text(
+        text = (paths.size + operations.size + intents.size).toString() + " 条规则",
+        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+    )
     MonitorFilterTabs(
         selected = selectedType,
         counts =
@@ -212,17 +210,6 @@ internal fun FileMonitorFilterDialog(
               },
           )
     }
-    if (!autoSave) {
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        GlassTextButton("取消", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton(
-            "保存",
-            { saveDraft(silent = false) },
-            modifier = Modifier.weight(1f),
-            primary = true,
-        )
-      }
-    }
   }
   pendingRemoval?.let { removal ->
     CenteredDialog(
@@ -230,21 +217,20 @@ internal fun FileMonitorFilterDialog(
         summary = "确认删除过滤规则“${removal.displayValue}”？",
         show = show,
         onDismiss = { pendingRemoval = null },
-    ) {
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        GlassTextButton("取消", { pendingRemoval = null }, modifier = Modifier.weight(1f))
-        GlassTextButton(
-            "删除",
-            {
-              // 交给 ShatterRow 播完动画再改数据：直接删会让行在动画开始前就消失。
-              shatteringRemoval = removal
-              pendingRemoval = null
-            },
-            modifier = Modifier.weight(1f),
-            danger = true,
-        )
-      }
-    }
+        actions =
+            listOf(
+                SrxDialogButton("取消", { pendingRemoval = null }),
+                SrxDialogButton(
+                    "删除",
+                    {
+                      // 交给 ShatterRow 播完动画再改数据：直接删会让行在动画开始前就消失。
+                      shatteringRemoval = removal
+                      pendingRemoval = null
+                    },
+                    SrxDialogButtonRole.Danger,
+                ),
+            ),
+    )
   }
 }
 
@@ -367,7 +353,7 @@ private fun MonitorFilterEditor(
           singleLine = true,
       )
       RoundIconAction(
-          icon = SrxIcons.Add,
+          icon = SrxIcon.Add,
           contentDescription = "添加规则",
           onClick = onAdd,
           size = 36.dp,
@@ -433,7 +419,7 @@ private fun MonitorFilterChipRow(value: String, onRemove: (String) -> Unit) {
         overflow = TextOverflow.Ellipsis,
     )
     RoundIconAction(
-        SrxIcons.Delete,
+        SrxIcon.Delete,
         "删除规则",
         { onRemove(value) },
         danger = true,
@@ -495,8 +481,8 @@ private fun MonitorIntentEditor(
                 fontSize = 11.sp,
             )
           }
-          Icon(
-              imageVector = if (active) SrxIcons.Ok else SrxIcons.Add,
+          SrxThemeIcon(
+              icon = if (active) SrxIcon.Ok else SrxIcon.Add,
               contentDescription = if (active) "已添加" else "添加",
               tint = MiuixTheme.colorScheme.primary,
               modifier = Modifier.size(18.dp),

@@ -60,7 +60,6 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -78,7 +77,6 @@ import androidx.navigationevent.compose.rememberNavigationEventState
 import com.kyant.backdrop.backdrops.layerBackdrop as kyantLayerBackdrop
 import com.kyant.backdrop.backdrops.rememberCombinedBackdrop as rememberKyantCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop as rememberKyantLayerBackdrop
-import io.github.suqi8.coui.kmp.basic.InfiniteProgressIndicator as CouiInfiniteProgressIndicator
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -93,6 +91,9 @@ import org.srx.manager.data.UiThemeStyle
 import org.srx.manager.ui.AppUiState
 import org.srx.manager.ui.SrxViewModel
 import org.srx.manager.ui.coui.CouiAppBatchActionBar
+import org.srx.manager.ui.coui.CouiBusyOverlay
+import org.srx.manager.ui.coui.CouiLoadingIndicator
+import org.srx.manager.ui.coui.CouiToastPill
 import org.srx.manager.ui.coui.SrxRootScaffold
 import org.srx.manager.ui.liquid.liveGlassBackgroundLayer
 import org.srx.manager.ui.liquid.liveGlassContentLayer
@@ -108,7 +109,7 @@ import org.srx.manager.ui.screen.SrxOnboarding
 import org.srx.manager.ui.screen.ThemeSettingsScreen
 import org.srx.manager.ui.screen.UpdateFoundDialog
 import org.srx.manager.ui.screen.UpdateScreen
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.theme.SrxIcon
 import org.srx.manager.ui.theme.SrxTheme
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.blur.layerBackdrop
@@ -414,11 +415,11 @@ private fun UiThemeMode.isDark(systemDark: Boolean): Boolean =
       UiThemeMode.System -> systemDark
     }
 
-internal enum class Page(val label: String, val icon: ImageVector) {
-  Dashboard("概览", SrxIcons.Grid),
-  Apps("应用", SrxIcons.List),
-  Logs("监视", SrxIcons.Notes),
-  Settings("设置", SrxIcons.Settings),
+internal enum class Page(val label: String, val icon: SrxIcon) {
+  Dashboard("概览", SrxIcon.Grid),
+  Apps("应用", SrxIcon.List),
+  Logs("监视", SrxIcon.Notes),
+  Settings("设置", SrxIcon.Settings),
 }
 
 // miuix-nav 的回栈依赖 kotlinx.serialization 做状态恢复，路由必须可序列化。
@@ -659,13 +660,18 @@ private fun SrxManagerApp(
   // 官方示例的 "Enable Blur Effect"：设备支持 + 用户开启，才录制 backdrop。
   // 关闭后所有玻璃组件都拿不到采样源，按官方语义自动回落为不透明表面。
   val backdropEnabled = blurAvailable && prefs.blurEffect
-  val blurBackdrop = rememberBlurBackdrop(prefs.blurEffect)
-  val glassScene = rememberLiveGlassBackdropScene(enabled = backdropEnabled)
+  val miuixTheme = prefs.themeStyle == UiThemeStyle.Miuix
+  // COUI 的正文/顶栏/弹窗材质全部走 COUI-Kit 自身采样源；只有选择 iOS 液态玻璃底栏时才启用 Miuix/Kyant 采样。
+  val usesMiuixGlassScene = miuixTheme || prefs.bottomBarStyle == BottomBarStyle.Liquid
+  val blurBackdrop = if (miuixTheme) rememberBlurBackdrop(prefs.blurEffect) else null
+  val glassScene = rememberLiveGlassBackdropScene(enabled = backdropEnabled && usesMiuixGlassScene)
   // 液态玻璃管线由**底栏样式**驱动：`liquidGlass` 的写入口已随三档样式删除，只剩历史只读值，
   // 拿它当门控会让"样式选了 iOS 液态玻璃、但旧值 false"的机器跑不进液态渲染（表现为底栏既不像
   // 液态也不跟主题色）。样式是 Liquid 时必须进；其余样式沿用旧值，保持两套观感都可用。
   val kyantEnabled =
-      backdropEnabled && (prefs.bottomBarStyle == BottomBarStyle.Liquid || prefs.liquidGlass)
+      backdropEnabled &&
+          usesMiuixGlassScene &&
+          (prefs.bottomBarStyle == BottomBarStyle.Liquid || prefs.liquidGlass)
   val kyantBackgroundBackdrop = rememberKyantLayerBackdrop()
   val kyantContentBackdrop = rememberKyantLayerBackdrop()
   val kyantBackdrop = rememberKyantCombinedBackdrop(kyantBackgroundBackdrop, kyantContentBackdrop)
@@ -784,7 +790,6 @@ private fun SrxManagerApp(
                     onSelectAll = { selectedAppPackages = filteredAppPackagesForSelection(state) },
                     onCancel = { selectedAppPackages = emptyList() },
                     prefs = prefs,
-                    backdrop = glassScene.activeBackdrop,
                 )
               } else {
                 AppBatchActionBar(
@@ -1088,7 +1093,7 @@ private fun SrxManagerApp(
                 } else {
                   Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     if (prefs.themeStyle == UiThemeStyle.Coui) {
-                      CouiInfiniteProgressIndicator()
+                      CouiLoadingIndicator()
                     } else {
                       InfiniteProgressIndicator()
                     }
@@ -1121,7 +1126,7 @@ private fun SrxManagerApp(
                 contentAlignment = Alignment.Center,
             ) {
               if (prefs.themeStyle == UiThemeStyle.Coui) {
-                BusyOverlay(state.busyMessage ?: "处理中", state.busyProgress)
+                CouiBusyOverlay(state.busyMessage ?: "处理中", state.busyProgress)
               } else {
                 BusyOverlay(state.busyMessage ?: "处理中", state.busyProgress)
               }
@@ -1134,7 +1139,7 @@ private fun SrxManagerApp(
               toast = null
             }
             if (prefs.themeStyle == UiThemeStyle.Coui) {
-              ToastPill(
+              CouiToastPill(
                   it,
                   Modifier.align(Alignment.BottomCenter)
                       .padding(bottom = padding.calculateBottomPadding() + 18.dp),

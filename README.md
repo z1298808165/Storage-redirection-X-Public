@@ -38,7 +38,7 @@ Storage Redirect X 是一个 Zygisk 模块，负责文件系统重定向、Media
 - **🧩 配置模板** —— 保存、复用、批量应用一整份应用配置，配置修改热重载。
 - **💾 备份还原** —— 在管理 App 中导出或还原 `.srxbak.zip` 单文件备份。
 - **🆕 新装应用自动重定向** —— 安装新应用后按模板自动完成配置。
-- **🖥 原生管理 App** —— 界面风格可在 **Miuix / COUI** 之间切换，支持强调色与动态取色、三档底栏（经典贴边 / HyperOS 4 玻璃 / iOS 液态玻璃），应用图标与闪屏配色跟随主题。
+- **🖥 原生管理 App** —— 界面风格可在 **Miuix / COUI** 之间切换：Miuix 支持强调色与动态取色，COUI 使用原生 ColorOS 色板；底栏提供经典贴边、悬浮胶囊（Miuix 下为 HyperOS 4 玻璃，COUI 下为 COUI 悬浮胶囊）和 iOS 液态玻璃三档，图标与闪屏配色跟随主题。
 
 ## 🧭 两种工作模式
 
@@ -600,7 +600,7 @@ su -c 'touch /data/adb/modules/storage.redirect.x/disable && reboot'
 - [Zygisk](https://github.com/topjohnwu/Magisk) 与 [Zygisk Next](https://github.com/Dr-TSNG/ZygiskNext)：Zygisk 注入环境
 - [LSPlant](https://github.com/LSPosed/LSPlant)：Java 层 hook 框架
 - [Miuix](https://github.com/compose-miuix-ui/miuix)：管理 App 使用的 MIUIX 风格 Compose 组件库
-- [COUI](https://github.com/suqi8/coui)：管理 App 的 COUI 风格 Compose 组件库（主题风格可选 Miuix / COUI）
+- [COUI-Kit](https://github.com/ItosEO/COUI-Kit)：管理 App 的 COUI 风格 Compose 组件库（MPL-2.0，主题风格可选 Miuix / COUI）
 - [libfuse](https://github.com/libfuse/libfuse)：共享宿主 FUSE 会话实现的基础
 - [Fuse-Proxy](https://github.com/huniangitb/Fuse-Proxy)：共享宿主 FUSE 会话设计的参考实现
 

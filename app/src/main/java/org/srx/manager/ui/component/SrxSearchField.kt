@@ -6,30 +6,42 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.itos.coui.button.Button as CouiButton
+import com.itos.coui.button.CouiButtonStyle
+import com.itos.coui.shape.CouiShape
+import com.itos.coui.textfield.CouiTextFieldDefaults
+import com.itos.coui.textfield.TextField as CouiTextField
 import org.srx.manager.LocalSrxInsideDialog
 import org.srx.manager.capsuleContainerColor
 import org.srx.manager.ui.coui.couiCardFill
 import org.srx.manager.ui.theme.LocalSrxColorScheme
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.theme.SrxIcon
+import org.srx.manager.ui.theme.SrxThemeIcon
+import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
 import org.srx.manager.ui.theme.isSrxThemeCoui
-import top.yukonga.miuix.kmp.basic.Icon
+import org.srx.manager.ui.theme.srxAccentColor
+import org.srx.manager.ui.theme.srxSecondaryTextColor
 import top.yukonga.miuix.kmp.basic.SearchClearButton
 import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.basic.TextFieldDefaults
@@ -49,29 +61,75 @@ fun SrxSearchField(
     modifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null,
 ) {
+  if (isSrxThemeCoui()) {
+    val dark = isSrxDarkTheme()
+    val shape = CouiShape(26.dp, 3f)
+    val secondary = srxSecondaryTextColor()
+    CouiTextField(
+        modifier =
+            modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .clip(shape)
+                .background(couiCardFill(), shape),
+        value = query,
+        onValueChange = onQueryChange,
+        minLines = 1,
+        maxLines = 1,
+        dark = dark,
+        colors = CouiTextFieldDefaults.colors(dark).copy(cursor = srxAccentColor()),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+        placeholder = label,
+        leading = {
+          SrxThemeIcon(
+              icon = SrxIcon.Search,
+              contentDescription = null,
+              modifier = Modifier.size(20.dp),
+              tint = secondary,
+          )
+        },
+        trailing =
+            if (trailing == null && query.isEmpty()) {
+              null
+            } else {
+              {
+                Row(
+                    modifier = Modifier.padding(end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                  trailing?.invoke()
+                  if (query.isNotEmpty()) {
+                    CouiButton(
+                        modifier = Modifier.size(28.dp),
+                        onClick = { onQueryChange("") },
+                        style = CouiButtonStyle.Transparent,
+                        contentPadding = PaddingValues(0.dp),
+                    ) {
+                      SrxThemeIcon(
+                          icon = SrxIcon.Close,
+                          contentDescription = "清除搜索内容",
+                          modifier = Modifier.size(16.dp),
+                          tint = secondary,
+                      )
+                    }
+                  }
+                }
+              }
+            },
+    )
+    return
+  }
   val colors = MiuixTheme.colorScheme
-  // 胶囊底色分三种来源，实底的两档同时决定要不要走液态玻璃（见下方的 solidBackground）：
-  // - COUI：跟着卡片色走。原来取 surface（页面底），浅色时是一块灰、深色时是一块更黑的灰，
-  //   和它两侧的白色卡片不是同一个底色。
-  // - 弹窗内：不能用液态玻璃——玻璃采样的是弹窗背后的页面，叠在弹窗面板上会糊成一块半透明
-  //   磨砂（用户反馈"弹窗里的搜索框有模糊透明效果"）。实底也不能取页面表面色：Miuix 弹窗面板
-  //   取的就是 surface，浅色下两者同色，胶囊会消失，所以改用中性胶囊色。
-  // - 页面内：主题表面色 + 液态玻璃，保持原有观感。
+  // 弹窗内不能用液态玻璃：玻璃采样的是弹窗背后的页面，叠在弹窗面板上会糊成半透明磨砂。
+  // 页面内使用主题容器色 + 液态玻璃；该分支只服务 Miuix 主题。
+  val fieldState = rememberSyncedTextFieldState(query, onQueryChange)
   val insideDialog = LocalSrxInsideDialog.current
-  val solidBackground = isSrxThemeCoui() || insideDialog
   val fillColor =
-      when {
-        isSrxThemeCoui() -> couiCardFill()
-        insideDialog -> capsuleContainerColor()
-        // 页面内之前取 surface，而页面底也是 surface（官方 Scaffold 默认），两者同色
-        // → 搜索框几乎看不见（用户反馈"搜索框不明显"）。
-        // 这里用 surfaceContainerHigh 而不是固定 alpha 的黑/白：它是由当前种子色算出来的
-        // 容器档位，动态取色换成任意色相都会自动跟着变，不会出现"某些主题下灰底发脏/发白"。
-        else -> LocalSrxColorScheme.current.surfaceContainerHigh
-      }
+      if (insideDialog) capsuleContainerColor()
+      else LocalSrxColorScheme.current.surfaceContainerHigh
   TextField(
-      value = query,
-      onValueChange = onQueryChange,
+      state = fieldState,
       // 官方 TextField 默认上下各 16dp（实测整体约 58dp），比原来的胶囊高一圈；
       // 收到 15dp，整体高度回到 50dp，放大镜与占位文字随内容垂直居中。
       insideMargin = androidx.compose.ui.unit.DpSize(16.dp, 15.dp),
@@ -79,10 +137,8 @@ fun SrxSearchField(
           modifier
               .fillMaxWidth()
               .heightIn(min = 50.dp)
-              // COUI 与弹窗内都走实色胶囊：液态玻璃那层是按 Miuix 的折射材质设计的，
-              // 在 COUI 下给不透明 tint 会渲染成一块死白，给半透明又会透出页面底发灰。
               .then(
-                  if (solidBackground) Modifier.background(fillColor, CircleShape)
+                  if (insideDialog) Modifier.background(fillColor, CircleShape)
                   else
                       Modifier.liquidGlassControl(
                           shape = CircleShape,
@@ -94,7 +150,7 @@ fun SrxSearchField(
               ),
       label = label,
       useLabelAsPlaceholder = true,
-      singleLine = true,
+      lineLimits = TextFieldLineLimits.SingleLine,
       cornerRadius = 25.dp,
       // 背景已经画在外层 modifier 上，TextField 自己的底必须是透明的，否则会盖掉玻璃。
       colors =
@@ -114,8 +170,8 @@ fun SrxSearchField(
       leadingIcon = {
         // TextField 在有 leadingIcon 时会跳过水平 insideMargin（假定图标自带留白），
         // 所以左/右间距必须由这里补齐，否则图标会贴到胶囊边缘、并和文字粘在一起。
-        Icon(
-            imageVector = SrxIcons.Search,
+        SrxThemeIcon(
+            icon = SrxIcon.Search,
             contentDescription = null,
             tint = colors.onSurfaceVariantSummary,
             modifier = Modifier.padding(start = 15.dp, end = 8.dp).size(18.dp),

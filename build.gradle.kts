@@ -145,8 +145,8 @@ spotless {
   }
 }
 
-val checkNaming by
-    tasks.registering(Exec::class) {
+val checkNaming =
+    tasks.register<Exec>("checkNaming") {
       group = "verification"
       description = "Checks package names, interface prefixes, and overly long Kotlin declarations."
       workingDir(projectDir)

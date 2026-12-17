@@ -37,9 +37,9 @@ import org.srx.manager.srxPrimaryColor
 import org.srx.manager.ui.component.SrxAppMark
 import org.srx.manager.ui.effect.BgEffectBackground
 import org.srx.manager.ui.theme.LocalSrxColorScheme
-import org.srx.manager.ui.theme.SrxIcons
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.Text
+import org.srx.manager.ui.theme.SrxIcon
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 
 /**
@@ -109,7 +109,7 @@ internal fun OnboardingScreen(
               )
             }
             1 -> {
-              OnboardingGlyph(SrxIcons.Notes)
+              OnboardingGlyph(SrxIcon.Notes)
               Spacer(Modifier.height(26.dp))
               Text(
                   text = "它做什么",
@@ -127,7 +127,7 @@ internal fun OnboardingScreen(
               )
             }
             else -> {
-              OnboardingGlyph(SrxIcons.Security2)
+              OnboardingGlyph(SrxIcon.Security2)
               Spacer(Modifier.height(26.dp))
               Text(
                   text = "Root权限",
@@ -220,7 +220,7 @@ internal fun OnboardingScreen(
 
 /** 引导页的大图标：圆角底座 + 强调色图标，和设置页的行图标同一套语言。 */
 @Composable
-private fun OnboardingGlyph(icon: androidx.compose.ui.graphics.vector.ImageVector) {
+private fun OnboardingGlyph(icon: SrxIcon) {
   val scheme = LocalSrxColorScheme.current
   Box(
       modifier =
@@ -229,8 +229,8 @@ private fun OnboardingGlyph(icon: androidx.compose.ui.graphics.vector.ImageVecto
               .background(scheme.surface.copy(alpha = 0.55f), RoundedCornerShape(28.dp)),
       contentAlignment = Alignment.Center,
   ) {
-    Icon(
-        imageVector = icon,
+    SrxThemeIcon(
+        icon = icon,
         contentDescription = null,
         tint = srxPrimaryColor(),
         modifier = Modifier.size(44.dp),

@@ -9,15 +9,15 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.OverscrollEffect
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.add
@@ -36,19 +36,20 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.dropShadow
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -66,8 +67,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.shadow.Shadow
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -80,19 +79,46 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.itos.coui.backdrop.couiBackdrop
+import com.itos.coui.button.Button as CouiButton
+import com.itos.coui.button.CouiButtonDefaults
+import com.itos.coui.button.CouiButtonStyle
+import com.itos.coui.dialog.CouiDialogAction
+import com.itos.coui.dialog.CouiDialogDefaults
+import com.itos.coui.dialog.CouiDialogPlacement
+import com.itos.coui.dialog.Dialog as CouiDialog
+import com.itos.coui.layout.Divider as CouiDivider
+import com.itos.coui.menu.CouiMenuItem
+import com.itos.coui.menu.Menu as CouiMenu
+import com.itos.coui.menu.couiMenuAnchor
+import com.itos.coui.menu.rememberCouiMenuAnchor
+import com.itos.coui.menu.rememberCouiWindowBackdrop
+import com.itos.coui.scroll.rememberCouiOverscrollEffect
+import com.itos.coui.shape.CouiShape
+import com.itos.coui.text.CouiTextKind
+import com.itos.coui.textfield.CouiTextFieldDefaults
+import com.itos.coui.textfield.TextField as CouiTextField
 import com.kyant.backdrop.Backdrop as KyantBackdrop
 import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import org.srx.manager.ui.component.rememberSyncedTextFieldState
+import org.srx.manager.ui.coui.CouiPageTopBar
+import org.srx.manager.ui.coui.CouiRoundIconAction
+import org.srx.manager.ui.coui.CouiSettingRow
+import org.srx.manager.ui.coui.LocalCouiBlurEnabled
 import org.srx.manager.ui.coui.couiCardFill
 import org.srx.manager.ui.coui.couiPanelEdge
+import org.srx.manager.ui.coui.rememberCouiPageBackdrop
 import org.srx.manager.ui.liquid.lens
 import org.srx.manager.ui.liquid.vibrancy
 import org.srx.manager.ui.theme.LocalSrxBlurEnabled
 import org.srx.manager.ui.theme.LocalSrxColorScheme
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.theme.SrxIcon
 import org.srx.manager.ui.theme.SrxRowMetrics
 import org.srx.manager.ui.theme.SrxShapes
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
 import org.srx.manager.ui.theme.isSrxThemeCoui
@@ -101,13 +127,11 @@ import org.srx.manager.ui.theme.srxAccentColor
 import org.srx.manager.ui.theme.srxPageBackgroundColor
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
-import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.SmallTitle
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextFieldColors
 import top.yukonga.miuix.kmp.basic.TextFieldDefaults
 import top.yukonga.miuix.kmp.blur.Backdrop
@@ -122,7 +146,6 @@ import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.utils.overScrollVertical
-import top.yukonga.miuix.kmp.window.WindowDialog
 
 @Composable
 internal fun srxSuccessColor(): Color =
@@ -202,6 +225,39 @@ private fun SrxFieldShell(
 }
 
 @Composable
+private fun SrxCouiTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    singleLine: Boolean = true,
+    onFocusChanged: ((Boolean) -> Unit)? = null,
+) {
+  val dark = isSrxDarkTheme()
+  val shape = CouiShape(SrxShapes.card, 3f)
+  CouiTextField(
+      modifier =
+          modifier
+              .fillMaxWidth()
+              .clip(shape)
+              .background(couiCardFill(), shape)
+              .srxFieldFocus(onFocusChanged),
+      value = value,
+      onValueChange = onValueChange,
+      minLines = 1,
+      maxLines = if (singleLine) 1 else 4,
+      dark = dark,
+      colors = CouiTextFieldDefaults.colors(dark).copy(cursor = srxAccentColor()),
+      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+      placeholder = label,
+      leading = leadingIcon,
+      trailing = trailingIcon,
+  )
+}
+
+@Composable
 internal fun SrxTextField(
     value: String,
     onValueChange: (String) -> Unit,
@@ -213,16 +269,30 @@ internal fun SrxTextField(
     singleLine: Boolean = true,
     onFocusChanged: ((Boolean) -> Unit)? = null,
 ) {
-  SrxFieldShell(modifier) { colors ->
-    top.yukonga.miuix.kmp.basic.TextField(
+  if (isSrxThemeCoui()) {
+    SrxCouiTextField(
         value = value,
         onValueChange = onValueChange,
+        label = label,
+        modifier = modifier,
+        leadingIcon = leadingIcon,
+        trailingIcon = trailingIcon,
+        singleLine = singleLine,
+        onFocusChanged = onFocusChanged,
+    )
+    return
+  }
+  val state = rememberSyncedTextFieldState(value, onValueChange)
+  SrxFieldShell(modifier) { colors ->
+    top.yukonga.miuix.kmp.basic.TextField(
+        state = state,
         modifier = Modifier.fillMaxWidth().srxFieldFocus(onFocusChanged),
         insideMargin = insideMargin,
         colors = colors,
         label = label,
         useLabelAsPlaceholder = true,
-        singleLine = singleLine,
+        lineLimits =
+            if (singleLine) TextFieldLineLimits.SingleLine else TextFieldLineLimits.Default,
         leadingIcon = leadingIcon,
         trailingIcon = trailingIcon,
     )
@@ -241,16 +311,30 @@ internal fun SrxTextField(
     singleLine: Boolean = true,
     onFocusChanged: ((Boolean) -> Unit)? = null,
 ) {
+  if (isSrxThemeCoui()) {
+    SrxCouiTextField(
+        value = value.text,
+        onValueChange = { onValueChange(TextFieldValue(it)) },
+        label = label,
+        modifier = modifier,
+        leadingIcon = leadingIcon,
+        trailingIcon = trailingIcon,
+        singleLine = singleLine,
+        onFocusChanged = onFocusChanged,
+    )
+    return
+  }
+  val state = rememberSyncedTextFieldState(value, onValueChange)
   SrxFieldShell(modifier) { colors ->
     top.yukonga.miuix.kmp.basic.TextField(
-        value = value,
-        onValueChange = onValueChange,
+        state = state,
         modifier = Modifier.fillMaxWidth().srxFieldFocus(onFocusChanged),
         insideMargin = insideMargin,
         colors = colors,
         label = label,
         useLabelAsPlaceholder = true,
-        singleLine = singleLine,
+        lineLimits =
+            if (singleLine) TextFieldLineLimits.SingleLine else TextFieldLineLimits.Default,
         leadingIcon = leadingIcon,
         trailingIcon = trailingIcon,
     )
@@ -385,18 +469,24 @@ internal fun SettingGroup(
 ) {
   val collector = SrxGroupCollector().apply { content() }
   if (isSrxThemeCoui()) {
-    io.github.suqi8.coui.kmp.basic.Card(
-        modifier = modifier.fillMaxWidth(),
-        insideMargin = insideMargin,
-        // 显式给卡片色：默认色会拿 COUI 的 cardBackground（半透明叠色），
-        // 铺在带色相的页面底上会被染成偏蓝/偏灰，和 GlassCard 用的人造合成色不一致。
-        colors = io.github.suqi8.coui.kmp.basic.CardDefaults.defaultColors(color = couiCardFill()),
-    ) {
-      // 行数变化（例如开关带出的二级行）时换 key，避免分组沿用旧槽位导致行不消失。
-      androidx.compose.runtime.key(collector.rows.size) {
-        io.github.suqi8.coui.kmp.basic.CardListGroup {
-          collector.rows.forEach { (key, showDivider, row) ->
-            item(key = key, showDivider = showDivider) { row() }
+    // COUI 分组沿用项目页面已有的 16dp 外边距，不额外叠加官方 Group 的自带边距；
+    // 卡片底色、平滑圆角与分隔线仍由 COUI 语义 token / Divider 提供。
+    val shape = CouiShape(SrxShapes.card, 3f)
+    androidx.compose.runtime.key(collector.rows.size) {
+      Column(
+          modifier =
+              modifier
+                  .fillMaxWidth()
+                  .clip(shape)
+                  .background(couiCardFill(), shape)
+                  .couiPanelEdge(SrxShapes.card)
+                  .padding(insideMargin)
+      ) {
+        collector.rows.forEachIndexed { index, row ->
+          val (key, showDivider, content) = row
+          androidx.compose.runtime.key(key ?: index) { content() }
+          if (showDivider && index != collector.rows.lastIndex) {
+            CouiDivider(startIndent = 16.dp, endIndent = 16.dp)
           }
         }
       }
@@ -422,13 +512,9 @@ internal fun GlassCard(
     content: @Composable () -> Unit,
 ) {
   if (isSrxThemeCoui()) {
-    // Eta 的 COUI 卡片直接使用 COUI 官方 Card（CardDefaults.defaultColors(color = card)），
-    // 材质（色调、描边、模糊）由 COUI 库自己绘制；手绘实心底会丢掉这层质感。
-    // 自绘实色 + contour，而不是直接用 COUI 的 Card：Card 自身会按 COUI 材质开关
-    // 叠一层半透明玻璃，在深色模式下和其它页面的容器（glassPanel 平涂）颜色不一致。
-    // 层次靠 contour 表达（官方 CardShadow 在隐藏单边时会切出灰黑直角边，故不用）。
-    // 弹窗面板本身就是卡片色，里面的分组卡片要再分一档才有层次：
-    // 浅色压暗 2%、深色提亮 7%（深色下"更亮"才像浮起来）。
+    // COUI 分支使用 COUI Shape / card 语义色，并以轮廓高光表达层次；不在共享卡片上叠
+    // Miuix 的液态玻璃，避免与 COUI 自身的平涂材质和深色容器色不一致。
+    // 弹窗面板本身就是卡片色，里面的分组卡片再压暗或提亮一档，保持弹窗内外的层次。
     val insideDialog = LocalSrxInsideDialog.current
     val couiFill =
         if (!insideDialog) couiCardFill()
@@ -440,6 +526,9 @@ internal fun GlassCard(
         modifier =
             modifier
                 .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
+                // 和 Miuix Card、官方 Group 一样裁剪内容：否则卡片内行的矩形按压蒙层
+                // 会在圆角处露出直角灰块。
+                .clip(RoundedCornerShape(cornerRadius))
                 .background(couiFill, RoundedCornerShape(cornerRadius))
                 .then(
                     if (shadowAlpha > 0f) Modifier.couiPanelEdge(cornerRadius = cornerRadius)
@@ -478,6 +567,70 @@ internal fun srxElevatedSurfaceColor(): Color {
   return if (isSrxDarkTheme()) colors.surfaceContainerHigh else colors.surface
 }
 
+/** 弹窗底部操作按钮的语义角色；由两套主题各自映射到官方按钮样式。 */
+internal enum class SrxDialogButtonRole {
+  Secondary,
+  Primary,
+  Danger,
+}
+
+internal data class SrxDialogButton(
+    val text: String,
+    val onClick: () -> Unit,
+    val role: SrxDialogButtonRole = SrxDialogButtonRole.Secondary,
+    val enabled: Boolean = true,
+)
+
+@Composable
+private fun SrxDialogActionButtons(
+    actions: List<SrxDialogButton>,
+    modifier: Modifier = Modifier,
+) {
+  if (actions.isEmpty()) return
+  if (actions.size == 1) {
+    val action = actions.single()
+    GlassTextButton(
+        text = action.text,
+        onClick = action.onClick,
+        modifier = modifier.fillMaxWidth(),
+        primary = action.role == SrxDialogButtonRole.Primary,
+        danger = action.role == SrxDialogButtonRole.Danger,
+        enabled = action.enabled,
+    )
+    return
+  }
+  if (actions.size == 2) {
+    Row(modifier = modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+      actions.forEach { action ->
+        GlassTextButton(
+            text = action.text,
+            onClick = action.onClick,
+            modifier = Modifier.weight(1f),
+            primary = action.role == SrxDialogButtonRole.Primary,
+            danger = action.role == SrxDialogButtonRole.Danger,
+            enabled = action.enabled,
+        )
+      }
+    }
+    return
+  }
+  Column(
+      modifier = modifier.fillMaxWidth(),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    actions.forEach { action ->
+      GlassTextButton(
+          text = action.text,
+          onClick = action.onClick,
+          modifier = Modifier.fillMaxWidth(),
+          primary = action.role == SrxDialogButtonRole.Primary,
+          danger = action.role == SrxDialogButtonRole.Danger,
+          enabled = action.enabled,
+      )
+    }
+  }
+}
+
 @Composable
 internal fun CenteredDialog(
     show: Boolean,
@@ -488,156 +641,122 @@ internal fun CenteredDialog(
     outsideMargin: DpSize = DpSize(16.dp, 16.dp),
     insideMargin: DpSize = DpSize(24.dp, 20.dp),
     onDismiss: () -> Unit,
-    content: @Composable () -> Unit,
+    actions: List<SrxDialogButton> = emptyList(),
+    content: (@Composable () -> Unit)? = null,
 ) {
   val backdrop = LocalSrxOverlayBackdrop.current ?: LocalSrxBackdrop.current
-  // 两个主题的弹窗内容完全一致：跑在自己的 Composition 里，backdrop 与「弹窗内」标记
-  // 必须在内部重新提供，否则弹窗里的卡片/输入框会拿到页面级色板与空采样。
   val dialogContent: @Composable () -> Unit = {
     CompositionLocalProvider(
         LocalSrxBackdrop provides backdrop,
         LocalSrxInsideDialog provides true,
     ) {
-      Column(verticalArrangement = Arrangement.spacedBy(16.dp)) { content() }
+      Column(verticalArrangement = Arrangement.spacedBy(16.dp)) { content?.invoke() }
     }
   }
-  if (!isSrxThemeCoui()) {
-    // Miuix 主题：官方 GlassDialog（miuix-glass）。布局、进出场、遮罩、玻璃材质与
-    // 尺寸档位全部由库提供；backdrop 为 null（关闭模糊 / 设备不支持 RuntimeShader）时
-    // 库自动用 containerColor 画不透明表面。
-    // 注意：不能用 if (show) 包住调用——离场动画期间组合必须保留，由库按 show 自行收尾。
-    GlassDialog(
-        show = show,
-        onDismissRequest = onDismiss,
-        backdrop = backdrop,
+  if (isSrxThemeCoui()) {
+    val dark = isSrxDarkTheme()
+    val windowBackdrop = if (LocalCouiBlurEnabled.current) rememberCouiWindowBackdrop() else null
+    val destructive = CouiDialogDefaults.colors(dark).destructive
+    val effectiveActions =
+        if (actions.isEmpty()) listOf(SrxDialogButton("关闭", onDismiss, SrxDialogButtonRole.Primary))
+        else actions
+    val couiActions =
+        effectiveActions.map { action ->
+          val dangerColors =
+              if (action.role == SrxDialogButtonRole.Danger) {
+                CouiButtonDefaults.secondaryColors(dark)
+                    .copy(
+                        content = destructive,
+                        disabledContent = destructive.copy(alpha = 0.38f),
+                    )
+              } else {
+                null
+              }
+          CouiDialogAction(
+              text = action.text,
+              onClick = action.onClick,
+              enabled = action.enabled,
+              style =
+                  if (action.role == SrxDialogButtonRole.Primary) CouiButtonStyle.Primary
+                  else CouiButtonStyle.Secondary,
+              colors = dangerColors,
+          )
+        }
+    val actionRows =
+        if (couiActions.size <= 2) listOf(couiActions) else couiActions.map { listOf(it) }
+    val couiTitle = title?.takeIf { it.isNotBlank() }
+    val couiMessage = summary?.takeIf { it.isNotBlank() }
+    // COUI 的 Dialog 把 message 与 content 放进同一个滚动区，标题和操作栏保持固定；
+    // content 不能再自带纵向滚动，只需要按官方留白补齐边距：
+    // - 标题与正文已有各自的上下留白，内容区只补两者下方缺少的那一段；
+    // - 无标题无正文时（纯内容弹窗）按标题位留 24dp，避免内容贴住弹窗上缘；
+    // - 内容底部留 14dp，加上操作栏自带的 4dp 顶部间距即 InputDialog 同款 18dp。
+    val contentTopPadding =
+        when {
+          couiTitle != null && couiMessage != null -> 0.dp
+          couiTitle != null || couiMessage != null -> 10.dp
+          else -> 24.dp
+        }
+    CouiDialog(
         modifier = modifier,
-        title = title,
-        titleColor = LocalSrxColorScheme.current.onSurface,
-        summary = summary,
-        summaryColor = LocalSrxColorScheme.current.onSurfaceVariantSummary,
-        cornerRadius = SrxShapes.card,
-        maxWidth = maxWidth,
-        outsideMargin = outsideMargin,
-        insideMargin = insideMargin,
-        containerColor = top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.background,
-        content = dialogContent,
-    )
+        visible = show,
+        onDismissRequest = onDismiss,
+        title = couiTitle,
+        message = couiMessage,
+        actionRows = actionRows,
+        // COUI Dialog 官方默认 Bottom；Miuix GlassDialog 在手机端也自动贴底，两套主题保持一致。
+        placement = CouiDialogPlacement.Bottom,
+        backdrop = windowBackdrop,
+        material = if (windowBackdrop != null) CouiDialogDefaults.material(dark) else null,
+    ) {
+      content?.let { body ->
+        CompositionLocalProvider(
+            LocalSrxBackdrop provides backdrop,
+            LocalSrxInsideDialog provides true,
+        ) {
+          Column(
+              modifier =
+                  Modifier.fillMaxWidth()
+                      .padding(
+                          start = insideMargin.width.coerceAtLeast(0.dp),
+                          end = insideMargin.width.coerceAtLeast(0.dp),
+                          top = contentTopPadding,
+                          bottom = 14.dp,
+                      ),
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            body()
+          }
+        }
+      }
+    }
     return
   }
-  if (!show) return
-  // COUI 主题：官方窗口级对话框。COUI 的主题树里没有 Miuix Scaffold 宿主，
-  // GlassDialog 不会渲染；这里保留独立的 Window 承载，两套主题的关闭逻辑保持一致。
-  WindowDialog(
+  // Miuix 主题：官方 GlassDialog（miuix-glass）。布局、进出场、遮罩、玻璃材质与
+  // 尺寸档位全部由库提供；backdrop 为 null（关闭模糊 / 设备不支持 RuntimeShader）时
+  // 库自动用 containerColor 画不透明表面。
+  // 注意：不能用 if (show) 包住调用——离场动画期间组合必须保留，由库按 show 自行收尾。
+  GlassDialog(
       show = show,
+      onDismissRequest = onDismiss,
+      backdrop = backdrop,
+      modifier = modifier,
       title = title,
-      // 弹窗跑在独立 Window 里，DialogDefaults 取的是那个窗口的默认（浅色）Miuix 主题，
-      // 深色模式下标题会变成黑字看不清。这里显式从当前页面色板取值。
       titleColor = LocalSrxColorScheme.current.onSurface,
       summary = summary,
       summaryColor = LocalSrxColorScheme.current.onSurfaceVariantSummary,
-      modifier = modifier,
+      cornerRadius = SrxShapes.card,
       maxWidth = maxWidth,
       outsideMargin = outsideMargin,
       insideMargin = insideMargin,
-      cornerRadius = SrxShapes.card,
-      // COUI 下库默认的 surface 是「页面底」那一层，压在卡片上会发灰；弹窗面板与 COUI 卡片同色。
-      backgroundColor = couiCardFill(),
-      onDismissRequest = onDismiss,
-      content = dialogContent,
-  )
-}
-
-/**
- * 按钮/图标底座的统一材质：实心面板 + 投影 + 顶部高光描边。
- *
- * 半透明色块（12%~14%）在浅色页面上与背景几乎同色，按用户的话就是「一块平的圆」。 这里给实心面板 + 5dp 投影 + 上亮下暗的背景渐变 + 一圈高光边，才有按压前的厚度感。
- *
- * @param tint 传 null 用中性面板（白/深灰），传颜色则用该色淡染（用于主按钮、危险按钮）。
- */
-@Composable
-internal fun Modifier.srxPanelSurface(
-    shape: Shape,
-    tint: Color? = null,
-    elevation: Dp = 5.dp,
-): Modifier {
-  val dark = isSrxDarkTheme()
-  val seed = LocalSrxColorScheme.current
-  // COUI：Eta 的按钮就是「卡片色实底 + 一圈极淡描边」，没有渐变也没有投影。
-  // 之前沿用的「上亮下暗 + 双层投影」是 Miuix 玻璃材质的画法，在 COUI 里偏"厚"。
-  if (isSrxThemeCoui()) {
-    // 中性按钮 = 卡片色实底；着色按钮（确定/删除）按 tint 混色，
-    // 否则「取消」和「保存」在 COUI 下长得一模一样。
-    val fill =
-        if (tint == null) couiCardFill() else lerp(couiCardFill(), tint, if (dark) 0.30f else 0.16f)
-    return this.background(fill, shape)
-        .border(
-            width = 1.dp,
-            brush =
-                Brush.verticalGradient(
-                    listOf(
-                        Color.White.copy(alpha = if (dark) 0.07f else 0.55f),
-                        Color.Black.copy(alpha = if (dark) 0.16f else 0.04f),
-                    )
-                ),
-            shape = shape,
-        )
+      containerColor = top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme.background,
+  ) {
+    dialogContent()
+    // GlassDialog 只在标题/说明与内容槽之间留 16dp；正文和操作按钮都在内容槽里时，
+    // 两者之间不会再自动留白，内容会直接贴住按钮。这里按官方默认档在同一槽内补 16dp。
+    if (content != null && actions.isNotEmpty()) Spacer(Modifier.height(16.dp))
+    SrxDialogActionButtons(actions)
   }
-  // 按钮底色以「卡片面板色」为基准，而不是 surface：COUI 深色下 surface 就是页面底
-  // （近黑），拿它做渐变会让按钮上端跟页面一样黑，正是"按钮顶部偏黑"的成因。
-  val base = if (isSrxThemeCoui()) couiCardFill() else seed.surface
-  val top: Color
-  val bottom: Color
-  if (tint == null) {
-    // 中性面板必须**不透明**，和着色分支同一个道理：半透明白色叠在深色页面上等于
-    // 露出底色 + 底层投影，深色模式下就成了"上黑下灰"的一根灰棒，按钮顶部看着发黑。
-    // 这里改成和 surface 混色的实色，深色比 surface 略亮、浅色接近纯白。
-    // 深色下按钮要比卡片明显亮一档才看得出厚度：12% 在 COUI（面板本身带 10% 白）
-    // 里刚好，但在 Miuix 的实色 surface 上仍然偏暗，所以统一提到 16%。
-    top = if (dark) lerp(base, Color.White, 0.16f) else lerp(base, Color.White, 0.85f)
-    bottom = if (dark) lerp(base, Color.Black, 0.08f) else lerp(base, Color.Black, 0.02f)
-  } else {
-    // 关键：着色必须**不透明**。之前用半透明 tint 叠渐变，下面的投影会从
-    // 整块胶囊里透上来，把确认按钮染成一块深灰褐——看着像禁用态。
-    // 这里直接和 surface 做混色，得到实色但仍保留强调色相。
-    top = lerp(base, tint, if (dark) 0.34f else 0.15f)
-    bottom = lerp(base, tint, if (dark) 0.22f else 0.09f)
-  }
-  // 阴影照 Miuix 玻璃材质的配方（GlassShadows.Regular）：纯黑 5% 透明度、
-  // y 偏移 2dp、扩散半径很大。Compose 的 elevation shadow 会画出一圈偏硬的暗边，
-  // 在浅色页面上就是"脏边"；这里改成两层柔和的 dropShadow：
-  // 一层贴身的接触阴影，一层大范围的漫射，边缘完全渐隐。
-  val shadowAlpha = if (dark) 0.24f else 0.06f
-  return this.dropShadow(
-          shape = shape,
-          shadow =
-              Shadow(
-                  radius = 6.dp * (elevation.value / 5f).coerceIn(0.6f, 1.6f),
-                  color = Color.Black,
-                  alpha = shadowAlpha,
-              ),
-      )
-      .dropShadow(
-          shape = shape,
-          shadow =
-              Shadow(
-                  radius = 18.dp * (elevation.value / 5f).coerceIn(0.6f, 1.6f),
-                  color = Color.Black,
-                  alpha = shadowAlpha * 0.75f,
-              ),
-      )
-      .background(Brush.verticalGradient(listOf(top, bottom)), shape)
-      .border(
-          width = 0.9.dp,
-          brush =
-              Brush.verticalGradient(
-                  listOf(
-                      Color.White.copy(alpha = if (dark) 0.18f else 0.75f),
-                      if (dark) Color.Black.copy(alpha = 0.12f)
-                      else seed.primary.copy(alpha = 0.10f),
-                  )
-              ),
-          shape = shape,
-      )
 }
 
 /** 标记当前位于 GlassTopAppBar 内：顶栏按钮要继承玻璃材质（库里的 context 是 internal）。 */
@@ -645,7 +764,7 @@ internal val LocalSrxGlassTopBar = androidx.compose.runtime.compositionLocalOf {
 
 @Composable
 internal fun RoundIconAction(
-    icon: ImageVector,
+    icon: SrxIcon,
     contentDescription: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -674,6 +793,22 @@ internal fun RoundIconAction(
   //    GlassTopAppBar 的 buttonSize / buttonFill / buttonStroke / buttonShadow 统一下发；
   //    之前在外面再铺一层实心圆，等于把官方材质盖掉一层，浅色页面上还会出现"双圈"。
   // 2) 页内位置（行内删除 X、弹窗标题栏关闭、关于页返回）—— 官方 IconButton。
+  if (isSrxThemeCoui()) {
+    CouiRoundIconAction(
+        icon = icon,
+        contentDescription = contentDescription,
+        onClick = onClick,
+        modifier = modifier,
+        danger = danger,
+        enabled = enabled,
+        plain = plain,
+        // COUI 顶栏官方为 40dp 圆钮 + 24dp 图标；行内显式传入的紧凑档位保留，
+        // 只把低于 18dp 的行内图标抬到 18dp，避免同一页里大小混杂。
+        buttonSize = if (size == RoundActionSize) 40.dp else size,
+        glyphSize = if (iconSize == RoundActionIconSize) 24.dp else iconSize.coerceAtLeast(18.dp),
+    )
+    return
+  }
   if (LocalSrxGlassTopBar.current) {
     // 官方 GlassIconButton 没有 enabled 参数：禁用态用无障碍 semantics + 半透明表面表达，
     // 并在回调里拦住点击——否则"删除配置"这类按钮在禁用时仍会打开确认弹窗。
@@ -683,8 +818,8 @@ internal fun RoundIconAction(
         inheritTopBarMaterial = true,
         surfaceAlpha = if (enabled) 1f else 0.45f,
     ) {
-      Icon(
-          imageVector = icon,
+      SrxThemeIcon(
+          icon = icon,
           contentDescription = contentDescription,
           tint = tint,
           modifier = Modifier.size(iconSize),
@@ -703,8 +838,8 @@ internal fun RoundIconAction(
       minWidth = size,
       minHeight = size,
   ) {
-    Icon(
-        imageVector = icon,
+    SrxThemeIcon(
+        icon = icon,
         contentDescription = contentDescription,
         tint = tint,
         modifier = Modifier.size(iconSize),
@@ -719,13 +854,38 @@ internal fun RoundIconAction(
  */
 @Composable
 internal fun SrxInlineToggleIcon(
-    icon: ImageVector,
+    icon: SrxIcon,
     contentDescription: String,
     active: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
   val accent = srxAccentColor()
+  if (isSrxThemeCoui()) {
+    val dark = isSrxDarkTheme()
+    CouiButton(
+        modifier = modifier.size(32.dp),
+        onClick = onClick,
+        style = CouiButtonStyle.Secondary,
+        colors =
+            CouiButtonDefaults.secondaryColors(dark)
+                .copy(
+                    surface = accent.copy(alpha = if (active) 0.2f else 0.1f),
+                    content = accent,
+                    disabledSurface = accent.copy(alpha = 0.08f),
+                    disabledContent = accent.copy(alpha = 0.38f),
+                ),
+        contentPadding = PaddingValues(0.dp),
+    ) {
+      SrxThemeIcon(
+          icon = icon,
+          contentDescription = contentDescription,
+          tint = accent,
+          modifier = Modifier.size(18.dp),
+      )
+    }
+    return
+  }
   top.yukonga.miuix.kmp.basic.IconButton(
       onClick = onClick,
       modifier = modifier,
@@ -734,8 +894,8 @@ internal fun SrxInlineToggleIcon(
       cornerRadius = 16.dp,
       backgroundColor = accent.copy(alpha = if (active) 0.2f else 0.1f),
   ) {
-    Icon(
-        imageVector = icon,
+    SrxThemeIcon(
+        icon = icon,
         contentDescription = contentDescription,
         tint = accent,
         modifier = Modifier.size(18.dp),
@@ -779,34 +939,33 @@ internal fun GlassTextButton(
     }
     return
   }
-  val tint =
-      when {
-        danger -> srxColorScheme.error
-        primary -> srxPrimaryColor()
-        else -> srxColorScheme.onSurface
+  val buttonColors =
+      if (danger) {
+        val error = srxColorScheme.error
+        CouiButtonDefaults.secondaryColors()
+            .copy(
+                content = error,
+                disabledContent = error.copy(alpha = 0.38f),
+            )
+      } else {
+        null
       }
-  // COUI：保持 Eta 的「卡片色实底 + 极淡描边」胶囊按钮。
-  Box(
-      modifier =
-          modifier
-              .height(48.dp)
-              .clip(CircleShape)
-              .srxPanelSurface(
-                  shape = CircleShape,
-                  tint = if (danger || primary) tint else null,
-                  elevation = if (enabled) (if (danger || primary) 2.dp else 4.dp) else 0.dp,
-              )
-              .clickable(enabled = enabled, onClick = onClick),
-      contentAlignment = Alignment.Center,
+  CouiButton(
+      modifier = modifier.height(48.dp),
+      onClick = onClick,
+      enabled = enabled,
+      style =
+          when {
+            danger -> CouiButtonStyle.Secondary
+            primary -> CouiButtonStyle.Primary
+            else -> CouiButtonStyle.Secondary
+          },
+      colors =
+          buttonColors
+              ?: if (primary) CouiButtonDefaults.primaryColors()
+              else CouiButtonDefaults.secondaryColors(),
   ) {
-    Text(
-        text = text,
-        color = if (enabled) tint else tint.copy(alpha = 0.4f),
-        fontSize = 15.sp,
-        lineHeight = 20.sp,
-        fontWeight = FontWeight.Bold,
-        maxLines = 1,
-    )
+    com.itos.coui.text.Text(text = text, kind = CouiTextKind.Button)
   }
 }
 
@@ -820,10 +979,7 @@ internal fun rememberBlurBackdrop(enableBlur: Boolean): LayerBackdrop? {
   if (!enableBlur || !isRuntimeShaderSupported()) return null
   // 背景已改为纯色，backdrop 录制同样只铺纯色：否则模糊层会采到渐变，出现色带。
   val background = srxPageBackgroundColor()
-  return rememberLayerBackdrop {
-    drawRect(background)
-    drawContent()
-  }
+  return rememberLayerBackdrop(backgroundColor = background)
 }
 
 /**
@@ -848,7 +1004,7 @@ private fun SrxGlassTopBar(
   }
   val navigationIcon: @Composable () -> Unit = {
     if (onBack != null) {
-      RoundIconAction(SrxIcons.BackChevron, "返回", onBack, plain = true)
+      RoundIconAction(SrxIcon.BackChevron, "返回", onBack, plain = true)
     }
   }
   val progressive = isSrxTopBarProgressiveBlur()
@@ -893,7 +1049,9 @@ internal fun SrxProgressivePage(
     scrollBehavior: ScrollBehavior = MiuixScrollBehavior(),
     content: @Composable (Modifier, PaddingValues, Modifier) -> Unit,
 ) {
-  val backdrop = rememberBlurBackdrop()
+  val coui = isSrxThemeCoui()
+  val miuixBackdrop = if (coui) null else rememberBlurBackdrop()
+  val couiBackdrop = if (coui) rememberCouiPageBackdrop() else null
   val state = scrollBehavior.state
   val onOffsetChanged: (Float) -> Unit = remember(state) { { state.overscrollOffset = it } }
 
@@ -907,31 +1065,59 @@ internal fun SrxProgressivePage(
               .add(WindowInsets.displayCutout)
               .only(WindowInsetsSides.Horizontal),
       topBar = {
-        SrxGlassTopBar(
-            title = title,
-            subtitle = subtitle,
-            scrollBehavior = scrollBehavior,
-            backdrop = backdrop,
-            onBack = onBack,
-            actions = actions,
-            bottomContent = bottomContent,
-        )
+        if (coui) {
+          CouiPageTopBar(
+              title = title,
+              subtitle = subtitle,
+              onBack = onBack,
+              actions = actions,
+              bottomContent = bottomContent,
+              backdrop = couiBackdrop,
+          )
+        } else {
+          SrxGlassTopBar(
+              title = title,
+              subtitle = subtitle,
+              scrollBehavior = scrollBehavior,
+              backdrop = miuixBackdrop,
+              onBack = onBack,
+              actions = actions,
+              bottomContent = bottomContent,
+          )
+        }
       },
   ) { innerPadding ->
     val pageModifier =
         Modifier.fillMaxSize()
-            .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)
+            .then(
+                when {
+                  couiBackdrop != null -> Modifier.couiBackdrop(couiBackdrop)
+                  miuixBackdrop != null -> Modifier.layerBackdrop(miuixBackdrop)
+                  else -> Modifier
+                }
+            )
             .appMeshBackground()
-    // 这两个 modifier 必须由调用方挂在「真正产生滚动」的节点上，且顺序不能颠倒：
-    // overScrollVertical 的 onPostScroll 会吞掉全部剩余下拉，而顶栏连接要靠这份
-    // available.y 把 heightOffset 加回去。若挂到外层容器，中间的 PullToRefresh
-    // 会先截断 delta，标题折叠后就再也展开不了（KSU / Miuix 官方示例同款写法）。
+    // Miuix 把这两个 modifier 挂在真正产生滚动的节点上，且顺序不能颠倒。
+    // COUI 顶栏是固定高度，不参与 Miuix 的折叠滚动；若仍挂 MiuixScrollBehavior，
+    // 缺少顶栏设置 heightOffsetLimit 时会无限吞掉向上滚动，列表无法下滑。
     val scrollModifiers =
-        Modifier.overScrollVertical(onOffsetChanged = onOffsetChanged)
-            .nestedScroll(scrollBehavior.nestedScrollConnection)
+        if (coui) {
+          Modifier
+        } else {
+          Modifier.overScrollVertical(onOffsetChanged = onOffsetChanged)
+              .nestedScroll(scrollBehavior.nestedScrollConnection)
+        }
     content(pageModifier, innerPadding, scrollModifiers)
   }
 }
+
+/**
+ * LazyColumn 的纵向回弹由当前主题各自接管，每个列表独立创建，不能跨节点共享。 Miuix 走 overScrollVertical（列表传 null 关闭 Compose
+ * 回弹），COUI 走官方回弹效果。
+ */
+@Composable
+internal fun rememberSrxLazyListOverscrollEffect(): OverscrollEffect? =
+    if (isSrxThemeCoui()) rememberCouiOverscrollEffect() else null
 
 @Composable
 internal fun SrxProgressiveListPage(
@@ -966,6 +1152,7 @@ internal fun SrxProgressiveListPage(
       scrollBehavior = scrollBehavior,
   ) { pageModifier, innerPadding, scrollModifiers ->
     val layoutDirection = LocalLayoutDirection.current
+    val overscrollEffect = rememberSrxLazyListOverscrollEffect()
     LazyColumn(
         state = listState,
         modifier = pageModifier.then(scrollModifiers),
@@ -977,7 +1164,7 @@ internal fun SrxProgressiveListPage(
                 end = horizontalPadding + innerPadding.calculateRightPadding(layoutDirection),
             ),
         verticalArrangement = verticalArrangement,
-        overscrollEffect = null,
+        overscrollEffect = overscrollEffect,
         content = content,
     )
   }
@@ -986,13 +1173,11 @@ internal fun SrxProgressiveListPage(
 @Composable
 internal fun SectionTitle(text: String) {
   if (isSrxThemeCoui()) {
-    // COUI：强调色小标题（Eta 的 section header 风格），Miuix 保持灰字 SmallTitle。
-    Text(
-        text = text,
+    com.itos.coui.text.Text(
         modifier = Modifier.padding(start = 6.dp, bottom = 8.dp),
-        color = srxAccentColor(),
-        // 统一走 SrxCouiType：分组标题 13sp Medium，与行标题/副标题同一把尺子。
-        style = org.srx.manager.ui.coui.SrxCouiType.section(),
+        text = text,
+        kind = CouiTextKind.GroupTitle,
+        color = LocalSrxColorScheme.current.onSurfaceVariantSummary,
     )
     return
   }
@@ -1005,6 +1190,17 @@ internal fun SectionTitle(text: String) {
 
 @Composable
 internal fun EmptyText(text: String) {
+  if (isSrxThemeCoui()) {
+    // 空态属于正文/摘要层级，不应落到无字号默认值的 16sp ItemTitle。
+    com.itos.coui.text.Text(
+        modifier = Modifier.fillMaxWidth().padding(28.dp),
+        text = text,
+        kind = CouiTextKind.ItemSummary,
+        color = LocalSrxColorScheme.current.onSurfaceVariantSummary,
+        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+    )
+    return
+  }
   Box(
       modifier = Modifier.fillMaxWidth().padding(28.dp),
       contentAlignment = Alignment.Center,
@@ -1265,9 +1461,41 @@ internal fun SrxConfirmDialog(
     confirmText: String = "确认",
     danger: Boolean = false,
 ) {
+  if (isSrxThemeCoui()) {
+    val dark = isSrxDarkTheme()
+    val windowBackdrop = if (LocalCouiBlurEnabled.current) rememberCouiWindowBackdrop() else null
+    val confirmColors =
+        if (danger) {
+          val error = srxColorScheme.error
+          CouiButtonDefaults.secondaryColors(dark)
+              .copy(
+                  content = error,
+                  disabledContent = error.copy(alpha = 0.38f),
+              )
+        } else {
+          null
+        }
+    CouiDialog(
+        visible = show,
+        onDismissRequest = onDismiss,
+        title = title,
+        message = summary,
+        confirmAction =
+            CouiDialogAction(
+                text = confirmText,
+                onClick = onConfirm,
+                style = if (danger) CouiButtonStyle.Secondary else CouiButtonStyle.Primary,
+                colors = confirmColors,
+            ),
+        dismissAction = CouiDialogAction(text = cancelText, onClick = onDismiss),
+        placement = CouiDialogPlacement.Bottom,
+        backdrop = windowBackdrop,
+        material = if (windowBackdrop != null) CouiDialogDefaults.material(dark) else null,
+    )
+    return
+  }
   CenteredDialog(title = title, summary = summary, show = show, onDismiss = onDismiss) {
-    // 两个主题统一用同一套 44dp 按钮：此前 COUI 走 DialogButtonBar，其行高与
-    // 模板弹窗的取消/保存不一致，肉眼就是"这个弹窗的按钮偏高/偏矮"。
+    // Miuix：与 GlassDialog 配套的 48dp 操作按钮。
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
       GlassTextButton(cancelText, onDismiss, modifier = Modifier.weight(1f))
       GlassTextButton(
@@ -1318,12 +1546,8 @@ internal fun srxRememberListState(key: String): LazyListState {
 
 /**
  * 「标题 + 当前值 + 下拉」设置行，按主题分派：
- * - COUI：官方 `OverlayDropdownMenu`——行布局、弹层面板、进出场、选中态全由库负责；
+ * - COUI：统一设置行 + 官方 `Menu`，弹层由窗口源驱动；
  * - Miuix：官方 `GlassDropdownPreference`（玻璃弹层）。
- *
- * 之前两套主题都用 Miuix 的玻璃下拉：在 COUI 主题下它要在 COUI 的录制层里再录一次 backdrop， RenderNode 递归到几百层，点开就栈溢出闪退。
- *
- * 官方 COUI 下拉行没有「行尾显示当前值」的槽位，当前值放在它的 summary 位（标题下方小灰字）。
  */
 @Composable
 internal fun SrxDropdownRow(
@@ -1334,25 +1558,35 @@ internal fun SrxDropdownRow(
     startAction: (@Composable () -> Unit)? = null,
 ) {
   if (isSrxThemeCoui()) {
-    val entry =
-        remember(items, selectedIndex) {
-          io.github.suqi8.coui.kmp.basic.DropdownEntry(
-              items =
-                  items.mapIndexed { index, text ->
-                    io.github.suqi8.coui.kmp.basic.DropdownItem(
-                        text = text,
-                        selected = index == selectedIndex,
-                        onClick = { onSelectedIndexChange(index) },
-                    )
-                  }
-          )
-        }
-    io.github.suqi8.coui.kmp.menu.OverlayDropdownMenu(
-        entry = entry,
-        title = title,
-        summary = items.getOrNull(selectedIndex),
-        startAction = startAction,
-    )
+    var expanded by remember { mutableStateOf(false) }
+    // 设置行是触点锚定：不传边距的 rememberCouiMenuAnchor() 才会按真实触点定位；
+    // 传边距会切到「编辑按钮居中」模式，弹层会固定居中在整行/屏幕中间，不跟手。
+    val menuAnchor = rememberCouiMenuAnchor()
+    Column(Modifier.fillMaxWidth()) {
+      CouiSettingRow(
+          title = title,
+          leading = startAction,
+          value = items.getOrNull(selectedIndex).orEmpty(),
+          showChevron = true,
+          // 必须走 anchor.open 记录本次按下的触点；直接 expanded = true 拿不到触点坐标。
+          onClick = { menuAnchor.open { expanded = true } },
+          modifier = Modifier.couiMenuAnchor(menuAnchor),
+      )
+      CouiMenu(
+          expanded = expanded,
+          onDismissRequest = { expanded = false },
+          items =
+              items.mapIndexed { index, text ->
+                CouiMenuItem(value = index, text = text, selected = index == selectedIndex)
+              },
+          onItemClick = { item ->
+            expanded = false
+            if (item.value != selectedIndex) onSelectedIndexChange(item.value)
+          },
+          showSelectionCheckmark = true,
+          anchor = menuAnchor,
+      )
+    }
     return
   }
   val backdrop = LocalSrxOverlayBackdrop.current ?: LocalSrxBackdrop.current

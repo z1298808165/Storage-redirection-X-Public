@@ -9,11 +9,13 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -26,8 +28,9 @@ import org.srx.manager.SettingGroup
 import org.srx.manager.SrxProgressiveListPage
 import org.srx.manager.data.UiPreferences
 import org.srx.manager.data.UpdateChannel
-import org.srx.manager.ui.theme.SrxIcons
-import top.yukonga.miuix.kmp.basic.Text
+import org.srx.manager.ui.theme.SrxIcon
+import org.srx.manager.ui.theme.SrxShapes
+import org.srx.manager.ui.theme.SrxText as Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -58,7 +61,7 @@ internal fun UpdateScreen(
         item {
           CompactSwitchRow(
               title = "启动时检查更新",
-              icon = SrxIcons.Refresh,
+              icon = SrxIcon.Refresh,
               checked = prefs.autoCheckUpdates,
               onCheckedChange = onAutoCheckUpdates,
           )
@@ -66,7 +69,7 @@ internal fun UpdateScreen(
         item {
           SettingMenuRow(
               title = "更新通道",
-              leading = { SettingsRowIcon(SrxIcons.Settings) },
+              leading = { SettingsRowIcon(SrxIcon.Settings) },
               value = updateChannelLabel(prefs.updateChannel),
               options = UpdateChannelOptions,
               selected = prefs.updateChannel,
@@ -134,7 +137,10 @@ private fun RepositoryCard(
     onClick: () -> Unit,
 ) {
   GlassCard(
-      modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+      modifier =
+          Modifier.fillMaxWidth()
+              .clip(RoundedCornerShape(SrxShapes.card))
+              .clickable(onClick = onClick),
       insideMargin = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
   ) {
     Text(

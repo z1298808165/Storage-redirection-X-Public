@@ -5,9 +5,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -26,7 +24,8 @@ import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.srx.manager.CenteredDialog
-import org.srx.manager.GlassTextButton
+import org.srx.manager.SrxDialogButton
+import org.srx.manager.SrxDialogButtonRole
 import org.srx.manager.srxSuccessColor
 import org.srx.manager.srxWarningColor
 import org.srx.manager.ui.theme.LocalSrxColorScheme
@@ -248,22 +247,10 @@ internal fun ConfirmDeleteDialog(
       title = title,
       summary = "将删除：$subject",
       onDismiss = onDismiss,
-  ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-      Box(Modifier.weight(1f)) {
-        GlassTextButton("取消", onClick = onDismiss, modifier = Modifier.fillMaxWidth())
-      }
-      Box(Modifier.weight(1f)) {
-        GlassTextButton(
-            confirmText,
-            onClick = onConfirm,
-            modifier = Modifier.fillMaxWidth(),
-            danger = true,
-        )
-      }
-    }
-  }
+      actions =
+          listOf(
+              SrxDialogButton("取消", onDismiss),
+              SrxDialogButton(confirmText, onConfirm, role = SrxDialogButtonRole.Danger),
+          ),
+  )
 }

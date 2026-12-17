@@ -21,17 +21,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.itos.coui.button.Button as CouiButton
+import com.itos.coui.button.CouiButtonDefaults
+import com.itos.coui.button.CouiButtonStyle
+import com.itos.coui.text.CouiTextKind
+import com.itos.coui.text.Text as CouiText
 import org.srx.manager.CenteredDialog
 import org.srx.manager.GlassCard
-import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
 import org.srx.manager.SectionTitle
 import org.srx.manager.SettingGroup
+import org.srx.manager.SrxDialogButton
+import org.srx.manager.SrxDialogButtonRole
 import org.srx.manager.SrxProgressiveListPage
 import org.srx.manager.data.AppConfig
 import org.srx.manager.data.ConfigDir
@@ -43,27 +48,58 @@ import org.srx.manager.data.parseMonitorBackendReason
 import org.srx.manager.srxSuccessColor
 import org.srx.manager.ui.AppUiState
 import org.srx.manager.ui.component.ShatterRow
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.theme.SrxIcon
 import org.srx.manager.ui.theme.SrxRowMetrics
 import org.srx.manager.ui.theme.SrxShapes
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.Text
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
+import org.srx.manager.ui.theme.isSrxDarkTheme
+import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 private fun BackupActionButton(
     text: String,
-    icon: ImageVector,
+    icon: SrxIcon,
     tint: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-  // 备份/还原是「实心填充按钮」，直接用官方 Button，不再手写 Row + 背景 + clickable：
-  // 按压反馈、禁用态、最小高度、内边距交给库。
-  // COUI 分支不用 COUI 的 CouiButton：它在库里是 internal，外部调用不了；COUI 主题本身
-  // 已经套了一层带 COUI 色板的 MiuixTheme，这里渲染出来就是 COUI 的强调色/中性色。
+  if (isSrxThemeCoui()) {
+    val dark = isSrxDarkTheme()
+    CouiButton(
+        modifier = modifier.height(46.dp),
+        onClick = onClick,
+        style = CouiButtonStyle.Secondary,
+        colors =
+            CouiButtonDefaults.secondaryColors(dark)
+                .copy(
+                    surface = tint.copy(alpha = if (dark) 0.18f else 0.14f),
+                    content = tint,
+                    disabledSurface = tint.copy(alpha = 0.07f),
+                    disabledContent = tint.copy(alpha = 0.38f),
+                ),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+      // 全尺寸 46dp 胶囊按钮沿用 COUI 官方 Button 的 20dp 图标档。
+      SrxThemeIcon(
+          icon = icon,
+          contentDescription = null,
+          tint = tint,
+          modifier = Modifier.size(20.dp),
+      )
+      Spacer(Modifier.width(8.dp))
+      CouiText(text = text, kind = CouiTextKind.Button, color = tint, maxLines = 1)
+    }
+    return
+  }
   val label: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
-    Icon(icon, contentDescription = text, tint = tint, modifier = Modifier.size(17.dp))
+    SrxThemeIcon(
+        icon = icon,
+        contentDescription = text,
+        tint = tint,
+        modifier = Modifier.size(17.dp),
+    )
     Spacer(Modifier.width(8.dp))
     Text(
         text,
@@ -149,7 +185,7 @@ internal fun SettingsScreen(
       verticalArrangement = Arrangement.spacedBy(SrxRowMetrics.groupSpacing()),
       actions = {
         RoundIconAction(
-            icon = SrxIcons.File,
+            icon = SrxIcon.File,
             contentDescription = "导出日志包",
             onClick = onDiagnosticExport,
         )
@@ -162,7 +198,7 @@ internal fun SettingsScreen(
           CompactSwitchRow(
               title = "文件监视",
               // 和底栏「监视」同一颗图标，保持统一。
-              icon = SrxIcons.Notes,
+              icon = SrxIcon.Notes,
               checked = global.fileMonitorEnabled,
               onCheckedChange = { onGlobal(global.copy(fileMonitorEnabled = it)) },
           )
@@ -176,7 +212,7 @@ internal fun SettingsScreen(
                 val target = if (index == 1) "ebpf" else "inotify"
                 if (target != global.monitorBackend) pendingMonitorBackend = target
               },
-              startAction = { SettingsRowIcon(SrxIcons.Tune) },
+              startAction = { SettingsRowIcon(SrxIcon.Tune) },
           )
         }
         // 实际生效后端只在配置为 eBPF 时才有展示价值（inotify 恒为 inotify）；
@@ -189,7 +225,7 @@ internal fun SettingsScreen(
         item {
           CompactSwitchRow(
               title = "Fuse Fixer",
-              icon = SrxIcons.Security2,
+              icon = SrxIcon.Security2,
               checked = global.fuseFixEnabled,
               onCheckedChange = { onGlobal(global.copy(fuseFixEnabled = it)) },
           )
@@ -197,7 +233,7 @@ internal fun SettingsScreen(
         item {
           CompactSwitchRow(
               title = "详细日志",
-              icon = SrxIcons.File,
+              icon = SrxIcon.File,
               checked = global.verboseLoggingEnabled,
               onCheckedChange = { onGlobal(global.copy(verboseLoggingEnabled = it)) },
           )
@@ -205,7 +241,7 @@ internal fun SettingsScreen(
         item {
           CompactSwitchRow(
               title = "新应用自动重定向",
-              icon = SrxIcons.ToggleControlShortcut,
+              icon = SrxIcon.ToggleControlShortcut,
               checked = global.autoEnableRedirectForNewApps,
               onCheckedChange = ::updateAutoEnable,
               showDivider = !global.autoEnableRedirectForNewApps,
@@ -225,7 +261,7 @@ internal fun SettingsScreen(
         item {
           CompactSwitchRow(
               title = "配置操作即时保存",
-              icon = SrxIcons.Update,
+              icon = SrxIcon.Update,
               checked = global.appConfigAutoSave,
               onCheckedChange = { onGlobal(global.copy(appConfigAutoSave = it)) },
               showDivider = false,
@@ -239,7 +275,7 @@ internal fun SettingsScreen(
         item {
           SettingSelectRow(
               title = "主题与外观",
-              leading = { SettingsRowIcon(SrxIcons.Background) },
+              leading = { SettingsRowIcon(SrxIcon.Background) },
               value = themeModeLabel(prefs.themeMode),
               onClick = onOpenTheme,
               showDivider = false,
@@ -265,7 +301,7 @@ internal fun SettingsScreen(
               onAdd = { editingTemplate = newTemplateDraft() },
               // 这里是"新建一条模板"（会打开编辑弹窗），用文档+笔的 CopyEditPoint；
               // 路径映射那种"再加一行输入"仍用加号（默认值）。
-              addIcon = SrxIcons.CopyEdit,
+              addIcon = SrxIcon.CopyEdit,
           )
           if (state.templates.isEmpty()) {
             EmptyConfigHint("还没有配置模板，可从应用配置页保存当前配置为模板")
@@ -328,14 +364,14 @@ internal fun SettingsScreen(
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
               BackupActionButton(
                   text = "备份",
-                  icon = SrxIcons.Download,
+                  icon = SrxIcon.Download,
                   tint = MiuixTheme.colorScheme.primary,
                   onClick = onBackupExport,
                   modifier = Modifier.weight(1f),
               )
               BackupActionButton(
                   text = "还原",
-                  icon = SrxIcons.Import,
+                  icon = SrxIcon.Import,
                   tint = srxSuccessColor(),
                   onClick = onBackupImport,
                   modifier = Modifier.weight(1f),
@@ -382,40 +418,55 @@ internal fun SettingsScreen(
       summary = "当前还没有配置模板。继续开启后，新安装应用会默认只开启重定向，不会附加允许路径、沙盒路径或映射规则。",
       show = showAutoTemplateEmptyEnable,
       onDismiss = { showAutoTemplateEmptyEnable = false },
-  ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-      GlassTextButton("取消", { showAutoTemplateEmptyEnable = false }, modifier = Modifier.weight(1f))
-      GlassTextButton(
-          "继续开启",
-          {
-            showAutoTemplateEmptyEnable = false
-            onGlobal(
-                global.copy(autoEnableRedirectForNewApps = true, autoEnableNewAppsTemplateId = "")
-            )
-          },
-          modifier = Modifier.weight(1f),
-          primary = true,
-      )
-    }
-  }
+      actions =
+          listOf(
+              SrxDialogButton("取消", { showAutoTemplateEmptyEnable = false }),
+              SrxDialogButton(
+                  "继续开启",
+                  {
+                    showAutoTemplateEmptyEnable = false
+                    onGlobal(
+                        global.copy(
+                            autoEnableRedirectForNewApps = true,
+                            autoEnableNewAppsTemplateId = "",
+                        )
+                    )
+                  },
+                  SrxDialogButtonRole.Primary,
+              ),
+          ),
+  )
   CenteredDialog(
       title = "没有可选模板",
       summary = "模板库为空，新安装应用会默认只开启重定向。可以先在配置模板中添加模板，再回来选择。",
       show = showAutoTemplateEmptyInfo,
       onDismiss = { showAutoTemplateEmptyInfo = false },
-  ) {
-    GlassTextButton(
-        "知道了",
-        { showAutoTemplateEmptyInfo = false },
-        modifier = Modifier.fillMaxWidth(),
-        primary = true,
-    )
-  }
+      actions =
+          listOf(
+              SrxDialogButton(
+                  "知道了",
+                  { showAutoTemplateEmptyInfo = false },
+                  SrxDialogButtonRole.Primary,
+              )
+          ),
+  )
   pendingMonitorBackend?.let { target ->
     CenteredDialog(
         title = "切换监视采集方式",
         show = true,
         onDismiss = { pendingMonitorBackend = null },
+        actions =
+            listOf(
+                SrxDialogButton("取消", { pendingMonitorBackend = null }),
+                SrxDialogButton(
+                    "确认切换",
+                    {
+                      pendingMonitorBackend = null
+                      onGlobal(global.copy(monitorBackend = target))
+                    },
+                    SrxDialogButtonRole.Primary,
+                ),
+            ),
     ) {
       Column(Modifier.fillMaxWidth()) {
         Text(
@@ -433,19 +484,6 @@ internal fun SettingsScreen(
             fontSize = 11.sp,
             lineHeight = 15.sp,
         )
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-          GlassTextButton("取消", { pendingMonitorBackend = null }, modifier = Modifier.weight(1f))
-          GlassTextButton(
-              "确认切换",
-              {
-                pendingMonitorBackend = null
-                onGlobal(global.copy(monitorBackend = target))
-              },
-              modifier = Modifier.weight(1f),
-              primary = true,
-          )
-        }
       }
     }
   }
@@ -473,29 +511,29 @@ internal fun SettingsScreen(
             },
         show = true,
         onDismiss = { deleteTemplate = null },
-    ) {
-      if (templateInUse) {
-        GlassTextButton(
-            "知道了",
-            { deleteTemplate = null },
-            modifier = Modifier.fillMaxWidth(),
-            primary = true,
-        )
-      } else {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-          GlassTextButton("取消", { deleteTemplate = null }, modifier = Modifier.weight(1f))
-          GlassTextButton(
-              "删除",
-              {
-                shatteringTemplateId = template.id
-                deleteTemplate = null
-              },
-              modifier = Modifier.weight(1f),
-              danger = true,
-          )
-        }
-      }
-    }
+        actions =
+            if (templateInUse) {
+              listOf(
+                  SrxDialogButton(
+                      "知道了",
+                      { deleteTemplate = null },
+                      SrxDialogButtonRole.Primary,
+                  )
+              )
+            } else {
+              listOf(
+                  SrxDialogButton("取消", { deleteTemplate = null }),
+                  SrxDialogButton(
+                      "删除",
+                      {
+                        shatteringTemplateId = template.id
+                        deleteTemplate = null
+                      },
+                      SrxDialogButtonRole.Danger,
+                  ),
+              )
+            },
+    )
   }
 }
 

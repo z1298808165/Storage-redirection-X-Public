@@ -1,8 +1,5 @@
 package org.srx.manager.ui.screen
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -14,9 +11,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import org.srx.manager.CenteredDialog
-import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
 import org.srx.manager.SettingGroup
+import org.srx.manager.SrxDialogButton
+import org.srx.manager.SrxDialogButtonRole
 import org.srx.manager.SrxProgressiveListPage
 import org.srx.manager.SrxTextField
 import org.srx.manager.data.AppConfig
@@ -25,7 +23,7 @@ import org.srx.manager.data.InstalledApp
 import org.srx.manager.data.UiPreferences
 import org.srx.manager.data.UserProfile
 import org.srx.manager.ui.AppUiState
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.theme.SrxIcon
 
 @Composable
 private fun TemplateNameDialog(
@@ -41,25 +39,19 @@ private fun TemplateNameDialog(
       title = title,
       show = show,
       onDismiss = onDismiss,
+      actions =
+          listOf(
+              SrxDialogButton("取消", onDismiss),
+              SrxDialogButton(confirmText, { onConfirm(name.trim()) }, SrxDialogButtonRole.Primary),
+          ),
   ) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-      SrxTextField(
-          value = name,
-          onValueChange = { name = it.take(48) },
-          label = "模板名称",
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
-      )
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        GlassTextButton("取消", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton(
-            confirmText,
-            { onConfirm(name.trim()) },
-            modifier = Modifier.weight(1f),
-            primary = true,
-        )
-      }
-    }
+    SrxTextField(
+        value = name,
+        onValueChange = { name = it.take(48) },
+        label = "模板名称",
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
   }
 }
 
@@ -115,12 +107,12 @@ internal fun AppConfigScreen(
       topSpacing = 8.dp,
       actions = {
         RoundIconAction(
-            icon = SrxIcons.Tune,
+            icon = SrxIcon.Tune,
             contentDescription = "配置模板",
             onClick = { showTemplateActions = true },
         )
         RoundIconAction(
-            icon = SrxIcons.Delete,
+            icon = SrxIcon.Delete,
             contentDescription = "删除配置",
             onClick = { confirmDelete = true },
             danger = true,
@@ -128,7 +120,7 @@ internal fun AppConfigScreen(
         )
         if (!state.dashboard.globalConfig.appConfigAutoSave) {
           RoundIconAction(
-              icon = SrxIcons.Ok,
+              icon = SrxIcon.Ok,
               contentDescription = "保存配置",
               onClick = onSave,
           )
@@ -242,47 +234,44 @@ internal fun AppConfigScreen(
       summary = "确认删除 ${app.label} 的配置？此操作会移除对应 JSON 文件。",
       show = confirmDelete,
       onDismiss = { confirmDelete = false },
-  ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-      GlassTextButton("取消", { confirmDelete = false }, modifier = Modifier.weight(1f))
-      GlassTextButton(
-          "删除",
-          {
-            confirmDelete = false
-            onDelete()
-          },
-          modifier = Modifier.weight(1f),
-          danger = true,
-      )
-    }
-  }
+      actions =
+          listOf(
+              SrxDialogButton("取消", { confirmDelete = false }),
+              SrxDialogButton(
+                  "删除",
+                  {
+                    confirmDelete = false
+                    onDelete()
+                  },
+                  SrxDialogButtonRole.Danger,
+              ),
+          ),
+  )
 
   CenteredDialog(
       title = "配置模板",
       summary = "将当前应用配置保存为模板，或用已有模板覆盖当前应用配置。",
       show = showTemplateActions,
       onDismiss = { showTemplateActions = false },
-  ) {
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-      GlassTextButton(
-          "应用已有模板",
-          {
-            showTemplateActions = false
-            showApplyTemplate = true
-          },
-          modifier = Modifier.fillMaxWidth(),
-      )
-      GlassTextButton(
-          "保存为模板",
-          {
-            showTemplateActions = false
-            showSaveTemplate = true
-          },
-          modifier = Modifier.fillMaxWidth(),
-          primary = true,
-      )
-    }
-  }
+      actions =
+          listOf(
+              SrxDialogButton(
+                  "应用已有模板",
+                  {
+                    showTemplateActions = false
+                    showApplyTemplate = true
+                  },
+              ),
+              SrxDialogButton(
+                  "保存为模板",
+                  {
+                    showTemplateActions = false
+                    showSaveTemplate = true
+                  },
+                  SrxDialogButtonRole.Primary,
+              ),
+          ),
+  )
   TemplateNameDialog(
       show = showSaveTemplate,
       title = "保存为模板",
@@ -310,19 +299,18 @@ internal fun AppConfigScreen(
         summary = "将模板“${template.name}”应用到 ${app.label}，当前配置会被覆盖。",
         show = true,
         onDismiss = { pendingTemplate = null },
-    ) {
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        GlassTextButton("取消", { pendingTemplate = null }, modifier = Modifier.weight(1f))
-        GlassTextButton(
-            "应用",
-            {
-              onApplyTemplate(template.id)
-              pendingTemplate = null
-            },
-            modifier = Modifier.weight(1f),
-            primary = true,
-        )
-      }
-    }
+        actions =
+            listOf(
+                SrxDialogButton("取消", { pendingTemplate = null }),
+                SrxDialogButton(
+                    "应用",
+                    {
+                      onApplyTemplate(template.id)
+                      pendingTemplate = null
+                    },
+                    SrxDialogButtonRole.Primary,
+                ),
+            ),
+    )
   }
 }

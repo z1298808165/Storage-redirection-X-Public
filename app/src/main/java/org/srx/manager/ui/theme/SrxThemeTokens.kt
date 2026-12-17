@@ -4,7 +4,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -14,9 +13,8 @@ import top.yukonga.miuix.kmp.material.isRenderEffectSupported
 /**
  * 主题取色的唯一入口。
  *
- * 两个主题现在共用同一份色板（[LocalSrxColorScheme]）：强调色来自 seed.primary， 中性面来自 seed.surface 系列，COUI
- * 侧只把这些槽位映射过去。因此组件里不该再出现 `if (themeStyle == Coui) COUITheme.colorScheme.x else
- * LocalSrxColorScheme.y` 这种分支 ——那等于把同一件事实现了两遍，改一处漏一处，正是面板颜色越调越乱的来源。
+ * 两个主题各自遵循原生配色规范，再通过 [LocalSrxColorScheme] 暴露同一组项目语义槽位： Miuix 来自 `ThemeController`，COUI 来自
+ * `CouiPresets` 的角色映射。组件不应分别读取两套库的色板， 否则改一处漏一处，正是面板颜色越调越乱的来源。
  */
 @Composable @ReadOnlyComposable fun srxSurfaceColor(): Color = LocalSrxColorScheme.current.surface
 
@@ -66,16 +64,11 @@ fun srxElevatedSurfaceColor(): Color = LocalSrxColorScheme.current.surfaceContai
  */
 @Composable
 fun srxPageBackgroundColor(): Color {
-  val surface = LocalSrxColorScheme.current.surface
-  if (isSrxThemeCoui()) {
-    // COUI：底色带一层强调色相（Eta 那种"浅蓝白"），与 Miuix 的中性灰一眼可分。
-    val accent = LocalSrxColorScheme.current.primary
-    return if (isSrxDarkTheme()) lerp(lerp(surface, Color.Black, 0.18f), accent, 0.14f)
-    else lerp(lerp(surface, Color.Black, 0.03f), accent, 0.07f)
-  }
+  // COUI：直接使用 CouiTheme 预设的页面底色（浅色 #F0F1F2 / 深色纯黑），不额外叠强调色。
+  if (isSrxThemeCoui()) return LocalSrxColorScheme.current.background
   // 与官方一致：页面底 = Scaffold 默认的 containerColor = colorScheme.surface
   // （浅色 #F7F7F7、深色纯黑），卡片 = surfaceContainer（白 / #242424）。
-  return surface
+  return LocalSrxColorScheme.current.surface
 }
 
 /** 列表行度量：Eta 两套风格的密度不同 —— COUI 更紧凑（行更矮、图标更小、字号更小）， Miuix 更宽松。布局结构完全一致，只有这些数值按风格取不同档。 */

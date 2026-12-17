@@ -3,6 +3,7 @@ package org.srx.manager.ui.screen
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -12,20 +13,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.itos.coui.button.Button as CouiButton
+import com.itos.coui.button.CouiButtonStyle
 import org.srx.manager.data.UserProfile
 import org.srx.manager.glassSurfaceColor
 import org.srx.manager.ui.component.LiquidSwitch
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.coui.CouiSwitchSettingRow
+import org.srx.manager.ui.theme.SrxIcon
 import org.srx.manager.ui.theme.SrxRowMetrics
+import org.srx.manager.ui.theme.SrxThemeIcon
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
 import org.srx.manager.ui.theme.isSrxThemeCoui
 import org.srx.manager.ui.theme.srxAccentColor
-import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 
 internal val DisabledDefaultProfile = UserProfile(enabled = false)
@@ -38,24 +41,19 @@ internal fun CompactSwitchRow(
     title: String,
     // 副标题改为可选：Eta 风格的列表行只保留图标 + 标题。
     summary: String? = null,
-    icon: ImageVector? = null,
+    icon: SrxIcon? = null,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     showDivider: Boolean = true,
 ) {
-  val couiHaptics = LocalHapticFeedback.current
   if (isSrxThemeCoui()) {
-    // 文档规则 4：直接用与 ColorOS 控件一一对应的官方组件，
-    // 按压高光、行内边距、分隔线位置、文字样式都由 COUI 负责。
-    io.github.suqi8.coui.kmp.preference.SwitchPreference(
-        checked = checked,
-        onCheckedChange = { next ->
-          couiHaptics.performHapticFeedback(HapticFeedbackType.LongPress)
-          onCheckedChange(next)
-        },
+    // COUI：行与开关共用同一交互源，由官方 Item/Switch 负责按压、拖动和语义。
+    CouiSwitchSettingRow(
         title = title,
         summary = summary,
-        startAction = icon?.let { { SettingsRowIcon(it) } },
+        icon = icon?.let { image -> { SettingsRowIcon(image) } },
+        checked = checked,
+        onCheckedChange = onCheckedChange,
     )
     return
   }
@@ -93,24 +91,25 @@ internal fun CompactSwitchRow(
 /** 设置行左侧的图标底座：强调色 12% 圆角块 + 强调色图标，两个主题共用。 */
 @Composable
 internal fun SettingsRowIcon(
-    icon: ImageVector,
+    icon: SrxIcon,
     size: Dp? = null,
     radius: Dp? = null,
 ) {
-  val iconBox = size ?: SrxRowMetrics.iconSize()
   if (isSrxThemeCoui()) {
-    // Eta 的 COUI 行是裸图标（24dp、强调色、无底座）；Miuix 行才有圆角底座，
-    // 这是两套风格最直观的差异之一。
-    Box(Modifier.size(iconBox), contentAlignment = Alignment.Center) {
-      Icon(
-          imageVector = icon,
+    // Eta 的 COUI 行是裸图标（统一 24dp、强调色、无底座）；调用方传入的 22dp 等尺寸只服务
+    // Miuix 的底座档位，COUI 不再缩放，避免同一列表里图标有大有小。
+    val couiBox = SrxRowMetrics.iconSize()
+    Box(Modifier.size(couiBox), contentAlignment = Alignment.Center) {
+      SrxThemeIcon(
+          modifier = Modifier.size(couiBox),
+          icon = icon,
           contentDescription = null,
           tint = srxAccentColor(),
-          modifier = Modifier.size(iconBox),
       )
     }
     return
   }
+  val iconBox = size ?: SrxRowMetrics.iconSize()
   Box(
       modifier =
           Modifier.size(iconBox)
@@ -118,8 +117,8 @@ internal fun SettingsRowIcon(
               .background(srxAccentColor().copy(alpha = 0.12f)),
       contentAlignment = Alignment.Center,
   ) {
-    Icon(
-        imageVector = icon,
+    SrxThemeIcon(
+        icon = icon,
         contentDescription = null,
         tint = srxAccentColor(),
         modifier = Modifier.size(18.dp),
@@ -130,11 +129,27 @@ internal fun SettingsRowIcon(
 /** 与 [SettingsRowIcon] 同形状的方形图标按钮：用于卡片标题右侧的「＋」等动作，避免出现圆形按钮。 */
 @Composable
 internal fun RowIconAction(
-    icon: ImageVector,
+    icon: SrxIcon,
     contentDescription: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+  if (isSrxThemeCoui()) {
+    CouiButton(
+        modifier = modifier.size(32.dp),
+        onClick = onClick,
+        style = CouiButtonStyle.Secondary,
+        contentPadding = PaddingValues(0.dp),
+    ) {
+      SrxThemeIcon(
+          modifier = Modifier.size(18.dp),
+          icon = icon,
+          contentDescription = contentDescription,
+          tint = srxAccentColor(),
+      )
+    }
+    return
+  }
   // 行内小图标按钮（模板库/路径映射的「+」等）统一走官方 IconButton：
   // 底色、圆角、按压缩放由库负责；需要玻璃质感时由外层卡片提供，不再单独画一层。
   IconButton(
@@ -147,8 +162,8 @@ internal fun RowIconAction(
       minWidth = 32.dp,
       minHeight = 32.dp,
   ) {
-    Icon(
-        imageVector = icon,
+    SrxThemeIcon(
+        icon = icon,
         contentDescription = contentDescription,
         tint = srxAccentColor(),
         modifier = Modifier.size(18.dp),
@@ -164,6 +179,15 @@ internal fun RowIconAction(
  */
 @Composable
 internal fun SrxRowChevron(tint: Color, modifier: Modifier = Modifier) {
+  if (isSrxThemeCoui()) {
+    SrxThemeIcon(
+        icon = SrxIcon.ChevronForward,
+        contentDescription = null,
+        tint = tint,
+        modifier = modifier.size(width = 12.dp, height = 24.dp),
+    )
+    return
+  }
   Box(
       modifier =
           modifier
@@ -175,8 +199,8 @@ internal fun SrxRowChevron(tint: Color, modifier: Modifier = Modifier) {
               ),
       contentAlignment = Alignment.Center,
   ) {
-    Icon(
-        imageVector = SrxIcons.ChevronForward,
+    SrxThemeIcon(
+        icon = SrxIcon.ChevronForward,
         contentDescription = null,
         tint = tint,
         modifier = Modifier.size(18.dp),

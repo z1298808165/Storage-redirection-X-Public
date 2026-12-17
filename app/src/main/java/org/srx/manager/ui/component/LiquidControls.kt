@@ -20,7 +20,9 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
+import com.itos.coui.switch.Switch as CouiSwitch
 import org.srx.manager.LocalSrxBackdrop
+import org.srx.manager.ui.coui.couiCardFill
 import org.srx.manager.ui.liquid.lens
 import org.srx.manager.ui.liquid.vibrancy
 import org.srx.manager.ui.theme.isSrxDarkTheme
@@ -52,6 +54,9 @@ internal fun Modifier.liquidGlassControl(
     chromaticAberration: Float = 0.28f,
     highlightAlpha: Float = 0.6f,
 ): Modifier {
+  if (isSrxThemeCoui()) {
+    return this.clip(shape).background(couiCardFill(), shape)
+  }
   val effectsSupported = srxGlassSupported()
   val liquid = isSrxLiquidGlassEnabled() && effectsSupported
   val backdrop = LocalSrxBackdrop.current
@@ -123,10 +128,10 @@ internal fun LiquidSwitch(
   // 两套主题各用各自的官方开关，不再自绘液态开关：
   // Miuix 的 Switch 已内置弹簧拖动动画；COUI 的滑块更宽、轨道更扁，是 COUI 的原生形态。
   if (isSrxThemeCoui()) {
-    io.github.suqi8.coui.kmp.basic.Switch(
+    CouiSwitch(
+        modifier = modifier,
         checked = checked,
         onCheckedChange = toggleWithHaptic,
-        modifier = modifier,
         enabled = enabled,
     )
   } else {

@@ -7,13 +7,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.Text
+import org.srx.manager.ui.theme.SrxIcon
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
 
 /**
  * 悬浮动作条（[top.yukonga.miuix.kmp.glass.GlassFloatingToolbar] 等）里的单个动作：图标 + 文字竖排。
@@ -24,7 +24,7 @@ import top.yukonga.miuix.kmp.basic.Text
 @Composable
 fun BarActionButton(
     onClick: () -> Unit,
-    icon: ImageVector,
+    icon: SrxIcon,
     label: String,
     tint: Color,
     modifier: Modifier = Modifier,
@@ -42,8 +42,8 @@ fun BarActionButton(
         verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      Icon(
-          imageVector = icon,
+      SrxThemeIcon(
+          icon = icon,
           contentDescription = label,
           tint = tint,
           modifier = Modifier.size(24.dp),

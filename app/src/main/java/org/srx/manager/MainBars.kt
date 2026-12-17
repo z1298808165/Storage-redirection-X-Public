@@ -26,7 +26,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -39,17 +38,20 @@ import org.srx.manager.data.UiPreferences
 import org.srx.manager.ui.component.BarActionButton
 import org.srx.manager.ui.component.FloatingBottomBar
 import org.srx.manager.ui.component.FloatingBottomBarItem
+import org.srx.manager.ui.coui.CouiBottomNavigation
 import org.srx.manager.ui.liquid.BlurredBar
 import org.srx.manager.ui.screen.TemplatePickerDialog
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.theme.SrxIcon
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
+import org.srx.manager.ui.theme.isSrxThemeCoui
 import org.srx.manager.ui.theme.srxAccentColor
 import org.srx.manager.ui.theme.srxBarColor
+import org.srx.manager.ui.theme.srxIconVector
 import org.srx.manager.ui.theme.srxPrimaryTextColor
-import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.NavigationBar
 import top.yukonga.miuix.kmp.basic.NavigationBarDisplayMode
 import top.yukonga.miuix.kmp.basic.NavigationBarItem
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.glass.GlassFloatingToolbar
@@ -71,10 +73,26 @@ internal fun BottomNavigation(
 ) {
   val items = Page.entries
   val index = barSelectedIndex.coerceIn(0, items.lastIndex)
-  val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+  if (isSrxThemeCoui()) {
+    CouiBottomNavigation(
+        page,
+        barSelectedIndex,
+        onPageChange,
+        enabled,
+        prefs,
+        backdrop,
+        kyantBackdrop,
+    )
+    return
+  }
   // 底栏只在页面数变化时重建条目，避免每次重组都新建列表让玻璃面板重排。
+  val navIcons = items.map { srxIconVector(it.icon) }
   val navItems =
-      remember(items) { items.map { GlassNavigationItem(icon = it.icon, label = it.label) } }
+      remember(navIcons) {
+        items.mapIndexed { index, item ->
+          GlassNavigationItem(icon = navIcons[index], label = item.label)
+        }
+      }
 
   // 没有可采样的 backdrop 时液态档退回玻璃胶囊档（见 effectiveBottomBarStyle）。
   val style = effectiveBottomBarStyle(prefs.bottomBarStyle, backdrop)
@@ -95,7 +113,7 @@ internal fun BottomNavigation(
             NavigationBarItem(
                 selected = page == item,
                 onClick = { if (enabled) onPageChange(item) },
-                icon = item.icon,
+                icon = navIcons[item.ordinal],
                 label = item.label,
                 modifier = Modifier.weight(1f),
             )
@@ -121,48 +139,69 @@ internal fun BottomNavigation(
     }
 
     BottomBarStyle.Liquid -> {
-      Box(Modifier.fillMaxWidth()) {
-        FloatingBottomBar(
-            modifier =
-                Modifier.align(Alignment.BottomCenter)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {},
-                    )
-                    .padding(bottom = 12.dp + bottomInset),
-            selectedIndex = index,
-            onSelected = { if (enabled) onPageChange(items[it]) },
-            // 液态档只在有 backdrop 时进入（见上面的 style 兜底），这里可以安全断言。
-            backdrop = requireNotNull(backdrop),
-            kyantBackdrop = kyantBackdrop,
-            tabsCount = items.size,
-            isBlurEnabled = true,
-            isLiquidGlassEnabled = true,
+      LiquidBottomNavigationBar(
+          page = page,
+          barSelectedIndex = index,
+          onPageChange = onPageChange,
+          enabled = enabled,
+          backdrop = requireNotNull(backdrop),
+          kyantBackdrop = kyantBackdrop,
+      )
+    }
+  }
+}
+
+/** 三档底栏中由项目自绘的 iOS 液态玻璃底栏，Miuix 与 COUI 主题共用。 */
+@Composable
+internal fun LiquidBottomNavigationBar(
+    page: Page,
+    barSelectedIndex: Int,
+    onPageChange: (Page) -> Unit,
+    enabled: Boolean,
+    backdrop: Backdrop,
+    kyantBackdrop: KyantBackdrop?,
+) {
+  val items = Page.entries
+  val index = barSelectedIndex.coerceIn(0, items.lastIndex)
+  val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+  Box(Modifier.fillMaxWidth()) {
+    FloatingBottomBar(
+        modifier =
+            Modifier.align(Alignment.BottomCenter)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
+                .padding(bottom = 12.dp + bottomInset),
+        selectedIndex = index,
+        onSelected = { if (enabled) onPageChange(items[it]) },
+        backdrop = backdrop,
+        kyantBackdrop = kyantBackdrop,
+        tabsCount = items.size,
+        isBlurEnabled = true,
+        isLiquidGlassEnabled = true,
+    ) {
+      items.forEach { item ->
+        val selected = item == page
+        FloatingBottomBarItem(
+            onClick = { if (enabled) onPageChange(item) },
+            modifier = Modifier.defaultMinSize(minWidth = 76.dp).alpha(if (enabled) 1f else 0.52f),
         ) {
-          items.forEach { item ->
-            val selected = item == page
-            FloatingBottomBarItem(
-                onClick = { if (enabled) onPageChange(item) },
-                modifier =
-                    Modifier.defaultMinSize(minWidth = 76.dp).alpha(if (enabled) 1f else 0.52f),
-            ) {
-              Icon(
-                  imageVector = item.icon,
-                  contentDescription = item.label,
-                  tint = srxPrimaryTextColor(),
-              )
-              Text(
-                  text = item.label,
-                  fontSize = 11.sp,
-                  lineHeight = 14.sp,
-                  color = srxPrimaryTextColor(),
-                  fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                  maxLines = 1,
-                  overflow = TextOverflow.Visible,
-              )
-            }
-          }
+          SrxThemeIcon(
+              icon = item.icon,
+              contentDescription = item.label,
+              tint = srxPrimaryTextColor(),
+          )
+          Text(
+              text = item.label,
+              fontSize = 11.sp,
+              lineHeight = 14.sp,
+              color = srxPrimaryTextColor(),
+              fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Visible,
+          )
         }
       }
     }
@@ -225,7 +264,7 @@ internal fun AppBatchActionBar(
             NavigationBarItem(
                 selected = false,
                 onClick = action.onClick,
-                icon = action.icon,
+                icon = srxIconVector(action.icon),
                 label = action.label,
                 modifier = Modifier.weight(1f),
             )
@@ -297,7 +336,7 @@ internal fun AppBatchActionBar(
                 onClick = action.onClick,
                 modifier = Modifier.defaultMinSize(minWidth = 76.dp).alpha(itemAlpha),
             ) {
-              Icon(action.icon, contentDescription = null, tint = tint)
+              SrxThemeIcon(icon = action.icon, contentDescription = null, tint = tint)
               Text(
                   text = action.label,
                   fontSize = 11.sp,
@@ -341,7 +380,7 @@ internal fun effectiveBottomBarStyle(style: BottomBarStyle, backdrop: Backdrop?)
 
 /** 批量条上的一个动作。三种底栏样式、两套主题共用同一份定义——之前是四处复制，改文案要同步改四遍。 */
 internal class BatchAction(
-    val icon: ImageVector,
+    val icon: SrxIcon,
     val label: String,
     val destructive: Boolean = false,
     val bold: Boolean = false,
@@ -350,10 +389,10 @@ internal class BatchAction(
 
 /** 批量条的图标集：动作语义共用，Miuix 与 COUI 各有一套图标。 */
 internal class BatchActionIcons(
-    val ok: ImageVector,
-    val tune: ImageVector,
-    val selectAll: ImageVector,
-    val close: ImageVector,
+    val ok: SrxIcon,
+    val tune: SrxIcon,
+    val selectAll: SrxIcon,
+    val close: SrxIcon,
 )
 
 internal fun batchActions(
@@ -372,8 +411,8 @@ internal fun batchActions(
 
 internal val MiuixBatchActionIcons =
     BatchActionIcons(
-        ok = SrxIcons.Ok,
-        tune = SrxIcons.Tune,
-        selectAll = SrxIcons.SelectAll,
-        close = SrxIcons.Close,
+        ok = SrxIcon.Ok,
+        tune = SrxIcon.Tune,
+        selectAll = SrxIcon.SelectAll,
+        close = SrxIcon.Close,
     )

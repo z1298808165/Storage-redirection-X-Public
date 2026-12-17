@@ -1,8 +1,10 @@
 package org.srx.manager.ui.screen
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,9 +18,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -26,10 +30,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.srx.manager.GlassCard
 import org.srx.manager.RoundIconAction
+import org.srx.manager.rememberSrxLazyListOverscrollEffect
 import org.srx.manager.srxRememberListState
 import org.srx.manager.ui.effect.BgEffectBackground
-import org.srx.manager.ui.theme.SrxIcons
-import top.yukonga.miuix.kmp.basic.Text
+import org.srx.manager.ui.theme.SrxIcon
+import org.srx.manager.ui.theme.SrxShapes
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.isSrxThemeCoui
+import org.srx.manager.ui.theme.srxPageBackgroundColor
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
@@ -43,15 +51,13 @@ internal fun AboutScreen(onBack: () -> Unit) {
   val listState = srxRememberListState("about")
   val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
   val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-  BgEffectBackground(
-      dynamicBackground = effectBackground,
-      modifier = Modifier.fillMaxSize(),
-      isFullSize = true,
-      effectBackground = effectBackground,
-  ) {
+  val coui = isSrxThemeCoui()
+  val overscrollEffect = rememberSrxLazyListOverscrollEffect()
+  val content: @Composable BoxScope.() -> Unit = {
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize().overScrollVertical(),
+        modifier =
+            Modifier.fillMaxSize().then(if (coui) Modifier else Modifier.overScrollVertical()),
         contentPadding =
             PaddingValues(
                 top = topInset + 72.dp,
@@ -60,6 +66,7 @@ internal fun AboutScreen(onBack: () -> Unit) {
                 end = 16.dp,
             ),
         verticalArrangement = Arrangement.spacedBy(12.dp),
+        overscrollEffect = overscrollEffect,
     ) {
       item { AboutTitle("开源协议引用") }
       items(LicenseItems) { item -> LicenseCard(item, uriHandler::openUri) }
@@ -70,8 +77,19 @@ internal fun AboutScreen(onBack: () -> Unit) {
         modifier =
             Modifier.align(Alignment.TopStart).padding(start = 16.dp, top = topInset + 12.dp),
     ) {
-      RoundIconAction(SrxIcons.BackChevron, "返回", onBack, plain = true)
+      RoundIconAction(SrxIcon.BackChevron, "返回", onBack, plain = true)
     }
+  }
+  if (coui) {
+    Box(Modifier.fillMaxSize().background(srxPageBackgroundColor()), content = content)
+  } else {
+    BgEffectBackground(
+        dynamicBackground = effectBackground,
+        modifier = Modifier.fillMaxSize(),
+        isFullSize = true,
+        effectBackground = effectBackground,
+        content = content,
+    )
   }
 }
 
@@ -163,7 +181,7 @@ internal val LicenseItems =
             "https://github.com/androidx/androidx",
         ),
         LicenseItem("APP / UI", "Miuix", "Apache 2.0", "https://github.com/compose-miuix-ui/miuix"),
-        LicenseItem("APP / UI", "COUI", "Apache 2.0", "https://github.com/suqi8/coui"),
+        LicenseItem("APP / UI", "COUI-Kit", "MPL-2.0", "https://github.com/ItosEO/COUI-Kit"),
         LicenseItem(
             "APP / UI",
             "AndroidLiquidGlass / Backdrop",
@@ -199,7 +217,12 @@ internal val LicenseItems =
 @Composable
 private fun LicenseCard(item: LicenseItem, onOpen: (String) -> Unit) {
   GlassCard(
-      modifier = Modifier.fillMaxWidth().heightIn(min = 68.dp).clickable { onOpen(item.url) },
+      modifier =
+          Modifier.fillMaxWidth()
+              .heightIn(min = 68.dp)
+              // 先裁成卡片圆角再挂点击，避免按压态蒙层在圆角外露出直角。
+              .clip(RoundedCornerShape(SrxShapes.card))
+              .clickable { onOpen(item.url) },
       insideMargin = PaddingValues(horizontal = 16.dp, vertical = 11.dp),
   ) {
     Row(

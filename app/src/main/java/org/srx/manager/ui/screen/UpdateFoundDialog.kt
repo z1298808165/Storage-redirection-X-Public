@@ -29,9 +29,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.itos.coui.text.CouiTextKind
 import io.noties.markwon.Markwon
 import org.srx.manager.CenteredDialog
-import org.srx.manager.GlassTextButton
+import org.srx.manager.SrxDialogButton
+import org.srx.manager.SrxDialogButtonRole
 import org.srx.manager.data.ComponentUpdate
 import org.srx.manager.data.ReleaseNoteComponent
 import org.srx.manager.data.ReleaseNoteSection
@@ -39,7 +41,8 @@ import org.srx.manager.data.UpdateAvailability
 import org.srx.manager.data.UpdateChannel
 import org.srx.manager.data.UpdateComponent
 import org.srx.manager.data.parseReleaseNoteSections
-import top.yukonga.miuix.kmp.basic.Text
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -59,20 +62,35 @@ internal fun UpdateFoundDialog(
       }
   val notesMaxHeight =
       (LocalConfiguration.current.screenHeightDp.dp * 0.42f).coerceIn(180.dp, 360.dp)
-  CenteredDialog(show = true, onDismiss = onDismiss) {
+  // COUI 的 Dialog 已经把正文与 content 放进同一个滚动区；Miuix 的 GlassDialog 正文不滚动，
+  // 才需要给更新说明单独限高并加一层滚动。COUI 内再套 verticalScroll 会形成嵌套滚动，
+  // 说明区域吃掉手势后整张弹窗的正文会像卡住一样。
+  val notesModifier =
+      if (isSrxThemeCoui()) {
+        Modifier.fillMaxWidth()
+      } else {
+        Modifier.fillMaxWidth().heightIn(max = notesMaxHeight).verticalScroll(rememberScrollState())
+      }
+  CenteredDialog(
+      show = true,
+      // 标题必须交给 Dialog 自身的 title 槽：COUI 会把标题固定在滚动区上方，
+      // 手动写进 content 会跟随正文上滑并被弹窗上缘裁掉。
+      title = "发现新版本",
+      onDismiss = onDismiss,
+      actions =
+          listOf(
+              SrxDialogButton("稍后", onDismiss),
+              SrxDialogButton(
+                  "查看发布页",
+                  { onOpen(update.release.htmlUrl) },
+                  SrxDialogButtonRole.Primary,
+              ),
+          ),
+  ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Text(
-          "发现新版本",
-          // 不给色会落到 LocalContentColor 的默认黑，深色弹窗上看不见。
-          color = org.srx.manager.ui.theme.srxPrimaryTextColor(),
-          modifier = Modifier.fillMaxWidth(),
-          fontWeight = FontWeight.Black,
-          fontSize = 17.sp,
-          lineHeight = 21.sp,
-      )
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         update.appUpdate?.let { UpdateComponentRow("App", it) }
         update.moduleUpdate?.let { UpdateComponentRow("模块", it) }
@@ -88,12 +106,7 @@ internal fun UpdateFoundDialog(
         )
       }
       if (noteSections.isNotEmpty()) {
-        Box(
-            modifier =
-                Modifier.fillMaxWidth()
-                    .heightIn(max = notesMaxHeight)
-                    .verticalScroll(rememberScrollState()),
-        ) {
+        Box(modifier = notesModifier) {
           Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             noteSections.forEach { section ->
               Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -103,28 +116,13 @@ internal fun UpdateFoundDialog(
                     fontSize = 13.sp,
                     lineHeight = 17.sp,
                     fontWeight = FontWeight.Black,
+                    kind = CouiTextKind.GroupTitle,
                 )
                 ReleaseMarkdown(section.markdown)
               }
             }
           }
         }
-      }
-      // 不再单独渲染"下载 App/下载模块"直链按钮：两个资产都在同一个 Release 页里，
-      // 底部"查看发布页"已经是唯一入口；这排按钮放在 FlowRow 里没有宽度约束，会被
-      // CircleShape 裁成瘪掉的小胶囊（2026-11-29 实机截图）。保留底部两个按钮即可，
-      // 无论只更新其中一个组件还是两个都更新。
-      Row(
-          modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-          horizontalArrangement = Arrangement.spacedBy(12.dp),
-      ) {
-        GlassTextButton("稍后", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton(
-            "查看发布页",
-            { onOpen(update.release.htmlUrl) },
-            modifier = Modifier.weight(1f),
-            primary = true,
-        )
       }
     }
   }
@@ -150,6 +148,8 @@ private fun UpdateComponentRow(name: String, update: ComponentUpdate) {
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(10.dp),
   ) {
+    // COUI：组件名称为 ItemTitle（16sp Medium），版本号为 ItemValue（14sp），
+    // 与弹窗摘要 13sp / 徽标 12sp 拉开三级层次；Miuix 继续使用调用方字号与字重。
     Text(
         text = name,
         modifier = Modifier.width(40.dp),
@@ -157,6 +157,7 @@ private fun UpdateComponentRow(name: String, update: ComponentUpdate) {
         fontSize = 14.sp,
         lineHeight = 18.sp,
         fontWeight = FontWeight.Black,
+        kind = CouiTextKind.ItemTitle,
     )
     Text(
         text = update.fromVersion.displayVersion(update.component),
@@ -165,12 +166,14 @@ private fun UpdateComponentRow(name: String, update: ComponentUpdate) {
         lineHeight = 18.sp,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
+        kind = CouiTextKind.ItemValue,
     )
     Text(
         text = "→",
         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
         fontSize = 13.sp,
         lineHeight = 18.sp,
+        kind = CouiTextKind.ItemValue,
     )
     Text(
         text = update.toVersion.displayVersion(update.component),
@@ -180,6 +183,7 @@ private fun UpdateComponentRow(name: String, update: ComponentUpdate) {
         fontWeight = FontWeight.Bold,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
+        kind = CouiTextKind.ItemValue,
     )
     Spacer(Modifier.weight(1f))
   }
@@ -190,6 +194,11 @@ private fun ReleaseMarkdown(markdown: String) {
   val context = LocalContext.current
   val markwon = remember(context) { Markwon.create(context) }
   val textColor = MiuixTheme.colorScheme.onSurface.toArgb()
+  val coui = isSrxThemeCoui()
+  // Markwon 默认按正文字号放大标题（h2 约 1.5×，13sp 会到 ~19.5sp），在 COUI 弹窗里会比
+  // 18sp 的弹窗标题更抢眼。COUI 下统一压到 h4 档（约 1.15×），只比正文粗一号。
+  val displayMarkdown =
+      remember(markdown, coui) { if (coui) clampMarkdownHeadings(markdown) else markdown }
   AndroidView(
       factory = {
         TextView(it).apply {
@@ -201,11 +210,14 @@ private fun ReleaseMarkdown(markdown: String) {
       },
       update = {
         it.setTextColor(textColor)
-        markwon.setMarkdown(it, markdown)
+        markwon.setMarkdown(it, displayMarkdown)
       },
       modifier = Modifier.fillMaxWidth(),
   )
 }
+
+private fun clampMarkdownHeadings(markdown: String): String =
+    markdown.replace(Regex("(?m)^(#{1,6})\\s+"), "#### ")
 
 @Composable
 private fun UpdateMetaBadge(text: String, modifier: Modifier = Modifier) {

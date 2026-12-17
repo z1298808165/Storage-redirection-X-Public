@@ -35,8 +35,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.srx.manager.glassSurfaceColor
+import org.srx.manager.ui.coui.CouiPathSuggestionBrowser
+import org.srx.manager.ui.theme.SrxText as Text
 import org.srx.manager.ui.theme.isSrxDarkTheme
-import top.yukonga.miuix.kmp.basic.Text
+import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 internal data class PathSuggestion(
@@ -55,6 +57,16 @@ internal fun PathSuggestionBrowser(
     showParentEntry: Boolean = true,
     onPick: (String) -> Unit,
 ) {
+  if (isSrxThemeCoui()) {
+    CouiPathSuggestionBrowser(
+        value = value,
+        userId = userId,
+        onListDirectories = onListDirectories,
+        showParentEntry = showParentEntry,
+        onPick = onPick,
+    )
+    return
+  }
   val absolutePath = value.trim().startsWith('/')
   val publicStorageAlias =
       value.trim().matches(Regex("^/(storage/emulated|data/media|sdcard)(/|$).*"))

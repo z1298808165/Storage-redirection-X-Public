@@ -25,7 +25,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -34,8 +33,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.srx.manager.CenteredDialog
 import org.srx.manager.GlassCard
-import org.srx.manager.GlassTextButton
 import org.srx.manager.R
+import org.srx.manager.SrxDialogButton
+import org.srx.manager.SrxDialogButtonRole
 import org.srx.manager.data.GlobalConfig
 import org.srx.manager.data.ModuleStatus
 import org.srx.manager.data.StorageBackendStatus
@@ -43,9 +43,11 @@ import org.srx.manager.glassSurfaceColor
 import org.srx.manager.srxWarningColor
 import org.srx.manager.ui.component.SrxAppMark
 import org.srx.manager.ui.component.liquidGlassControl
+import org.srx.manager.ui.coui.CouiSettingRow
+import org.srx.manager.ui.theme.SrxIcon
+import org.srx.manager.ui.theme.SrxText as Text
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxThemeCoui
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // 概览页的展示组件与确认对话框。
@@ -216,31 +218,17 @@ internal fun ModuleToggleConfirmDialog(
       }
   CenteredDialog(
       show = show,
+      // COUI 无标题的长正文会按“紧凑单行”分支把顶部留白算成 0，文字直接贴住弹窗上缘；
+      // 这里补上明确标题，让两套主题都走标准标题 + 正文排版。
+      title = if (enable) "启动模块" else "停止模块",
+      summary = message,
       onDismiss = onDismiss,
-  ) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(22.dp),
-    ) {
-      Text(
-          text = message,
-          modifier = Modifier.fillMaxWidth(),
-          color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-          fontSize = 15.sp,
-          lineHeight = 22.sp,
-          fontWeight = FontWeight.Medium,
-          textAlign = TextAlign.Center,
-      )
-      Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(14.dp),
-      ) {
-        GlassTextButton("取消", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton("确认", onConfirm, modifier = Modifier.weight(1f), primary = true)
-      }
-    }
-  }
+      actions =
+          listOf(
+              SrxDialogButton("取消", onDismiss),
+              SrxDialogButton("确认", onConfirm, SrxDialogButtonRole.Primary),
+          ),
+  )
 }
 
 @Composable
@@ -251,47 +239,30 @@ internal fun RestartMediaProviderConfirmDialog(
 ) {
   CenteredDialog(
       show = show,
+      title = "重新挂载运行中应用",
+      summary = "将重新挂载运行中的已配置应用，并请求 MediaProvider 在原进程内刷新配置。不结束 Provider 或应用进程。期间媒体访问可能短暂抖动。是否继续？",
       onDismiss = onDismiss,
-  ) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(22.dp),
-    ) {
-      Text(
-          text = "将重新挂载运行中的已配置应用，并请求 MediaProvider 在原进程内刷新配置。不结束 Provider 或应用进程。期间媒体访问可能短暂抖动。是否继续？",
-          modifier = Modifier.fillMaxWidth(),
-          color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-          fontSize = 15.sp,
-          lineHeight = 22.sp,
-          fontWeight = FontWeight.Medium,
-          textAlign = TextAlign.Center,
-      )
-      Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(14.dp),
-      ) {
-        GlassTextButton("取消", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton("确认", onConfirm, modifier = Modifier.weight(1f), primary = true)
-      }
-    }
-  }
+      actions =
+          listOf(
+              SrxDialogButton("取消", onDismiss),
+              SrxDialogButton("确认", onConfirm, SrxDialogButtonRole.Primary),
+          ),
+  )
 }
 
 @Composable
 internal fun RuntimeActivationDetailsDialog(exactValue: String, onDismiss: () -> Unit) {
-  CenteredDialog(show = true, onDismiss = onDismiss) {
+  CenteredDialog(
+      show = true,
+      title = "生效次数",
+      onDismiss = onDismiss,
+      actions = listOf(SrxDialogButton("关闭", onDismiss, SrxDialogButtonRole.Primary)),
+  ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(22.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      Text(
-          text = "生效次数",
-          color = MiuixTheme.colorScheme.onSurface,
-          fontSize = 18.sp,
-          fontWeight = FontWeight.Bold,
-      )
       Text(
           text = exactValue,
           modifier = Modifier.fillMaxWidth(),
@@ -301,7 +272,6 @@ internal fun RuntimeActivationDetailsDialog(exactValue: String, onDismiss: () ->
           textAlign = TextAlign.Center,
           maxLines = 1,
       )
-      GlassTextButton("关闭", onDismiss, modifier = Modifier.fillMaxWidth(), primary = true)
     }
   }
 }
@@ -322,18 +292,17 @@ internal fun HostPolicyDetailsDialog(
             }
         else -> "共享宿主当前未运行。"
       }
-  CenteredDialog(show = true, onDismiss = onDismiss) {
+  CenteredDialog(
+      show = true,
+      title = "宿主策略",
+      onDismiss = onDismiss,
+      actions = listOf(SrxDialogButton("关闭", onDismiss, SrxDialogButtonRole.Primary)),
+  ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-      Text(
-          text = "宿主策略",
-          color = MiuixTheme.colorScheme.onSurface,
-          fontSize = 18.sp,
-          fontWeight = FontWeight.Bold,
-      )
       Text(
           text = storageBackendStatusText(storageBackend),
           modifier = Modifier.fillMaxWidth(),
@@ -375,37 +344,23 @@ internal fun HostPolicyDetailsDialog(
           lineHeight = 17.sp,
           textAlign = TextAlign.Center,
       )
-      GlassTextButton("关闭", onDismiss, modifier = Modifier.fillMaxWidth(), primary = true)
     }
   }
 }
 
 @Composable
 internal fun ResetRuntimeStatsConfirmDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
-  CenteredDialog(show = true, onDismiss = onDismiss) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(22.dp),
-    ) {
-      Text(
-          text = "清除当前生效次数并从 0 重新统计？此操作不会修改应用配置或重定向状态。",
-          modifier = Modifier.fillMaxWidth(),
-          color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-          fontSize = 15.sp,
-          lineHeight = 22.sp,
-          fontWeight = FontWeight.Medium,
-          textAlign = TextAlign.Center,
-      )
-      Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(14.dp),
-      ) {
-        GlassTextButton("取消", onDismiss, modifier = Modifier.weight(1f))
-        GlassTextButton("清除", onConfirm, modifier = Modifier.weight(1f), primary = true)
-      }
-    }
-  }
+  CenteredDialog(
+      show = true,
+      title = "清除生效次数",
+      summary = "清除当前生效次数并从 0 重新统计？此操作不会修改应用配置或重定向状态。",
+      onDismiss = onDismiss,
+      actions =
+          listOf(
+              SrxDialogButton("取消", onDismiss),
+              SrxDialogButton("清除", onConfirm, SrxDialogButtonRole.Primary),
+          ),
+  )
 }
 
 @Composable
@@ -468,16 +423,17 @@ internal fun FeatureChip(label: String, enabled: Boolean, modifier: Modifier) {
 @Composable
 internal fun ActionRow(
     title: String,
-    icon: ImageVector,
+    icon: SrxIcon,
     onClick: () -> Unit,
     showDivider: Boolean = true,
 ) {
   // 与开关行、选择行同一个官方容器：标题字号/字重/行高、按压反馈全部由库给定。
   // 之前手写 16sp Bold，比同屏其它设置行粗一号（用户反馈「文字大小不一致」）。
   if (isSrxThemeCoui()) {
-    io.github.suqi8.coui.kmp.preference.ArrowPreference(
+    CouiSettingRow(
         title = title,
-        startAction = { SettingsRowIcon(icon) },
+        leading = { SettingsRowIcon(icon) },
+        showChevron = true,
         onClick = onClick,
     )
     return

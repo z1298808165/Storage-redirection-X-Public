@@ -1,51 +1,50 @@
 package org.srx.manager.ui.coui
 
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import io.github.suqi8.coui.kmp.basic.CircularProgressIndicator
-import io.github.suqi8.coui.kmp.basic.InfiniteProgressIndicator
-import io.github.suqi8.coui.kmp.basic.LinearProgressIndicator
-import io.github.suqi8.coui.kmp.basic.Text
-import io.github.suqi8.coui.kmp.theme.COUITheme
+import com.itos.coui.progressbar.ProgressBar
+import com.itos.coui.shape.CouiShape
+import com.itos.coui.text.CouiTextKind
+import com.itos.coui.text.Text
+import com.itos.coui.theme.CouiTheme
 import kotlin.math.roundToInt
-import org.srx.manager.RingSweep
-import org.srx.manager.WaveSheen
+import org.srx.manager.SrxProgressRing
 import org.srx.manager.ui.theme.SrxShapes
-import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.srxAccentColor
-import org.srx.manager.ui.theme.srxElevatedSurfaceColor
 import org.srx.manager.ui.theme.srxPrimaryTextColor
-import org.srx.manager.ui.theme.srxSurfaceColor
 
-/** COUI 主题的忙碌遮罩：COUI 进度环/进度条 + COUI 面板配色。 */
+/** COUI 主题的忙碌遮罩：官方进度条/进度环与原生面板。 */
 @Composable
 internal fun CouiBusyOverlay(message: String, progress: Float? = null) {
   val safeProgress = progress?.coerceIn(0f, 1f)
-  val panel =
-      if (isSrxDarkTheme()) srxElevatedSurfaceColor()
-      else COUITheme.colorScheme.backgroundElevatedWithCard
+  val panel = couiCardFill()
+  val shape = CouiShape(SrxShapes.card, 3f)
   val animatedProgress by
       animateFloatAsState(
           targetValue = safeProgress ?: 0f,
@@ -56,67 +55,114 @@ internal fun CouiBusyOverlay(message: String, progress: Float? = null) {
   Column(
       modifier =
           Modifier.widthIn(min = 220.dp, max = 320.dp)
-              .clip(RoundedCornerShape(SrxShapes.card))
-              .background(panel)
+              .clip(shape)
+              .background(panel, shape)
               .padding(horizontal = 24.dp, vertical = 22.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    if (safeProgress == null) {
-      InfiniteProgressIndicator(modifier = Modifier.size(34.dp), size = 34.dp)
+    if (shownProgress == null) {
+      CouiLoadingIndicator(modifier = Modifier.size(34.dp))
     } else {
-      val percentText = "${((shownProgress ?: 0f) * 100f).roundToInt().coerceIn(0, 100)}%"
+      val percentText = "${(shownProgress * 100f).roundToInt().coerceIn(0, 100)}%"
       Box(modifier = Modifier.size(44.dp), contentAlignment = Alignment.Center) {
-        CircularProgressIndicator(
-            progress = shownProgress ?: 0f,
-            modifier = Modifier.size(44.dp),
-            size = 44.dp,
-        )
-        RingSweep(Modifier.size(44.dp), srxAccentColor(), strokeWidth = 4.dp)
+        SrxProgressRing(progress = shownProgress, size = 44.dp, strokeWidth = 4.dp)
         Text(
             text = percentText,
+            kind = CouiTextKind.ItemValue,
             color = srxPrimaryTextColor(),
-            fontSize = 10.sp,
-            fontWeight = FontWeight.Black,
         )
       }
     }
     Text(
         text = message,
+        kind = CouiTextKind.ItemTitle,
         color = srxPrimaryTextColor(),
-        fontSize = 15.sp,
-        fontWeight = FontWeight.Bold,
-        textAlign = TextAlign.Center,
     )
-    if (safeProgress != null) {
-      val barShape = RoundedCornerShape(3.dp)
-      Box(modifier = Modifier.fillMaxWidth().height(5.dp).clip(barShape)) {
-        LinearProgressIndicator(progress = shownProgress ?: 0f, modifier = Modifier.fillMaxSize())
-        // 与 Miuix 侧同一套波浪：进度停住时仍持续流动。
-        WaveSheen(Modifier.fillMaxSize(), srxSurfaceColor())
-      }
+    if (shownProgress != null) {
+      ProgressBar(
+          modifier = Modifier.fillMaxWidth(),
+          progress = shownProgress,
+          playing = true,
+          thickness = 5.dp,
+          color = srxAccentColor(),
+          trackColor = CouiTheme.colorScheme.outlineVariant,
+      )
     }
+  }
+}
+
+/** COUI 主题的内联刷新状态：用 COUI 自绘加载环与文字，不混用 Miuix 刷新指示器。 */
+@Composable
+internal fun CouiInlineLoadingRow(text: String, modifier: Modifier = Modifier) {
+  Row(
+      modifier = modifier,
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    CouiLoadingIndicator(modifier = Modifier.size(16.dp))
+    Text(
+        text = text,
+        kind = CouiTextKind.ItemSummary,
+        color = CouiTheme.colorScheme.onSurfaceVariant,
+    )
   }
 }
 
 /** COUI 主题的轻提示胶囊。 */
 @Composable
 internal fun CouiToastPill(text: String, modifier: Modifier = Modifier) {
-  val panel =
-      if (isSrxDarkTheme()) srxElevatedSurfaceColor()
-      else COUITheme.colorScheme.backgroundElevatedWithCard
   Row(
       modifier =
           modifier
               .clip(CircleShape)
-              .background(panel)
+              .background(couiCardFill(), CircleShape)
               .padding(horizontal = 18.dp, vertical = 11.dp),
       verticalAlignment = Alignment.CenterVertically,
   ) {
     Text(
         text = text,
+        kind = CouiTextKind.ItemValue,
         color = srxPrimaryTextColor(),
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 13.sp,
+    )
+  }
+}
+
+/** 页面加载/忙碌状态的 COUI 无进度环。 */
+@Composable
+internal fun CouiLoadingIndicator(modifier: Modifier = Modifier.size(34.dp)) {
+  val transition = rememberInfiniteTransition(label = "couiLoading")
+  val angle by
+      transition.animateFloat(
+          initialValue = 0f,
+          targetValue = 360f,
+          animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
+          label = "couiLoadingAngle",
+      )
+  val track = CouiTheme.colorScheme.outlineVariant
+  val accent = srxAccentColor()
+  Canvas(modifier) {
+    val stroke = size.minDimension * 0.11f
+    val inset = stroke / 2f
+    val arcSize =
+        Size((size.width - stroke).coerceAtLeast(1f), (size.height - stroke).coerceAtLeast(1f))
+    drawArc(
+        color = track,
+        startAngle = 0f,
+        sweepAngle = 360f,
+        useCenter = false,
+        topLeft = Offset(inset, inset),
+        size = arcSize,
+        style = Stroke(width = stroke, cap = StrokeCap.Round),
+    )
+    drawArc(
+        color = accent,
+        startAngle = angle,
+        sweepAngle = 96f,
+        useCenter = false,
+        topLeft = Offset(inset, inset),
+        size = arcSize,
+        style = Stroke(width = stroke, cap = StrokeCap.Round),
     )
   }
 }

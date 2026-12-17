@@ -27,10 +27,13 @@ import org.srx.manager.RoundIconAction
 import org.srx.manager.SrxProgressivePage
 import org.srx.manager.data.AppFilter
 import org.srx.manager.data.InstalledApp
+import org.srx.manager.rememberSrxLazyListOverscrollEffect
 import org.srx.manager.ui.AppUiState
 import org.srx.manager.ui.component.SrxSearchField
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.coui.CouiInlineLoadingRow
+import org.srx.manager.ui.theme.SrxIcon
 import org.srx.manager.ui.theme.SrxShapes
+import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
 
@@ -69,11 +72,12 @@ internal fun AppsScreen(
   val refreshTexts = listOf("下拉刷新", "释放刷新", "正在刷新", "刷新完成")
   val listShape = RoundedCornerShape(SrxShapes.card)
   val scrollScope = rememberCoroutineScope()
+  val overscrollEffect = rememberSrxLazyListOverscrollEffect()
   SrxProgressivePage(
       title = "应用管理",
       actions = {
         RoundIconAction(
-            SrxIcons.Refresh,
+            SrxIcon.Refresh,
             "刷新应用列表",
             {
               scrollScope.launch { listState.animateScrollToItem(0) }
@@ -110,50 +114,66 @@ internal fun AppsScreen(
           AppListSkeleton(bottomPadding = bottomPadding)
         }
       } else {
+        val coui = isSrxThemeCoui()
+        val appList: @Composable (Modifier) -> Unit = { listModifier ->
+          LazyColumn(
+              state = listState,
+              modifier = listModifier.then(scrollModifiers),
+              contentPadding = PaddingValues(bottom = bottomPadding + 28.dp),
+              verticalArrangement = Arrangement.spacedBy(0.dp),
+              overscrollEffect = overscrollEffect,
+          ) {
+            if (filtered.isEmpty()) {
+              item { EmptyText(state.appsLoadError ?: "没有找到应用") }
+            } else {
+              itemsIndexed(
+                  filtered,
+                  key = { _, app -> app.packageName },
+                  contentType = { _, app ->
+                    when {
+                      app.isMissing -> "missing"
+                      app.isEnabled -> "enabled"
+                      app.isConfigured -> "configured"
+                      else -> "unconfigured"
+                    }
+                  },
+              ) { index, app ->
+                AppListItem(
+                    app = app,
+                    selected = app.packageName in selectedPackages,
+                    selectionMode = selectedPackages.isNotEmpty(),
+                    showDivider = index != filtered.lastIndex,
+                    onClick = { onOpenApp(app) },
+                    onLongPress = { onLongPressApp(app) },
+                )
+              }
+            }
+          }
+        }
         GlassCard(
             modifier = Modifier.fillMaxWidth().weight(1f),
             shadowAlpha = 0.05f,
             insideMargin = PaddingValues(0.dp),
         ) {
-          PullToRefresh(
-              isRefreshing = state.appsRefreshing,
-              pullToRefreshState = pullToRefreshState,
-              onRefresh = onRefresh,
-              refreshTexts = refreshTexts,
-              modifier = Modifier.fillMaxSize(),
-          ) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize().then(scrollModifiers),
-                contentPadding = PaddingValues(bottom = bottomPadding + 28.dp),
-                verticalArrangement = Arrangement.spacedBy(0.dp),
-                overscrollEffect = null,
-            ) {
-              if (filtered.isEmpty()) {
-                item { EmptyText(state.appsLoadError ?: "没有找到应用") }
-              } else {
-                itemsIndexed(
-                    filtered,
-                    key = { _, app -> app.packageName },
-                    contentType = { _, app ->
-                      when {
-                        app.isMissing -> "missing"
-                        app.isEnabled -> "enabled"
-                        app.isConfigured -> "configured"
-                        else -> "unconfigured"
-                      }
-                    },
-                ) { index, app ->
-                  AppListItem(
-                      app = app,
-                      selected = app.packageName in selectedPackages,
-                      selectionMode = selectedPackages.isNotEmpty(),
-                      showDivider = index != filtered.lastIndex,
-                      onClick = { onOpenApp(app) },
-                      onLongPress = { onLongPressApp(app) },
-                  )
-                }
+          if (coui) {
+            Column(Modifier.fillMaxSize()) {
+              if (state.appsRefreshing) {
+                CouiInlineLoadingRow(
+                    text = "正在刷新应用列表",
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
               }
+              appList(Modifier.fillMaxWidth().weight(1f))
+            }
+          } else {
+            PullToRefresh(
+                isRefreshing = state.appsRefreshing,
+                pullToRefreshState = pullToRefreshState,
+                onRefresh = onRefresh,
+                refreshTexts = refreshTexts,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+              appList(Modifier.fillMaxSize())
             }
           }
         }

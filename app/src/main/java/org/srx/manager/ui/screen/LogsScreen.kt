@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -45,12 +46,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.itos.coui.menu.couiMenuAnchor
+import com.itos.coui.menu.rememberCouiMenuAnchor
 import kotlin.math.roundToInt
 import org.srx.manager.CenteredDialog
 import org.srx.manager.EmptyText
 import org.srx.manager.GlassCard
-import org.srx.manager.GlassTextButton
 import org.srx.manager.RoundIconAction
+import org.srx.manager.SrxDialogButton
+import org.srx.manager.SrxDialogButtonRole
 import org.srx.manager.SrxInlineToggleIcon
 import org.srx.manager.SrxProgressivePage
 import org.srx.manager.data.FileMonitorFilters
@@ -59,16 +63,19 @@ import org.srx.manager.data.LogEntry
 import org.srx.manager.data.buildMonitorLogSessions
 import org.srx.manager.data.packageUser
 import org.srx.manager.glassSurfaceColor
+import org.srx.manager.rememberSrxLazyListOverscrollEffect
 import org.srx.manager.root.isSafePackageName
 import org.srx.manager.ui.AppUiState
 import org.srx.manager.ui.component.AppIconImage
 import org.srx.manager.ui.component.SrxSearchField
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.coui.CouiInlineLoadingRow
+import org.srx.manager.ui.theme.SrxIcon
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxLiquidGlassEnabled
-import top.yukonga.miuix.kmp.basic.Icon
+import org.srx.manager.ui.theme.isSrxThemeCoui
 import top.yukonga.miuix.kmp.basic.PullToRefresh
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
@@ -170,16 +177,25 @@ internal fun LogsScreen(
   val logEntryKeys = remember(filtered) { buildLogEntryKeys(filtered) }
   val pullToRefreshState = rememberPullToRefreshState()
   val refreshTexts = listOf("下拉刷新", "释放刷新", "正在刷新", "刷新完成")
+  val overscrollEffect = rememberSrxLazyListOverscrollEffect()
   SrxProgressivePage(
       title = "文件监视",
       actions = {
+        if (isSrxThemeCoui()) {
+          RoundIconAction(
+              SrxIcon.Refresh,
+              "刷新文件监视记录",
+              onRefresh,
+              enabled = !state.logsRefreshing,
+          )
+        }
         RoundIconAction(
-            SrxIcons.Tune,
+            SrxIcon.Tune,
             "文件监视过滤",
             { showFilters = true },
         )
         RoundIconAction(
-            SrxIcons.Delete,
+            SrxIcon.Delete,
             "清空文件监视记录",
             { confirmClear = true },
             danger = true,
@@ -196,6 +212,7 @@ internal fun LogsScreen(
       // 也被否了——单图标 + 三选项下拉是唯一同时满足「三态显式、不占额外行、语义干净」的形态。
       var viewMenuExpanded by remember { mutableStateOf(false) }
       var viewMenuBounds by remember { mutableStateOf<androidx.compose.ui.unit.IntRect?>(null) }
+      val couiMenuAnchor = rememberCouiMenuAnchor(16.dp)
       val viewOptions = listOf(0 to "按应用", 1 to "合并", 2 to "逐条")
       val currentViewIndex =
           when {
@@ -211,18 +228,22 @@ internal fun LogsScreen(
             Box(
                 modifier =
                     Modifier.onGloballyPositioned { coordinates ->
-                      val bounds = coordinates.boundsInWindow()
-                      viewMenuBounds =
-                          androidx.compose.ui.unit.IntRect(
-                              bounds.left.roundToInt(),
-                              bounds.top.roundToInt(),
-                              bounds.right.roundToInt(),
-                              bounds.bottom.roundToInt(),
-                          )
-                    },
+                          val bounds = coordinates.boundsInWindow()
+                          viewMenuBounds =
+                              androidx.compose.ui.unit.IntRect(
+                                  bounds.left.roundToInt(),
+                                  bounds.top.roundToInt(),
+                                  bounds.right.roundToInt(),
+                                  bounds.bottom.roundToInt(),
+                              )
+                        }
+                        .then(
+                            if (isSrxThemeCoui()) Modifier.couiMenuAnchor(couiMenuAnchor)
+                            else Modifier
+                        ),
             ) {
               SrxInlineToggleIcon(
-                  icon = SrxIcons.ExpandMore,
+                  icon = SrxIcon.Popup,
                   contentDescription = "切换视图",
                   active = groupedByApp,
                   onClick = { viewMenuExpanded = true },
@@ -246,6 +267,7 @@ internal fun LogsScreen(
                     }
                   },
                   bounds = viewMenuBounds,
+                  couiAnchor = couiMenuAnchor,
               )
             }
           },
@@ -271,20 +293,21 @@ internal fun LogsScreen(
           textAlign = TextAlign.End,
       )
       Spacer(Modifier.height(12.dp))
-      PullToRefresh(
-          isRefreshing = state.logsRefreshing,
-          pullToRefreshState = pullToRefreshState,
-          onRefresh = onRefresh,
-          refreshTexts = refreshTexts,
-          modifier = Modifier.fillMaxWidth().weight(1f),
-      ) {
+      if (isSrxThemeCoui() && state.logsRefreshing) {
+        CouiInlineLoadingRow(
+            text = "正在刷新文件监视记录",
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        )
+        Spacer(Modifier.height(8.dp))
+      }
+      val logsList: @Composable (Modifier) -> Unit = { listModifier ->
         LazyColumn(
             state = listState,
             // 快速滑到首/尾时给一次触感确认（官方 scrollEndHaptic），不再自己监听边界。
-            modifier = Modifier.fillMaxSize().then(scrollModifiers).scrollEndHaptic(),
+            modifier = listModifier.then(scrollModifiers).scrollEndHaptic(),
             contentPadding = PaddingValues(bottom = bottomPadding + 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
-            overscrollEffect = null,
+            overscrollEffect = overscrollEffect,
         ) {
           if (
               if (groupedByApp) {
@@ -361,26 +384,38 @@ internal fun LogsScreen(
           }
         }
       }
+      if (isSrxThemeCoui()) {
+        logsList(Modifier.fillMaxWidth().weight(1f))
+      } else {
+        PullToRefresh(
+            isRefreshing = state.logsRefreshing,
+            pullToRefreshState = pullToRefreshState,
+            onRefresh = onRefresh,
+            refreshTexts = refreshTexts,
+            modifier = Modifier.fillMaxWidth().weight(1f),
+        ) {
+          logsList(Modifier.fillMaxSize())
+        }
+      }
     }
     CenteredDialog(
         title = "清空文件监视记录",
         summary = "确认清空当前文件监视记录？此操作会清空模块日志文件。",
         show = confirmClear,
         onDismiss = { confirmClear = false },
-    ) {
-      Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        GlassTextButton("取消", { confirmClear = false }, modifier = Modifier.weight(1f))
-        GlassTextButton(
-            "清空",
-            {
-              confirmClear = false
-              onClear()
-            },
-            modifier = Modifier.weight(1f),
-            danger = true,
-        )
-      }
-    }
+        actions =
+            listOf(
+                SrxDialogButton("取消", { confirmClear = false }),
+                SrxDialogButton(
+                    "清空",
+                    {
+                      confirmClear = false
+                      onClear()
+                    },
+                    SrxDialogButtonRole.Danger,
+                ),
+            ),
+    )
     AppLogsDialog(
         group = detailGroup,
         appsByPackage = appsByPackage,
@@ -955,10 +990,10 @@ private fun PathExpandButtonSurface(expanded: Boolean, enabled: Boolean) {
               ),
       contentAlignment = Alignment.Center,
   ) {
-    Icon(
+    SrxThemeIcon(
         // 展开/收起是纵向动作，必须用上下箭头：之前用 ChevronForward 再旋转 180°，
         // 视觉上就是"右箭头 / 左箭头"，与展开语义不符。
-        imageVector = SrxIcons.ExpandMore,
+        icon = SrxIcon.ExpandMore,
         contentDescription = if (expanded) "收起详情" else "展开详情",
         tint =
             if (enabled) MiuixTheme.colorScheme.onSurface
@@ -1062,10 +1097,12 @@ private fun GroupedAppCard(
             fontSize = 11.sp,
         )
       }
-      Icon(
-          imageVector = SrxIcons.ChevronForward,
+      SrxThemeIcon(
+          icon = SrxIcon.ChevronForward,
           contentDescription = null,
-          modifier = Modifier.size(16.dp),
+          modifier =
+              if (isSrxThemeCoui()) Modifier.size(width = 12.dp, height = 24.dp)
+              else Modifier.size(16.dp),
           tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
       )
     }
@@ -1110,38 +1147,51 @@ private fun AppLogsDialog(
             appKeyResolver = { group.userId to group.packageName },
         )
       }
-  CenteredDialog(show = true, onDismiss = onDismiss) {
+  val coui = isSrxThemeCoui()
+  // COUI 的 Dialog 标题和操作栏固定在滚动区外：改用原生标题承载应用名与记录数，
+  // 避免自定义标题行随内容上滑；记录列表按卡片上限限高，保证不把整个内容挤成嵌套滚动。
+  // Miuix 保持原设计：自定义标题栏（应用图标 + 关闭键）加固定 560dp 内容高度。
+  val couiListHeight =
+      (LocalConfiguration.current.screenHeightDp.dp * 0.45f).coerceIn(200.dp, 360.dp)
+  CenteredDialog(
+      show = true,
+      title = if (coui) label else null,
+      summary = if (coui) "${group.entries.size} 条记录" else null,
+      onDismiss = onDismiss,
+  ) {
     Column(
-        modifier = Modifier.fillMaxWidth().height(560.dp),
+        modifier = Modifier.fillMaxWidth().then(if (coui) Modifier else Modifier.height(560.dp)),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      Row(
-          modifier = Modifier.fillMaxWidth(),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        AppIconImage(appInfo = app?.appInfo, label = label, modifier = Modifier.size(32.dp))
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-              text = label,
-              color = MiuixTheme.colorScheme.onSurface,
-              fontSize = 15.sp,
-              fontWeight = FontWeight.Medium,
-              maxLines = 1,
-          )
-          Text(
-              text = "${group.entries.size} 条记录",
-              color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-              fontSize = 11.sp,
+      if (!coui) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          AppIconImage(appInfo = app?.appInfo, label = label, modifier = Modifier.size(32.dp))
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                color = MiuixTheme.colorScheme.onSurface,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            Text(
+                text = "${group.entries.size} 条记录",
+                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                fontSize = 11.sp,
+            )
+          }
+          RoundIconAction(
+              icon = SrxIcon.Close,
+              contentDescription = "关闭",
+              onClick = onDismiss,
+              size = 32.dp,
+              iconSize = 15.dp,
           )
         }
-        RoundIconAction(
-            icon = SrxIcons.Close,
-            contentDescription = "关闭",
-            onClick = onDismiss,
-            size = 32.dp,
-            iconSize = 15.dp,
-        )
       }
       SrxSearchField(
           query,
@@ -1149,7 +1199,7 @@ private fun AppLogsDialog(
           "搜索路径",
           trailing = {
             SrxInlineToggleIcon(
-                icon = SrxIcons.Notes,
+                icon = SrxIcon.Notes,
                 contentDescription = if (showRawEntries) "切换到合并视图" else "切换到完整逐条",
                 active = showRawEntries,
                 onClick = { showRawEntries = !showRawEntries },
@@ -1157,7 +1207,8 @@ private fun AppLogsDialog(
           },
       )
       LazyColumn(
-          modifier = Modifier.fillMaxSize(),
+          modifier =
+              if (coui) Modifier.fillMaxWidth().height(couiListHeight) else Modifier.fillMaxSize(),
           verticalArrangement = Arrangement.spacedBy(10.dp),
           contentPadding = PaddingValues(bottom = 8.dp),
       ) {

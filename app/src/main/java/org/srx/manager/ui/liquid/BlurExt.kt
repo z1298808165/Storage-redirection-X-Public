@@ -71,11 +71,8 @@ fun rememberLiveGlassBackdropScene(
     enabled: Boolean,
     backgroundColor: Color = MiuixTheme.colorScheme.surface,
 ): LiveGlassBackdropScene {
-  val backgroundBackdrop = rememberLayerBackdrop {
-    drawRect(backgroundColor)
-    drawContent()
-  }
-  val contentBackdrop = rememberLayerBackdrop { drawContent() }
+  val backgroundBackdrop = rememberLayerBackdrop(backgroundColor = backgroundColor)
+  val contentBackdrop = rememberLayerBackdrop()
   val combinedBackdrop = rememberCombinedBackdrop(backgroundBackdrop, contentBackdrop)
   return remember(enabled, backgroundBackdrop, contentBackdrop, combinedBackdrop) {
     LiveGlassBackdropScene(

@@ -28,8 +28,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.srx.manager.ui.AppIconCache
 import org.srx.manager.ui.theme.LocalSrxColorScheme
+import org.srx.manager.ui.theme.SrxText as Text
 import org.srx.manager.ui.theme.isSrxDarkTheme
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable

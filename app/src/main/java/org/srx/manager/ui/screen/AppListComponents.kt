@@ -42,6 +42,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.itos.coui.checkbox.Checkbox as CouiCheckbox
+import com.itos.coui.layout.Divider as CouiDivider
+import com.itos.coui.menu.couiMenuAnchor
+import com.itos.coui.menu.rememberCouiMenuAnchor
+import com.itos.coui.text.CouiTextKind
 import kotlin.math.roundToInt
 import org.srx.manager.GlassCard
 import org.srx.manager.data.AppFilter
@@ -50,11 +55,11 @@ import org.srx.manager.glassSurfaceColor
 import org.srx.manager.srxDangerColor
 import org.srx.manager.srxPrimaryColor
 import org.srx.manager.ui.component.AppIconImage
-import org.srx.manager.ui.theme.SrxIcons
+import org.srx.manager.ui.theme.SrxIcon
+import org.srx.manager.ui.theme.SrxText as Text
+import org.srx.manager.ui.theme.SrxThemeIcon
 import org.srx.manager.ui.theme.isSrxDarkTheme
 import org.srx.manager.ui.theme.isSrxThemeCoui
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // 应用列表的展示组件。
@@ -129,18 +134,20 @@ internal fun AppUserSwitcher(
   // 弹层仍复用项目的 SrxAnchoredOptionMenu，两个主题下的材质与动效跟其它下拉同源。
   var expanded by remember { mutableStateOf(false) }
   var bounds by remember { mutableStateOf<androidx.compose.ui.unit.IntRect?>(null) }
+  val couiMenuAnchor = rememberCouiMenuAnchor(16.dp)
   val scheme = top.yukonga.miuix.kmp.theme.MiuixTheme.colorScheme
   Box(
       Modifier.onGloballyPositioned {
-        val b = it.boundsInWindow()
-        bounds =
-            androidx.compose.ui.unit.IntRect(
-                b.left.roundToInt(),
-                b.top.roundToInt(),
-                b.right.roundToInt(),
-                b.bottom.roundToInt(),
-            )
-      }
+            val b = it.boundsInWindow()
+            bounds =
+                androidx.compose.ui.unit.IntRect(
+                    b.left.roundToInt(),
+                    b.top.roundToInt(),
+                    b.right.roundToInt(),
+                    b.bottom.roundToInt(),
+                )
+          }
+          .then(if (isSrxThemeCoui()) Modifier.couiMenuAnchor(couiMenuAnchor) else Modifier)
   ) {
     GlassCard(
         modifier = Modifier.height(44.dp),
@@ -157,32 +164,44 @@ internal fun AppUserSwitcher(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        Icon(
-            imageVector = SrxIcons.User,
+        SrxThemeIcon(
+            icon = SrxIcon.User,
             contentDescription = null,
             tint = srxPrimaryColor(),
-            modifier = Modifier.size(16.dp),
+            // COUI 图标自带约 18–20dp 可视内容，放到 20dp 盒才和文字、选择器箭头同尺度。
+            modifier = Modifier.size(if (isSrxThemeCoui()) 20.dp else 16.dp),
         )
-        top.yukonga.miuix.kmp.basic.Text(
+        Text(
             text = "U$selectedUser",
             color = scheme.onSurface,
             fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
+            kind = if (isSrxThemeCoui()) CouiTextKind.ItemValue else null,
         )
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-          Icon(
-              imageVector = SrxIcons.ChevronForward,
+        if (isSrxThemeCoui()) {
+          // COUI 设置选择器标准上下双箭头（原生 14×24dp），不再用两枚旋转小箭头拼。
+          SrxThemeIcon(
+              icon = SrxIcon.Popup,
               contentDescription = null,
               tint = scheme.onSurfaceVariantSummary,
-              modifier = Modifier.size(9.dp).rotate(-90f),
+              modifier = Modifier.size(width = 14.dp, height = 24.dp),
           )
-          Icon(
-              imageVector = SrxIcons.ChevronForward,
-              contentDescription = null,
-              tint = scheme.onSurfaceVariantSummary,
-              modifier = Modifier.size(9.dp).rotate(90f),
-          )
+        } else {
+          Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            SrxThemeIcon(
+                icon = SrxIcon.ChevronForward,
+                contentDescription = null,
+                tint = scheme.onSurfaceVariantSummary,
+                modifier = Modifier.size(9.dp).rotate(-90f),
+            )
+            SrxThemeIcon(
+                icon = SrxIcon.ChevronForward,
+                contentDescription = null,
+                tint = scheme.onSurfaceVariantSummary,
+                modifier = Modifier.size(9.dp).rotate(90f),
+            )
+          }
         }
       }
     }
@@ -193,6 +212,7 @@ internal fun AppUserSwitcher(
         selected = selectedUser,
         onSelect = onUser,
         bounds = bounds,
+        couiAnchor = couiMenuAnchor,
     )
   }
 }
@@ -270,6 +290,7 @@ internal fun AppListItem(
     onClick: () -> Unit,
     onLongPress: () -> Unit,
 ) {
+  val coui = isSrxThemeCoui()
   val primaryTextColor = if (app.isMissing) srxDangerColor() else MiuixTheme.colorScheme.onSurface
   val secondaryTextColor =
       if (app.isMissing) srxDangerColor().copy(alpha = 0.82f)
@@ -294,12 +315,16 @@ internal fun AppListItem(
                         )
                     else Color.Transparent
                 )
-                .heightIn(min = 62.dp)
-                .padding(horizontal = 16.dp, vertical = 11.dp),
+                .heightIn(min = if (coui) 64.dp else 62.dp)
+                .padding(horizontal = 16.dp, vertical = if (coui) 10.dp else 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-      AppIconImage(appInfo = app.appInfo, label = app.label, modifier = Modifier.size(42.dp))
+      AppIconImage(
+          appInfo = app.appInfo,
+          label = app.label,
+          modifier = Modifier.size(if (coui) 40.dp else 42.dp),
+      )
       Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(
             app.label,
@@ -309,6 +334,7 @@ internal fun AppListItem(
             fontWeight = FontWeight.Bold,
             fontSize = 15.sp,
             lineHeight = 19.sp,
+            kind = if (coui) CouiTextKind.ItemTitle else null,
         )
         Text(
             app.packageName,
@@ -318,27 +344,36 @@ internal fun AppListItem(
             color = secondaryTextColor,
             fontSize = 11.sp,
             lineHeight = 15.sp,
+            kind = if (coui) CouiTextKind.ItemSummary else null,
         )
       }
       if (selectionMode) SelectionMark(selected) else StatusPill(app)
     }
     if (showDivider) {
-      Box(
-          Modifier.fillMaxWidth()
-              .padding(start = 75.dp)
-              .height(1.dp)
-              .background(
-                  MiuixTheme.colorScheme.onSurface.copy(
-                      alpha = if (isSrxDarkTheme()) 0.03f else 0.04f
-                  )
-              ),
-      )
+      if (coui) {
+        CouiDivider(startIndent = 68.dp, endIndent = 16.dp)
+      } else {
+        Box(
+            Modifier.fillMaxWidth()
+                .padding(start = 75.dp)
+                .height(1.dp)
+                .background(
+                    MiuixTheme.colorScheme.onSurface.copy(
+                        alpha = if (isSrxDarkTheme()) 0.03f else 0.04f
+                    )
+                ),
+        )
+      }
     }
   }
 }
 
 @Composable
 internal fun SelectionMark(selected: Boolean) {
+  if (isSrxThemeCoui()) {
+    CouiCheckbox(modifier = Modifier.size(24.dp), checked = selected)
+    return
+  }
   Box(
       modifier =
           Modifier.size(28.dp)
@@ -356,8 +391,8 @@ internal fun SelectionMark(selected: Boolean) {
       contentAlignment = Alignment.Center,
   ) {
     if (selected) {
-      Icon(
-          SrxIcons.Ok,
+      SrxThemeIcon(
+          icon = SrxIcon.Ok,
           contentDescription = "已选择",
           tint = Color.White,
           modifier = Modifier.size(16.dp),
@@ -398,11 +433,12 @@ internal fun StatusPill(app: InstalledApp) {
       fontSize = 12.sp,
       maxLines = 1,
       overflow = TextOverflow.Ellipsis,
+      kind = if (isSrxThemeCoui()) CouiTextKind.ItemSummary else null,
   )
 }
 
-/** 三个筛选标签的最小宽度：按内容取宽，同时保证三个胶囊等宽、不被拉伸到整行。 */
-private val FilterButtonMinWidth = 64.dp
+/** 三个筛选标签的最小宽度：按内容取宽，同时保证三个胶囊等宽、不被拉伸到整行。 COUI 官方分段标签使用 14sp 与 24dp 标签内边距，三字“已配置”在 64dp 下会触发省略。 */
+private val FilterButtonMinWidth = 70.dp
 
 /** 分段高度与主题模式选择器保持一致（12sp 文字 + 上下留白）。 */
 private val FilterButtonHeight = 34.dp
