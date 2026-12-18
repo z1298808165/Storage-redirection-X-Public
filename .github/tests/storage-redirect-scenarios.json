@@ -273,8 +273,8 @@
     {
       "id": 46,
       "config_mode": "standard",
-      "bash_title": "FUSE 双视图：后端直写增长后视图 stat/read 立即看到最新尺寸，attr 与页缓存不冻结",
-      "powershell_title": "FUSE dual view: view stat/read stay fresh after backend growth"
+      "bash_title": "FUSE 双视图：后端增长后 stat/read 立即看到最新尺寸，大读回不缩 i_size",
+      "powershell_title": "FUSE dual view: stat/read stay fresh and large mmap readback keeps i_size"
     }
   ]
 }

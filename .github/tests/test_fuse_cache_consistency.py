@@ -1,12 +1,14 @@
-"""FUSE 缓存一致性源码守卫（Issue #26）。
+"""FUSE 缓存一致性源码守卫（Issue #26/#28）。
 
 多视图并发写场景下，内核缓存的 attr/页缓存/直通 backing 都会把读方冻结在
-打开瞬间的尺寸上，相机 `.pending-*` 被复制/改名时即截断出损坏图。这里用
-源码级断言防止这些修复被无意回退：
+打开瞬间的尺寸上，相机 `.pending-*` 被复制/改名时即截断出损坏图。关闭
+writeback 后，短 FUSE_READ 还会被内核当成 EOF 并缩小 i_size（Issue #28）。
+这里用源码级断言防止这些修复被无意回退：
 - 不再申请 FUSE_WRITEBACK_CACHE；
 - ATTR_TTL 必须为 0；
 - open/create 的直通应答不得携带任何 FOPEN 缓存标志；
-- 直通 backing 注册键必须保持 (dev, ino) 粒度（内核 passthrough 禁止同 inode 多 backing）。
+- 直通 backing 注册键必须保持 (dev, ino) 粒度（内核 passthrough 禁止同 inode 多 backing）；
+- max_readahead 必须在 INIT 中收敛到读缓冲上限，read 回调不得用内部上限把应答截短。
 """
 
 import unittest
@@ -35,6 +37,14 @@ class FuseCacheConsistencyTest(unittest.TestCase):
         for source in FUSE_DIR.glob("*.rs"):
             with self.subTest(source=source.name):
                 self.assertNotIn("FOPEN_KEEP_CACHE", source.read_text(encoding="utf-8"))
+
+    def test_read_replies_are_not_capped_to_internal_buffer(self):
+        callbacks = read("callbacks.rs")
+        self.assertIn("config.set_max_readahead(MAX_READ_SIZE as u32)", callbacks)
+        self.assertIn("fn read_full_at(", callbacks)
+        self.assertIn("let requested = size as usize;", callbacks)
+        self.assertIn("read_full_at(&file, &mut buffer, offset)", callbacks)
+        self.assertNotIn("(size as usize).min(MAX_READ_SIZE)", callbacks)
 
     def test_backing_key_stays_per_inode(self):
         # 内核 FUSE passthrough 要求同一 FUSE inode 的所有 open 回复复用同一

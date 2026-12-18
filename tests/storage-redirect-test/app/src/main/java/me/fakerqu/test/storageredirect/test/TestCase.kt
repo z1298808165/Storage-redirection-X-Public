@@ -55,6 +55,7 @@ enum class TestCase(val id: String) {
   FILE_WRITE("file_write"),
   FILE_WRITE_THEN_OVERWRITE("file_write_then_overwrite"),
   FILE_OVERWRITE("file_overwrite"),
+  FILE_MMAP_READWRITE("file_mmap_readwrite"),
   FILE_WRITE_DENIED("file_write_denied"),
   FILE_DELETE("file_delete"),
   FILE_DELETE_DENIED("file_delete_denied"),
@@ -163,6 +164,7 @@ enum class TestCase(val id: String) {
               FILE_WRITE,
               FILE_WRITE_THEN_OVERWRITE,
               FILE_OVERWRITE,
+              FILE_MMAP_READWRITE,
               FILE_WRITE_DENIED,
               FILE_DELETE,
               FILE_DELETE_DENIED,
@@ -254,6 +256,7 @@ enum class TestCase(val id: String) {
       FILE_WRITE -> file.write(args)
       FILE_WRITE_THEN_OVERWRITE -> file.writeThenOverwrite(args)
       FILE_OVERWRITE -> file.overwrite(args)
+      FILE_MMAP_READWRITE -> file.mmapReadWrite(args)
       FILE_WRITE_DENIED -> file.writeDenied(args)
       FILE_DELETE -> file.delete(args)
       FILE_DELETE_DENIED -> file.deleteDenied(args)

@@ -554,7 +554,7 @@ apply_config() {
       write_config '{"users":{"0":{"enabled":true}}}'
       ;;
     46)
-      # Issue #26 双视图尺寸一致性：映射路径经模块 FUSE 视图写入，后端由 root 经
+      # Issue #26/#28 双视图尺寸一致性与大读回一致性：映射路径经模块 FUSE 视图写入，后端由 root 经
       # /data/media 直写增长，视图立即 stat/read 最新尺寸。
       write_config '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe26":"Download/Test26"}}}}'
       ;;
@@ -782,7 +782,7 @@ scenario_title() {
     43) echo "存储视图根条目集合与系统视图逐项一致：根级隐藏 MediaProvider 内部目录且不返回点条目" ;;
     44) echo "监视接管：未配置规则的应用在他人规则变更后被接入模块视图，其根条目集合仍与系统视图逐项一致" ;;
     45) echo "SQLite 幽灵名称与自有 media bind：后端目录被绕过视图删除后恢复且无需重启 MediaProvider" ;;
-    46) echo "FUSE 双视图：后端直写增长后视图 stat/read 立即看到最新尺寸，attr 与页缓存不冻结" ;;
+    46) echo "FUSE 双视图：后端增长后 stat/read 立即看到最新尺寸，大读回不缩 i_size" ;;
   esac
 }
 
@@ -4892,10 +4892,11 @@ run_qq_alias_mapped_existing_file_scenario() {
 }
 
 run_fuse_dual_view_size_scenario() {
-  # Issue #26：多视图并发写时 FUSE 视图不得把 attr 缓存或直通页缓存冻结在旧尺寸上。
+  # Issue #26/#28：多视图并发写时 FUSE 视图不得把 attr 缓存或直通页缓存冻结在旧尺寸上；
+  # 关闭 writeback 后，超过读缓冲上限的内核 readahead 请求不得被短应答截成 EOF。
   # 探针序列：应用经 FUSE 视图创建 0 字节文件 → root 绕过视图直写后端增长文件 →
   # 视图内 stat 与 read 必须立即看到与后端一致的最新尺寸；随后在 attr 有效期窗口内
-  # 再次增长，覆盖冻结回归。
+  # 再次增长，并验证 mmap 读回不会把 i_size 缩到单次读上限。
   local scenario="$1"
   local request_dir="${REAL_ROOT}/Download/SrtProbe26"
   # 夹具目录只在后端 f2fs 路径创建：/storage 可见路径取决于系统 FUSE 状态，
@@ -4917,6 +4918,17 @@ run_fuse_dual_view_size_scenario() {
   adb_su "dd if=/dev/zero of='$backend_path' bs=1048576 count=1 seek=1 conv=notrunc 2>/dev/null" >/dev/null || return 1
   run_service_case "$scenario" "dual-view-stat-2m" "file_stat" '^PASS \[file_stat\].*size=2097152,' --es file_path "$request_path" || return 1
   run_service_case "$scenario" "dual-view-read-2m" "file_read" '^PASS \[file_read\].*bytesRead=2097152$' --es file_path "$request_path" || return 1
+
+  local mmap_request_path="${request_dir}/.probe28_mmap.bin"
+  local mmap_backend_path="${target_dir}/.probe28_mmap.bin"
+  adb_su "rm -f '$mmap_backend_path'" >/dev/null || return 1
+  run_service_case "$scenario" "dual-view-mmap-readwrite" "file_mmap_readwrite" '^PASS \[file_mmap_readwrite\].*size=1048576,' --es file_path "$mmap_request_path" --es length 1048576 || return 1
+  local mmap_backend_size
+  mmap_backend_size="$(adb_su "stat -c %s '$mmap_backend_path' 2>/dev/null || echo -1" | tail -1 | tr -d '\r')"
+  if [ "$mmap_backend_size" != "1048576" ]; then
+    echo "dual-view-mmap-backend expected 1048576 bytes, got ${mmap_backend_size:-missing}" >&2
+    return 1
+  fi
 
   return 0
 }

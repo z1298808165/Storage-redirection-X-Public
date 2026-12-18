@@ -337,6 +337,28 @@ fn write_full_at(file: &File, mut data: &[u8], mut offset: u64) -> std::io::Resu
     Ok(total)
 }
 
+/// 读满 `buffer` 或直到 backend 真正 EOF。
+///
+/// 非 writeback 模式下，FUSE 的短 READ 应答会被内核视为 EOF 并更新 inode 的
+/// `i_size`；因此这里只把真实 EOF（`Ok(0)`）或读取错误作为结束，不能把 daemon
+/// 的固定缓冲上限当成文件结尾（Issue #28：高 readahead 设备上的 mmap 尾页
+/// 会因短应答缩尺寸而触发 SIGBUS）。
+fn read_full_at(file: &File, buffer: &mut [u8], mut offset: u64) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buffer.len() {
+        match file.read_at(&mut buffer[total..], offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                offset = offset.saturating_add(n as u64);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
+}
+
 /// xattr 首查/取值两段式应答的中间产物：`size==0` 的探测请求回长度，其余回数据。
 pub(super) enum XattrOutcome {
     Size(u32),
@@ -364,11 +386,20 @@ impl Filesystem for FuseRedirectFs {
         // 原值，根因另案处理：子进程不应在 FUSE 路径上做元数据操作。
         let max_background_enabled = config.set_max_background(128).is_ok();
         let congestion_enabled = config.set_congestion_threshold(96).is_ok();
-        // 128 KiB 是 Linux FUSE 的默认写入上限：内核据 max_write 推导
-        // max_pages（128KiB/4KiB=32 页），每个 worker 的接收缓冲最多只会被
-        // 写满一个请求的量。此前取 4 MiB 时 max_pages=256，宿主 16 个 worker
-        // 各被写满 1 MiB，常驻合计 16.5MB——这是宿主 RES 的主要来源。
+        // 128 KiB 是 Linux FUSE 的默认写入上限：内核不会发出更大的 WRITE，
+        // worker 接收缓冲按协商出的 max_write 分配。此前取 4 MiB 时，宿主 16 个
+        // worker 各被写满 1 MiB，常驻合计 16.5MB——这是宿主 RES 的主要来源。
+        // max_readahead 另在下方收敛到 MAX_READ_SIZE，限制的是 mmap/readahead 应答。
         let max_write_enabled = config.set_max_write(128 * 1024).is_ok();
+        // 内核用 max(max_write, max_readahead) 推导 max_pages。若 daemon 只在
+        // read 回调里用固定缓冲截断应答，却不把 max_readahead 一起降下来，高
+        // readahead 设备会发出大于缓冲的 FUSE_READ；关闭 writeback 后，短应答会被
+        // 内核按 EOF 吸收并缩小 i_size，已有 mmap 的尾部访问随即 SIGBUS（Issue #28）。
+        // 这里把 INIT 协商上限对齐读缓冲；回调侧仍按请求长度完整应答，避免两端漂移。
+        let negotiated_max_readahead = match config.set_max_readahead(MAX_READ_SIZE as u32) {
+            Ok(_) => MAX_READ_SIZE as u32,
+            Err(kernel_max_readahead) => kernel_max_readahead,
+        };
         // 不申请 FUSE_WRITEBACK_CACHE：写回缓存把 i_size 与页缓存钉在内核 inode
         // 上，相机先经后端 fd 写大 `.pending-*`，再经本 FUSE 打开同一文件复制/
         // 改名时，读方命中打开瞬间的旧尺寸即截断出损坏图（Issue #26）。关闭后
@@ -383,7 +414,7 @@ impl Filesystem for FuseRedirectFs {
         self.passthrough_enabled
             .store(passthrough_negotiated, Ordering::Relaxed);
         log::info!(
-            "fuse init pkg={} kernel_abi={} passthrough_supported={} passthrough_enabled={} passthrough_negotiated={} probe_state={:?} passthrough_disabled_by_marker={} stack_depth={} max_background={} congestion={} max_write={} writeback=false",
+            "fuse init pkg={} kernel_abi={} passthrough_supported={} passthrough_enabled={} passthrough_negotiated={} probe_state={:?} passthrough_disabled_by_marker={} stack_depth={} max_background={} congestion={} max_readahead={} max_write={} writeback=false",
             self.policy.session().package_name,
             config.kernel_abi(),
             passthrough_supported,
@@ -394,6 +425,7 @@ impl Filesystem for FuseRedirectFs {
             stack_depth_enabled,
             max_background_enabled,
             congestion_enabled,
+            negotiated_max_readahead,
             max_write_enabled
         );
         Ok(())
@@ -997,12 +1029,15 @@ impl Filesystem for FuseRedirectFs {
             };
             Arc::clone(&open_file.file)
         };
-        let requested = (size as usize).min(MAX_READ_SIZE);
+        // 内核只会按协商出的 max_pages 发 READ；不能在这里按内部缓冲上限截断。
+        // 关闭 writeback 时，任何短于请求长度的应答都会被内核当作 EOF 并缩小
+        // i_size，已有 mmap 之后的页面访问会造成 SIGBUS（Issue #28）。
+        let requested = size as usize;
         FUSE_READ_BUFFER.with(|buffer| {
             let mut buffer = buffer.borrow_mut();
             let reused = buffer.capacity() >= requested;
             buffer.resize(requested, 0);
-            match file.read_at(&mut buffer, offset) {
+            match read_full_at(&file, &mut buffer, offset) {
                 Ok(n) => {
                     self.perf.record_read_buffer(n, reused);
                     reply.data(&buffer[..n]);

@@ -57,6 +57,9 @@ const ATTR_TTL: Duration = Duration::ZERO;
 /// entry 有效期：与原生一致取 0（不缓存查找结果，负查询亦不缓存）。
 const ENTRY_TTL: Duration = Duration::ZERO;
 const ROOT_INO: u64 = 1;
+/// FUSE 单次 READ 上限，同时作为 INIT 协商的 max_readahead 上限。
+/// Linux 按 `max(max_write, max_readahead)` 推导 `max_pages`；关闭 writeback 后，
+/// 任何短于内核请求的 READ 应答都会被当作 EOF 并缩小 i_size（Issue #28）。
 const MAX_READ_SIZE: usize = 256 * 1024;
 
 /// 包解析缓存只在原任务的 UID、启动时间、命令名、域与边界均未变化时复用。

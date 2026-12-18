@@ -8,6 +8,7 @@ import android.system.Os
 import android.system.OsConstants
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import me.fakerqu.mediafileapi.AndroidFileApi
@@ -254,6 +255,100 @@ class FileTestCases(
                         "bytesWritten" to payload.size.toString(),
                         "fileSize" to readBack.size.toString(),
                     ),
+        )
+      }
+
+  fun mmapReadWrite(args: TestCaseArgs): TestResult =
+      TestCase.FILE_MMAP_READWRITE.measure {
+        val targetPath =
+            args.requireFilePath(TestCase.FILE_MMAP_READWRITE)
+                ?: return@measure args.missingPathResult(TestCase.FILE_MMAP_READWRITE)
+        val requestedLength = args.length ?: DEFAULT_MMAP_LENGTH
+        if (requestedLength < 2 || requestedLength > Int.MAX_VALUE) {
+          return@measure TestCase.FILE_MMAP_READWRITE.fail(
+              message = "invalid mmap length",
+              metadata = pathMetadata(targetPath) + mapOf("length" to requestedLength.toString()),
+          )
+        }
+        val target = File(targetPath)
+        target.parentFile?.mkdirs()
+        val headMarker = 0x5a.toByte()
+        val boundaryMarker = 0x3c.toByte()
+        val tailMarker = 0xa5.toByte()
+        val checkReadAheadBoundary = requestedLength > MMAP_READAHEAD_BOUNDARY_OFFSET.toLong() + 1L
+        try {
+          // 第一次打开经 FUSE 创建或截断文件；关闭后重新打开，让下一次 mmap 缺页
+          // 重新通过 FUSE_READ 填充页缓存。
+          RandomAccessFile(target, "rw").use { file ->
+            file.setLength(requestedLength)
+            file.fd.sync()
+          }
+          RandomAccessFile(target, "rw").use { file ->
+            val mapped = file.channel.map(FileChannel.MapMode.READ_WRITE, 0, requestedLength)
+            // 首页缺页会启动 mmap readahead。若内核请求超过 daemon 读上限，256 KiB
+            // 边界页已被该 readahead 锁定；立即访问它会等待短回应，并在 i_size 被
+            // 缩小后确定性地触发 SIGBUS，不依赖固定 sleep。
+            mapped.put(0, headMarker)
+            if (checkReadAheadBoundary) {
+              mapped.put(MMAP_READAHEAD_BOUNDARY_OFFSET, boundaryMarker)
+            }
+            mapped.put(mapped.limit() - 1, tailMarker)
+            mapped.force()
+          }
+        } catch (e: Exception) {
+          return@measure TestCase.FILE_MMAP_READWRITE.fail(
+              message = "mmap read/write failed",
+              metadata = pathMetadata(targetPath) + exceptionMetadata(e),
+          )
+        }
+        val actualSize = target.length()
+        val (actualHead, actualBoundary, actualTail) =
+            RandomAccessFile(target, "r").use { file ->
+              val head = file.read().toByte()
+              val boundary =
+                  if (checkReadAheadBoundary) {
+                    file.seek(MMAP_READAHEAD_BOUNDARY_OFFSET.toLong())
+                    file.read().toByte()
+                  } else {
+                    null
+                  }
+              file.seek(requestedLength - 1)
+              val tail = file.read().toByte()
+              Triple(head, boundary, tail)
+            }
+        val boundaryMatches = actualBoundary == null || actualBoundary == boundaryMarker
+        if (
+            actualSize != requestedLength ||
+                actualHead != headMarker ||
+                !boundaryMatches ||
+                actualTail != tailMarker
+        ) {
+          val failureMetadata =
+              pathMetadata(targetPath) +
+                  mapOf(
+                      "expectedSize" to requestedLength.toString(),
+                      "actualSize" to actualSize.toString(),
+                      "head" to actualHead.toString(),
+                      "tail" to actualTail.toString(),
+                  ) +
+                  (actualBoundary?.let { mapOf("boundary" to it.toString()) } ?: emptyMap())
+          return@measure TestCase.FILE_MMAP_READWRITE.fail(
+              message = "mmap read/write did not preserve file size or markers",
+              metadata = failureMetadata,
+          )
+        }
+        val markerMetadata =
+            linkedMapOf(
+                "size" to actualSize.toString(),
+                "head" to actualHead.toString(),
+            )
+        if (actualBoundary != null) {
+          markerMetadata["boundary"] = actualBoundary.toString()
+        }
+        markerMetadata["tail"] = actualTail.toString()
+        TestCase.FILE_MMAP_READWRITE.pass(
+            message = "mmap read/write preserved size and markers",
+            metadata = pathMetadata(targetPath) + markerMetadata,
         )
       }
 
@@ -936,6 +1031,8 @@ class FileTestCases(
     private const val EXISTS_RETRY_DELAY_MS = 100L
     private const val OVERWRITE_SETTLE_DELAY_MS = 1800L
     private const val DEFAULT_TRUNCATE_LENGTH = 4L
+    private const val DEFAULT_MMAP_LENGTH = 1024L * 1024L
+    private const val MMAP_READAHEAD_BOUNDARY_OFFSET = 256 * 1024
     private const val DEFAULT_CHMOD_MODE = 384
   }
 }

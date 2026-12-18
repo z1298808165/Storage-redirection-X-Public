@@ -829,7 +829,7 @@ function Apply-ScenarioConfig {
             Write-DeviceConfig '{"users":{"0":{"enabled":true}}}'
         }
         46 {
-            # Issue #26 双视图尺寸一致性：映射路径经模块 FUSE 视图写入，
+            # Issue #26/#28 双视图尺寸一致性与大读回一致性：映射路径经模块 FUSE 视图写入，
             # 后端由 root 经 /data/media 直写增长，视图立即 stat/read 最新尺寸。
             Write-DeviceConfig '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe26":"Download/Test26"}}}}'
         }
@@ -2708,7 +2708,7 @@ function Get-ScenarioTitle {
         43 { "storage root listing matches system view entry by entry; mediaprovider internal dirs hidden and no dot entries" }
         44 { "monitor-captured app: after another app's rule change the app is attached to the module view and its root listing still matches the system view" }
         45 { "sqlite ghost names and own media bind: backend-only removal recovers without restarting MediaProvider" }
-        46 { "FUSE dual view: view stat/read stay fresh after backend growth" }
+        46 { "FUSE dual view: stat/read stay fresh and large mmap readback keeps i_size" }
     }
 }
 
@@ -2857,10 +2857,11 @@ function Invoke-NestedMappingChainScenario {
     $ok
 }
 function Invoke-FuseDualViewSizeScenario {
-    # Issue #26：多视图并发写时 FUSE 视图不得把 attr 缓存或直通页缓存冻结在旧尺寸上。
+    # Issue #26/#28：多视图并发写时 FUSE 视图不得把 attr 缓存或直通页缓存冻结在旧尺寸上；
+    # 关闭 writeback 后，超过读缓冲上限的内核 readahead 请求不得被短应答截成 EOF。
     # 探针序列：应用经 FUSE 视图创建 0 字节文件 → root 绕过视图直写后端增长文件 →
     # 视图内 stat 与 read 必须立即看到与后端一致的最新尺寸；随后在 attr 有效期窗口内
-    # 再次增长，覆盖冻结回归。
+    # 再次增长，并验证 mmap 读回不会把 i_size 缩到单次读上限。
     param([int]$Scenario)
     $requestDir = "$RealRoot/Download/SrtProbe26"
     # 夹具目录只在后端 f2fs 路径创建：/storage 可见路径取决于系统 FUSE 状态，
@@ -2884,6 +2885,19 @@ function Invoke-FuseDualViewSizeScenario {
     Invoke-Su "dd if=/dev/zero of='$backendPath' bs=1048576 count=1 seek=1 conv=notrunc 2>/dev/null" | Out-Null
     $ok = (Invoke-ServiceCase "scenario-$Scenario" "dual-view-stat-2m" "file_stat" @{ file_path = $requestPath } '^PASS \[file_stat\].*size=2097152,').Ok -and $ok
     $ok = (Invoke-ServiceCase "scenario-$Scenario" "dual-view-read-2m" "file_read" @{ file_path = $requestPath } '^PASS \[file_read\].*bytesRead=2097152$').Ok -and $ok
+
+    $mmapRequestPath = "$requestDir/.probe28_mmap.bin"
+    $mmapBackendPath = "$targetDir/.probe28_mmap.bin"
+    Invoke-Su "rm -f '$mmapBackendPath'" | Out-Null
+    $mmapCase = Invoke-ServiceCase "scenario-$Scenario" "dual-view-mmap-readwrite" "file_mmap_readwrite" @{ file_path = $mmapRequestPath; length = "1048576" } '^PASS \[file_mmap_readwrite\].*size=1048576,'
+    $ok = $mmapCase.Ok -and $ok
+    if ($mmapCase.Ok) {
+        $backendSize = Get-SuValue "stat -c %s '$mmapBackendPath' 2>/dev/null || echo -1"
+        if ($backendSize -ne "1048576") {
+            $script:Failures.Add("scenario-$Scenario/dual-view-mmap-backend expected 1048576 bytes, got $backendSize")
+            $ok = $false
+        }
+    }
 
     $ok
 }
