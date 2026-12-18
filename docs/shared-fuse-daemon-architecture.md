@@ -420,7 +420,7 @@ CI 测试流为共享宿主增加**轻量时间点快照**：每个 Android job 
 - 可参考 Fuse-Proxy 的 zygisk 通知转被动模式，降低 `/proc` 扫描开销。
 - 在双 ABI 部署完整性和兼容性得到验证前，继续保留周期扫描兜底。
 
-### attr 缓存与写回缓存：归零与禁用（Issue #26）
+### attr 缓存与写回缓存：归零与禁用（Issue #26/#28）
 
 `ATTR_TTL` 为 `Duration::ZERO`，且会话不再申请 `FUSE_WRITEBACK_CACHE`；open/create 应答也不再携带
 `FOPEN_KEEP_CACHE`。原因仍是双视图并发写：应用经 FUSE 视图创建文件后，MediaProvider/相机线程可经
@@ -431,9 +431,16 @@ CI 测试流为共享宿主增加**轻量时间点快照**：每个 Android job 
 第二个 backing 会让 open 返回 EIO；内核会为每个 open 按该 fd 的 `f_flags` 建立独立 `backing_file`，
 因此读写句柄共享注册项不会共用文件位置或权限。
 
-回归：设备场景 46（见 [设备与测试流](device-testing.md)）复测双视图尺寸与读取字节数；源码守卫
-`.github/tests/test_fuse_cache_consistency.py` 锁定 writeback 能力位、`ATTR_TTL`、`FOPEN_KEEP_CACHE`
-与 backing 按 inode 复用不被回退。
+关闭 writeback 后，FUSE READ 的短应答会被内核当成 EOF 并更新 inode 的 `i_size`。Issue #28 的
+真机崩溃链路是：高 readahead 设备发出大于 256 KiB 的 mmap READ，daemon 按固定读缓冲返回短
+应答，内核缩小 `i_size`，随后同一映射的尾页访问触发 SIGBUS。会话现在在 INIT 中把
+`max_readahead` 收敛到 `MAX_READ_SIZE`，read 回调按内核请求长度读满，只在 backend 真正 EOF
+时返回短数据。
+
+回归：设备场景 46（见 [设备与测试流](device-testing.md)）复测双视图尺寸、读取字节数以及大
+mmap 读回不缩 `i_size`；源码守卫 `.github/tests/test_fuse_cache_consistency.py` 锁定 writeback
+能力位、`ATTR_TTL`、`FOPEN_KEEP_CACHE`、`max_readahead` 收敛、read 不截短与 backing 按 inode
+复用不被回退。
 
 ### entry 缓存有效期（`ENTRY_TTL`）：实测数据与保持 0 的理由
 
