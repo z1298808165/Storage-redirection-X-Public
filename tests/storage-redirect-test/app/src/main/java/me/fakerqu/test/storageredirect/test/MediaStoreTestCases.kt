@@ -300,13 +300,13 @@ class MediaStoreTestCases(
   fun readThumbnailImage(args: TestCaseArgs): TestResult =
       readThumbnailImage(TestCase.MEDIASTORE_READ_THUMBNAIL_IMAGE, args)
 
-  fun openTypedAssetFileCollection(): TestResult =
+  fun openTypedAssetFileCollection(args: TestCaseArgs = TestCaseArgs()): TestResult =
       TestCase.MEDIASTORE_OPEN_TYPED_COLLECTION.measure {
         val testCase = TestCase.MEDIASTORE_OPEN_TYPED_COLLECTION
         val collectionUri = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
         val source =
             ParcelFileDescriptor.open(
-                File(context.applicationInfo.sourceDir),
+                File(args.filePath ?: context.applicationInfo.sourceDir),
                 ParcelFileDescriptor.MODE_READ_ONLY,
             )
         val options = Bundle().apply { putParcelable("file_descriptor", source) }

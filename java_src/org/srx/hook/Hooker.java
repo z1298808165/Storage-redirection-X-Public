@@ -34,6 +34,8 @@ import java.util.regex.Pattern;
 public class Hooker {
   private static final String HIDDEN_ROW_SENTINEL = "\u001FSRX_HIDDEN_ROW";
   private static final String READ_ONLY_DENIED_SENTINEL_PREFIX = "__SRX_READ_ONLY_DENIED__:";
+  private static final String ANDROID_CONTENT_SCHEME = "content";
+  private static final String FILE_DESCRIPTOR_BUNDLE_KEY = "file_descriptor";
   private static final int ANDROID_USER_ID_OFFSET = 100000;
   private static final int ANDROID_APP_UID_START = 10000;
   private static final String[] PUBLIC_MEDIA_ROOTS = {
@@ -241,10 +243,33 @@ public class Hooker {
         // 这里若继续尝试映射文件，可能把未配置应用的原图读取带入其它调用方
         // 的路径提示或映射目标，导致缩略图可见但原图打开失败。
         recordProviderOpenPath(this, args, actualArgs, callerUid, callerPid);
+        Method openMethod = target instanceof Method ? (Method) target : null;
+        // Issue #26 真机场景中系统进程 redirect_enabled=false，也会通过
+        // getOriginalMediaFormatFileDescriptor 传入原始 fd。只在该请求形状下捕获，
+        // 供后续特征失败兜底复用；普通 open 不捕获。
+        if (isOriginalFileDescriptorRequest(openMethod, actualArgs)) {
+          captureMediaSourceFileDescriptor(this, actualArgs, callerUid);
+        }
         Object result;
         try {
           result = callBackupPassthrough(args);
         } catch (Throwable passthroughFailure) {
+          SourceFdCapture capturedFd =
+              mayFallbackOriginalFileDescriptor(openMethod, actualArgs, passthroughFailure)
+                  ? takeRecentMediaSourceFd(callerUid)
+                  : null;
+          try {
+            Object fallback =
+                fallbackOriginalFileDescriptor(
+                    openMethod, actualArgs, passthroughFailure, capturedFd);
+            if (fallback != null) {
+              logOpenFallback("original_fd_fallback", callerUid, passthroughFailure);
+              logOpenResult("original_fd_fallback", fallback);
+              return fallback;
+            }
+          } finally {
+            closeQuietly(capturedFd);
+          }
           // 与重定向分支同款的静默失败：未开启重定向的调用方（QQ/B 站图片走这里）
           // open 被拒时应用侧只会看到空图，此前这里不留任何痕迹。
           logOpenBackupFailure(callerUid, passthroughFailure);
@@ -289,6 +314,22 @@ public class Hooker {
         try {
           result = callBackup(args);
         } catch (Throwable backupFailure) {
+          Method openMethod = target instanceof Method ? (Method) target : null;
+          SourceFdCapture capturedFd =
+              mayFallbackOriginalFileDescriptor(openMethod, actualArgs, backupFailure)
+                  ? takeRecentMediaSourceFd(callerUid)
+                  : null;
+          try {
+            Object fallback =
+                fallbackOriginalFileDescriptor(openMethod, actualArgs, backupFailure, capturedFd);
+            if (fallback != null) {
+              logOpenFallback("original_fd_fallback", callerUid, backupFailure);
+              logOpenResult("original_fd_fallback", fallback);
+              return fallback;
+            }
+          } finally {
+            closeQuietly(capturedFd);
+          }
           // 原始 open 抛出的异常在这里原本是静默的：调用方（应用）会自行捕获并把失败降级成
           // null，于是现场只剩「应用侧拿不到 fd」，既看不到原因也看不到路径。显式记一条，
           // 让「open 被谁拒了」可查——真机上排查 MediaStore 创建失败时就卡在这一步。
@@ -3284,11 +3325,125 @@ public class Hooker {
     return new OpenRequest(uri, (String) args[1]);
   }
 
+  /**
+   * Issue #26：MediaProvider.getOriginalMediaFormatFileDescriptor() 把应用传入的 file_descriptor 连同集合 URI
+   * 交给 openTypedAssetFile。当 fd 来自 srx_fuse_host 时， MediaProvider 用自身 FUSE 挂载的 st_dev 校验失败并抛出
+   * FileNotFoundException。 只在错误文案、方法名与集合 URI 均匹配时才允许消费已捕获 fd，避免把普通文件不存在 或其它异常静默吞掉。
+   */
+  private static boolean mayFallbackOriginalFileDescriptor(
+      Method method, Object[] args, Throwable failure) {
+    if (!(failure instanceof FileNotFoundException)) return false;
+    String message = failure.getMessage();
+    return message != null
+        && message.contains("Failed to fetch original file descriptor")
+        && isOriginalFileDescriptorRequest(method, args);
+  }
+
+  /** 复制入口阶段已捕获的原始 fd，并包装成 MediaProvider openTypedAssetFile 的返回类型。 */
+  private static Object fallbackOriginalFileDescriptor(
+      Method method, Object[] args, Throwable failure, SourceFdCapture captured) {
+    String message = failure == null ? null : failure.getMessage();
+    logOpenFallbackGuard("enter", method, args, failure, message);
+    if (!(failure instanceof FileNotFoundException)) {
+      logOpenFallbackGuard("reject_failure_type", method, args, failure, message);
+      return null;
+    }
+    if (message == null || !message.contains("Failed to fetch original file descriptor")) {
+      logOpenFallbackGuard("reject_message", method, args, failure, message);
+      return null;
+    }
+    if (!isOriginalFileDescriptorRequest(method, args)) {
+      logOpenFallbackGuard("reject_request", method, args, failure, message);
+      return null;
+    }
+    if (captured == null || captured.pfd == null) {
+      logOpenFallbackGuard("reject_captured_fd", method, args, failure, message);
+      return null;
+    }
+    ParcelFileDescriptor duplicate = dupOriginalFileDescriptor(captured.pfd);
+    if (duplicate == null) {
+      logOpenFallbackGuard("reject_dup", method, args, failure, message);
+      return null;
+    }
+    return wrapOpenResult(duplicate);
+  }
+
+  private static boolean isOriginalFileDescriptorRequest(Method method, Object[] args) {
+    if (!(method != null && "openTypedAssetFile".equals(method.getName()))) return false;
+    if (args == null || args.length == 0 || !(args[0] instanceof android.net.Uri)) return false;
+    android.net.Uri uri = (android.net.Uri) args[0];
+    if (!ANDROID_CONTENT_SCHEME.equalsIgnoreCase(uri.getScheme())) return false;
+    if (!"media".equals(uri.getAuthority())) return false;
+    String path = uri.getPath();
+    return path != null && path.endsWith("/file");
+  }
+
+  private static boolean hasOriginalFileDescriptorArgument(Object[] args) {
+    return originalFileDescriptorArgument(args) != null;
+  }
+
+  private static ParcelFileDescriptor originalFileDescriptorArgument(Object[] args) {
+    if (args == null) return null;
+    for (Object arg : args) {
+      if (!(arg instanceof android.os.Bundle)) continue;
+      android.os.Bundle bundle = (android.os.Bundle) arg;
+      if (!bundle.containsKey(FILE_DESCRIPTOR_BUNDLE_KEY)) continue;
+      Object value = bundle.getParcelable(FILE_DESCRIPTOR_BUNDLE_KEY);
+      if (value instanceof ParcelFileDescriptor) return (ParcelFileDescriptor) value;
+    }
+    return null;
+  }
+
+  private static ParcelFileDescriptor dupOriginalFileDescriptor(ParcelFileDescriptor pfd) {
+    if (pfd == null) return null;
+    try {
+      return ParcelFileDescriptor.dup(pfd.getFileDescriptor());
+    } catch (Throwable ignored) {
+      return null;
+    }
+  }
+
+  private static void logOpenFallback(String reason, int callerUid, Throwable failure) {
+    if (!shouldLog()) return;
+    logInfo(
+        "java open fallback reason="
+            + reason
+            + " caller_uid="
+            + callerUid
+            + " kind="
+            + describeFailure(failure));
+  }
+
+  private static void logOpenFallbackGuard(
+      String guard, Method method, Object[] args, Throwable failure, String message) {
+    if (!shouldLog()) return;
+    String methodName = method == null ? "null" : method.getName();
+    String uri = args != null && args.length > 0 ? String.valueOf(args[0]) : "null";
+    boolean hasFd = hasOriginalFileDescriptorArgument(args);
+    logInfo(
+        "java open fallback guard="
+            + guard
+            + " method="
+            + methodName
+            + " uri="
+            + uri
+            + " has_fd="
+            + hasFd
+            + " failure="
+            + (failure == null ? "null" : failure.getClass().getName())
+            + " message="
+            + message);
+  }
+
   private static Object wrapOpenResult(Method method, ParcelFileDescriptor pfd) {
     if (AssetFileDescriptor.class.isAssignableFrom(method.getReturnType())) {
       return new AssetFileDescriptor(pfd, 0, AssetFileDescriptor.UNKNOWN_LENGTH);
     }
     return pfd;
+  }
+
+  private static Object wrapOpenResult(ParcelFileDescriptor pfd) {
+    return new AssetFileDescriptor(pfd, 0, AssetFileDescriptor.UNKNOWN_LENGTH);
   }
 
   private static final class OpenRequest {
@@ -4269,24 +4424,11 @@ public class Hooker {
     try {
       if (!(hooker != null && hooker.target instanceof Method)) return;
       Method method = (Method) hooker.target;
-      if (!"openTypedAssetFile".equals(method.getName())) return;
-      if (actualArgs == null
-          || actualArgs.length < 3
-          || !(actualArgs[0] instanceof android.net.Uri)) return;
-      String uri = String.valueOf(actualArgs[0]);
-      if (!uri.startsWith("content://media/") || !uri.endsWith("/file")) return;
-      android.os.Bundle bundle = null;
-      for (Object arg : actualArgs) {
-        if (arg instanceof android.os.Bundle) {
-          bundle = (android.os.Bundle) arg;
-          break;
-        }
-      }
-      if (bundle == null || !bundle.containsKey("file_descriptor")) return;
-      Object fdValue = bundle.getParcelable("file_descriptor");
-      if (!(fdValue instanceof ParcelFileDescriptor)) return;
-      ParcelFileDescriptor dup =
-          ParcelFileDescriptor.dup(((ParcelFileDescriptor) fdValue).getFileDescriptor());
+      if (!isOriginalFileDescriptorRequest(method, actualArgs)) return;
+      ParcelFileDescriptor source = originalFileDescriptorArgument(actualArgs);
+      if (source == null) return;
+      ParcelFileDescriptor dup = dupOriginalFileDescriptor(source);
+      if (dup == null) return;
       long size = statFileDescriptorSize(dup);
       if (size <= 0) {
         closeQuietly(dup);

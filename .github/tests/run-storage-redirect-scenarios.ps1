@@ -2693,7 +2693,7 @@ function Get-ScenarioTitle {
         28 { "MediaStore query keeps read-only real image visible" }
         29 { "config hot reload switches running app from default redirect to path mapping" }
         30 { "MediaProvider collection URI openTypedAssetFile bypasses single-row remapping" }
-        31 { "disabled redirect keeps thumbnail and full image readable" }
+        31 { "disabled redirect keeps thumbnail, full image and original fd readable" }
         32 { "real backend recovery survives app restart without restarting MediaProvider" }
         33 { "MediaProvider hot reload preserves app mounts and image saving" }
         34 { "own package QQfile_recv paths stay real" }
@@ -4261,6 +4261,24 @@ function Invoke-MountNamespaceReadOnlyWildcardFallbackScenario {
     $ok
 }
 
+function Invoke-MediaStoreOpenTypedCollectionDisabledScenario {
+    param([int]$Scenario)
+    $imagePath = Join-Path $script:ReadOnlyMediaRoot $script:ReadOnlyImageFile
+    if (-not (Wait-MediaProviderReady "scenario-$Scenario/typed-collection-disabled" 60)) { return $false }
+    if (-not (Wait-MediaProviderHookReady "scenario-$Scenario/typed-collection-disabled" 60)) { return $false }
+    $result = Invoke-ServiceCase "scenario-$Scenario" "typed-collection-disabled" "mediastore_open_typed_collection" @{ file_path = $imagePath } "^PASS \[mediastore_open_typed_collection\]"
+    $mediaPid = Get-MediaProviderPid
+    if (-not $mediaPid) { $script:Failures.Add("scenario-$Scenario/typed-collection-disabled missing media provider PID"); return $false }
+    $providerLog = Join-Path $script:ArtifactDir "scenario-$Scenario-typed-collection-disabled-provider.log"
+    Invoke-Adb @("logcat", "-d", "-v", "threadtime", "--pid", $mediaPid, "-s", "SRX:V") | Set-Content -LiteralPath $providerLog -Encoding utf8
+    & python "$PSScriptRoot/verify-disabled-original-fd.py" "$script:ArtifactDir/scenario-$Scenario-typed-collection-disabled-result.txt" $providerLog $mediaPid
+    if ($LASTEXITCODE -ne 0) {
+        $script:Failures.Add("scenario-$Scenario/typed-collection-disabled missing original fd fallback")
+        return $false
+    }
+    $result.Ok
+}
+
 function Invoke-MediaStoreOpenTypedCollectionScenario {
     param([int]$Scenario)
     Wait-MediaProviderReady "$Scenario/typed-collection" 60 | Out-Null
@@ -4914,7 +4932,7 @@ function Invoke-Scenario {
         28 { Invoke-MediaStoreReadOnlyQueryScenario $Scenario }
         29 { Invoke-ConfigHotReloadScenario $Scenario }
         30 { Invoke-MediaStoreOpenTypedCollectionScenario $Scenario }
-        31 { Invoke-MediaStoreDisabledRedirectImageScenario $Scenario }
+        31 { Invoke-ScenarioChecks $Scenario @({ Invoke-MediaStoreDisabledRedirectImageScenario $Scenario }, { Invoke-MediaStoreOpenTypedCollectionDisabledScenario $Scenario }) }
         32 { Invoke-BackendEndpointRecoveryScenario $Scenario }
         33 { Invoke-QuickMediaProviderRestartRecoveryScenario $Scenario }
         34 { Invoke-OwnPrivateDirectoriesScenario $Scenario }

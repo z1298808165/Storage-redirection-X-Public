@@ -247,7 +247,7 @@ enum class TestCase(val id: String) {
       MEDIASTORE_THUMBNAIL_IMAGE -> mediaStore.thumbnailImage(args)
       MEDIASTORE_THUMBNAIL_VIDEO -> mediaStore.thumbnailVideo(args)
       MEDIASTORE_READ_THUMBNAIL_IMAGE -> mediaStore.readThumbnailImage(args)
-      MEDIASTORE_OPEN_TYPED_COLLECTION -> mediaStore.openTypedAssetFileCollection()
+      MEDIASTORE_OPEN_TYPED_COLLECTION -> mediaStore.openTypedAssetFileCollection(args)
 
       FILE_LIST_DIR -> file.listDir(args)
       FILE_LIST_DIR_TREE -> file.listDirTree(args)

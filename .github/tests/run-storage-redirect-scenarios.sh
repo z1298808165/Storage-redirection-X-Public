@@ -767,7 +767,7 @@ scenario_title() {
     28) echo "MediaStore 查询：只读真实图片路径应对应用可见" ;;
     29) echo "配置热更新：运行中应用无需重启即可从默认重定向切换到路径映射" ;;
     30) echo "MediaProvider 集合 URI：openTypedAssetFile 不应重映射首条媒体记录" ;;
-    31) echo "关闭重定向：缩略图与原图均按真实 MediaStore 路径读取" ;;
+    31) echo "关闭重定向：缩略图、原图与集合 URI 原图 fd 均按真实 MediaStore 路径读取" ;;
     32) echo "真实后端失联恢复：应用重启后无需重启 MediaProvider 即可继续保存图片" ;;
     33) echo "MediaProvider 进程内热重载后应用挂载与图片保存恢复" ;;
     34) echo "启用重定向，验证自有包名 Android/data|media|obb/Tencent/QQfile_recv 保持真实路径" ;;
@@ -4958,6 +4958,19 @@ run_nested_mapping_chain_scenario() {
     check_file_missing "scenario-${scenario}-nested-mapping-request" "$file"
 }
 
+run_mediastore_open_typed_collection_disabled_scenario() {
+  local scenario="$1" media_pid evidence="$SRT_ARTIFACT_DIR/scenario-$1-typed-collection-disabled-provider.log"
+  local image_path="$READ_ONLY_MEDIA_ROOT/$READ_ONLY_IMAGE_FILE"
+  wait_media_provider_ready "scenario-${scenario}-typed-collection-disabled" 60 || return 1
+  ensure_media_provider_hook_ready "scenario-${scenario}-typed-collection-disabled" || return 1
+  run_service_case "$scenario" "typed-collection-disabled" "mediastore_open_typed_collection" '^PASS \[mediastore_open_typed_collection\]' --es file_path "$image_path" || return 1
+  media_pid="$(media_provider_pid)"
+  [[ "$media_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  adb logcat -d -v threadtime --pid "$media_pid" -s SRX:V > "$evidence" || return 1
+  host_python "$(dirname "$SRT_MEDIA_PROVIDER_PID_SCRIPT")/verify-disabled-original-fd.py" \
+    "$SRT_ARTIFACT_DIR/scenario-$scenario-typed-collection-disabled-result.txt" "$evidence" "$media_pid"
+}
+
 run_mediastore_open_typed_collection_scenario() {
   local scenario="$1" media_pid evidence="$SRT_ARTIFACT_DIR/scenario-$1-provider.log"
   wait_media_provider_ready "scenario-${scenario}-typed-collection" 60 || return 1
@@ -5753,7 +5766,8 @@ run_scenario() {
       check_file_missing "disabled-redirect-stale-map-target" "$REAL_ROOT/Pictures/SrtLocked/$READ_ONLY_IMAGE_FILE" &&
         run_service_case "$scenario" "disabled-redirect-image-read" "mediastore_read_thumbnail_image" '^PASS \[mediastore_read_thumbnail_image\]' --es file_name "$READ_ONLY_IMAGE_FILE" --es expected_path "$READ_ONLY_MEDIA_ROOT/$READ_ONLY_IMAGE_FILE" &&
         check_file_exists "disabled-redirect-image-real" "$READ_ONLY_MEDIA_ROOT/$READ_ONLY_IMAGE_FILE" &&
-        check_file_missing "disabled-redirect-image-private" "$PRIVATE_READ_ONLY_MEDIA_ROOT/$READ_ONLY_IMAGE_FILE"
+        check_file_missing "disabled-redirect-image-private" "$PRIVATE_READ_ONLY_MEDIA_ROOT/$READ_ONLY_IMAGE_FILE" &&
+        run_mediastore_open_typed_collection_disabled_scenario "$scenario"
       ;;
     32)
       echo "step 5/7: 验证应用重启后真实后端可恢复且 MediaProvider PID 不变"
@@ -6086,7 +6100,7 @@ export -f run_app_caller_media_provider_attribution_scenario
 export -f invalidate_visible_view invalidate_backend_fixture_view
 # 设备级坏态取证由失败分支在独立子 shell 里调用，同样必须导出。
 export -f capture_storage_bad_state_snapshot
-export -f backend_storage_path
+export -f backend_storage_path run_mediastore_open_typed_collection_disabled_scenario
 
 failure_artifacts_captured=0
 storage_snapshot_captured=0

@@ -183,8 +183,8 @@
     {
       "id": 31,
       "config_mode": "standard",
-      "bash_title": "关闭重定向：缩略图与原图均按真实 MediaStore 路径读取",
-      "powershell_title": "disabled redirect keeps thumbnail and full image readable"
+      "bash_title": "关闭重定向：缩略图、原图与集合 URI 原图 fd 均按真实 MediaStore 路径读取",
+      "powershell_title": "disabled redirect keeps thumbnail, full image and original fd readable"
     },
     {
       "id": 32,

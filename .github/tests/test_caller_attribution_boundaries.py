@@ -604,13 +604,13 @@ fn main() {
                 "public Object providerMutationCallback"
             )
         ]
+        disabled_start = callback.index("if (!redirectEnabled)")
         disabled_branch = callback[
-            callback.index("if (!redirectEnabled)") : callback.index(
-                "captureMediaSourceFileDescriptor", callback.index("if (!redirectEnabled)")
-            )
+            disabled_start : callback.index("enterProviderInternalCall();", disabled_start)
         ]
         self.assertNotIn("tryOpenMappedMediaFile", disabled_branch)
         self.assertIn("callBackupPassthrough(args)", disabled_branch)
+        self.assertIn("isOriginalFileDescriptorRequest(openMethod, actualArgs)", disabled_branch)
 
     def test_public_media_store_values_fall_back_to_physical_storage(self) -> None:
         java = read("java_src/org/srx/hook/Hooker.java")
