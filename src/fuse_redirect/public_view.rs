@@ -216,10 +216,10 @@ pub(super) fn rename(
     }
     // 公共文件可能刚由系统视图创建，底层 backend 尚未出现；出现时只用 inode
     // 交叉校验，不比较 dev（系统 FUSE 与 f2fs 本来就是不同设备号）。
-    if let Ok(backend_meta) = fs::symlink_metadata(&old.path) {
-        if backend_meta.ino() != before.ino() {
-            return Err(stale());
-        }
+    if let Ok(backend_meta) = fs::symlink_metadata(&old.path)
+        && backend_meta.ino() != before.ino()
+    {
+        return Err(stale());
     }
     let same = |m: &Metadata| m.dev() == view.device && m.ino() == before.ino();
     let result = if noreplace {
@@ -281,10 +281,10 @@ pub(super) fn utimens(
     let view = View::current(policy)?;
     let path = view.path(backend);
     let visible = fs::symlink_metadata(&path)?;
-    if let Ok(backend_meta) = fs::symlink_metadata(&backend.path) {
-        if backend_meta.ino() != visible.ino() {
-            return Err(stale());
-        }
+    if let Ok(backend_meta) = fs::symlink_metadata(&backend.path)
+        && backend_meta.ino() != visible.ino()
+    {
+        return Err(stale());
     }
     view.check_visible(&visible)?;
     let times = [
@@ -337,10 +337,10 @@ pub(super) fn truncate(
     if !visible.is_file() {
         return Err(stale());
     }
-    if let Ok(backend_meta) = fs::symlink_metadata(&backend.path) {
-        if backend_meta.ino() != visible.ino() {
-            return Err(stale());
-        }
+    if let Ok(backend_meta) = fs::symlink_metadata(&backend.path)
+        && backend_meta.ino() != visible.ino()
+    {
+        return Err(stale());
     }
     view.check_visible_file(&visible)?;
     let file = OpenOptions::new()
