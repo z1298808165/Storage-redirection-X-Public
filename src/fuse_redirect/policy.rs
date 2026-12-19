@@ -128,12 +128,13 @@ pub(super) struct BackendPath {
     pub(super) is_app_private_backend: bool,
 }
 
-/// 原生 scoped storage 下应用 uid 允许按系统公共视图访问的公共媒体集合（存储根一级目录）。
+/// 原生 scoped storage 下应用 uid 允许直接写入的公共媒体集合（存储根一级目录）。
 ///
 /// MediaProvider 对普通应用的 FUSE 写放行范围是「应用自有私有目录 + 公共媒体集合」；
-/// 读路径也必须保持同一真实公共 backend，否则文件刚写入系统视图，后续重新 lookup
-/// 却会切回应用沙盒。宿主会话的数据面直连 f2fs，必须在读写路由两端复用这层判据。
-/// 自定义一级目录（例如 `alipay/`、`tencent/`）仍不属于公共集合，除非显式配置放行。
+/// 宿主会话的数据面直连 f2fs 后端，绕过了这层判定。Real 写入门控必须复用这道判据，
+/// 否则映射/放行到真实路径的应用写仍会被误拒；是否走 Real 路由仍由显式规则
+/// （allowed_real_paths、path_mappings、仅映射模式等）决定，默认重定向模式下的
+/// 公共目录继续进入应用沙盒，不能仅凭目录名把请求改判为真实后端。
 const NATIVE_PUBLIC_MEDIA_TOP_DIRS: &[&str] = &[
     "Download",
     "DCIM",
@@ -149,7 +150,7 @@ const NATIVE_PUBLIC_MEDIA_TOP_DIRS: &[&str] = &[
     "Ringtones",
 ];
 
-/// 判断视图路径是否落在原生公共媒体集合内。
+/// 判断视图路径是否落在原生允许应用写入的公共媒体集合内。
 ///
 /// 只认存储根一级目录名（`Download/...`、`DCIM/...` 等）；存储根本身、`Android/`
 /// 与其它自定义一级目录（`alipay/`、`tencent/` 等）不属于公共集合，与原生
@@ -1481,10 +1482,6 @@ impl RedirectPolicy {
             || self.matches_any(&self.allowed_real_index, storage_path)
             || self.is_shared_media_subtree_path(storage_path)
             || delegate_foreign_private
-            // backend 路由必须与 Real 写入门控共用同一套原生公共目录判据。
-            // 否则标准公共目录会先被放进 Redirect backend，后续 rename/write
-            // 虽然对应用返回成功，却永远不会进入系统 MediaProvider 视图。
-            || is_native_public_media_path(storage_path)
             || matches!(operation, OperationKind::Read)
                 && (is_read_only || self.has_real_child_rule(storage_path))
         {

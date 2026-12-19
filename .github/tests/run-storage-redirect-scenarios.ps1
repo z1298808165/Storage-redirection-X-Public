@@ -869,9 +869,10 @@ function Apply-ScenarioConfig {
         46 {
             # Issue #26/#28 双视图尺寸一致性与大读回一致性：映射路径经模块 FUSE 视图写入，
             # 后端由 root 经 /data/media 直写增长，视图立即 stat/read 最新尺寸。
-            # 标准公共目录由策略统一判定为真实公共 backend；场景不再通过
-            # allowed_real_paths 逐目录补丁，避免只修 Documents 又漏其它目录。
-            Write-DeviceConfig '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe26":"Download/Test26"}}}}'
+            # 场景验证真实公共 backend 经系统 MediaProvider 视图写入：仅映射模式让未命中映射的
+            # 公共目录保持原生真实路径，默认重定向模式仍按场景 2/3 契约进入应用沙盒，不能靠
+            # allowed_real_paths 逐目录放行绕过。
+            Write-DeviceConfig '{"users":{"0":{"enabled":true,"mapping_mode_only":true,"path_mappings":{"Download/SrtProbe26":"Download/Test26"}}}}'
         }
         default { throw "未知场景 $Scenario" }
     }

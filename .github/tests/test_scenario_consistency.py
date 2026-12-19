@@ -264,8 +264,9 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertNotIn("apply_fd_metadata", public)
 
     def test_public_view_scenario_config_does_not_use_directory_allowlist(self) -> None:
-        # 公共视图必须由后端与真实路径策略判定，场景 46 不得再用逐目录白名单
-        # 把本该统一生效的公共目录修成"只对列出的目录可用"。
+        # 公共视图必须由后端与真实路径策略判定，场景 46 不得用逐目录 allowed_real_paths
+        # 把统一生效的公共目录修成"只对列出的目录可用"；未命中映射的公共目录保持真实路径
+        # 由仅映射模式表达。
         bash_config = section(self.bash, "apply_config()", "target_path()")
         ps_config = section(self.powershell, "function Apply-ScenarioConfig", "function Clear-Results")
         bash_block = re.search(r"(?ms)^    46\)\n(.*?)(?=^    [0-9|]+\))", bash_config)
@@ -276,6 +277,7 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIsNotNone(ps_block)
         for block in (bash_block.group(1), ps_block.group(1)):
             self.assertNotIn('"allowed_real_paths"', block)
+            self.assertIn('"mapping_mode_only":true', block)
             self.assertIn("Download/SrtProbe26", block)
             self.assertIn("Download/Test26", block)
 
