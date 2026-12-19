@@ -253,6 +253,10 @@ class ScenarioConsistencyTest(unittest.TestCase):
         # getattr 一样归一到策略 uid，mknod 普通文件也必须走同一系统视图链。
         open_routed = section(mod, "fn open_routed_file(", "fn open_backend_file_for_create(")
         self.assertIn("public_view::open(policy, backend, flags, mode)", open_routed)
+        # 公共路径读、写、创建必须共享同一系统视图 inode/页缓存，不能按写意图把
+        # 只读 open 退回后端直读；唯一保留的例外是仅作路径定位的 O_PATH。
+        self.assertIn("flags & libc::O_PATH == 0", open_routed)
+        self.assertNotIn("open_flags_write", open_routed)
         create_fn = section(callbacks, "fn create(", "fn mknod(")
         self.assertIn("Some(metadata)", create_fn)
         self.assertIn("attr.uid = policy.uid.cast_unsigned()", create_fn)

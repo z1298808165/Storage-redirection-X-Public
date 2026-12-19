@@ -580,7 +580,7 @@ class FileTestCases(
         val root =
             args.requireFileDirOrPath(TestCase.FILE_MUTATION_LIFECYCLE)
                 ?: return@measure args.missingDirOrPathResult(TestCase.FILE_MUTATION_LIFECYCLE)
-        runFileMutationLifecycle(File(root))
+        runFileMutationLifecycle(File(root), publicFuseView = args.publicFuseView)
         TestCase.FILE_MUTATION_LIFECYCLE.pass(
             message = "mutation lifecycle completed",
             metadata = pathMetadata(root),

@@ -3241,7 +3241,12 @@ function Invoke-FileMutationLifecycleScenario {
             $expected = "$BackendRoot/Download/SrtMutationMapped"
             $shadow = "$BackendPrivateRoot/Download/SrtMutationRequest"
         }
-        $result = Invoke-ServiceCase "scenario-$Scenario" "mutation-$kind" "file_mutation_lifecycle" @{ file_dir = $request } '^PASS \[file_mutation_lifecycle\]'
+        # Allowed 命中 allowed_real_paths，公共文件经系统 MediaProvider FUSE 视图读写：
+        # 其 pf_setattr 带 fd 截断后仍按路径回填属性，旧描述符 length() 与原生一致会
+        # 回报替换路径的新文件尺寸；用例按该原生语义只校验旧 inode 数据读写。
+        $extras = @{ file_dir = $request }
+        if ($kind -eq "Allowed") { $extras["public_fuse_view"] = "1" }
+        $result = Invoke-ServiceCase "scenario-$Scenario" "mutation-$kind" "file_mutation_lifecycle" $extras '^PASS \[file_mutation_lifecycle\]'
         $ok = $result.Ok -and $ok
         if (-not (Test-Su "test `"`$(ls -A '$expected')`" = complete.txt && test `"`$(cat '$expected/complete.txt')`" = srx-mutation-lifecycle-v1 && test `"`$(wc -c < '$expected/complete.txt')`" -eq 25")) {
             $script:Failures.Add("scenario-$Scenario/mutation-$kind physical content mismatch: $expected") | Out-Null
@@ -3308,9 +3313,8 @@ function Invoke-FileMutationMetadataScenario {
         $request = "$RealRoot/Download/SrtMutation$kind"
         $expected = "$BackendPrivateRoot/Download/SrtMutation$kind"
         $shadow = "$BackendRoot/Download/SrtMutation$kind"
-        $chmodMode = "440"
-        $fchmodMode = "220"
-        if ($kind -eq "Allowed") {
+        $publicView = $kind -eq "Allowed"
+        if ($publicView) {
             $expected = "$BackendRoot/Download/SrtMutationAllowed"
             $shadow = "$BackendPrivateRoot/Download/SrtMutationAllowed"
         } elseif ($kind -eq "Request") {
@@ -3325,6 +3329,19 @@ function Invoke-FileMutationMetadataScenario {
         $hardlinkCreated = $false
         $result = Invoke-ServiceCase "scenario-$Scenario" "mutation-$kind-metadata-create" "file_create" @{ file_path = $file; payload = $Payload } '^PASS \[file_create\]'
         $ok = $result.Ok -and $ok
+        $chmodMode = "440"
+        $fchmodMode = "220"
+        if ($publicView) {
+            # Allowed 经系统 MediaProvider FUSE 视图：其 pf_setattr 原生不实现
+            # chmod/chown（成功但保持原属性），物理 mode 必须等于调用前值。
+            $initialMode = ((Invoke-Su "stat -c %a '$expected/metadata.txt'") -join "").Trim()
+            if ($LASTEXITCODE -ne 0 -or $initialMode -notmatch '^[0-7]{3,4}$') {
+                $script:Failures.Add("scenario-$Scenario/mutation-$kind initial mode unavailable actual=$initialMode") | Out-Null
+                $ok = $false
+            }
+            $chmodMode = $initialMode
+            $fchmodMode = $initialMode
+        }
         $result = Invoke-ServiceCase "scenario-$Scenario" "mutation-$kind-chmod" "file_chmod" @{ file_path = $file; mode = "0400" } '^PASS \[file_chmod\]'
         $ok = $result.Ok -and $ok
         $actualMode = ((Invoke-Su "stat -c %a '$expected/metadata.txt'") -join "").Trim()

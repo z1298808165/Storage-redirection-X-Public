@@ -1,5 +1,6 @@
-//! 公共文件必须从写入开始就由系统 FUSE 维护缓存。仅在发布时走系统 rename
-//! 会把已预读的临时文件的旧页一并迁移。这里不缓存挂载，不接收未裁决的应用路径。
+//! 公共文件的数据、缓存与 fd 级元数据操作必须落在同一系统 MediaProvider FUSE
+//! 视图：写入从打开起由系统 FUSE 维护页缓存，读取与 fd 级属性操作也走同一 inode，
+//! 否则 writeback 缓存会与后端直读/直改分叉。这里不缓存挂载，不接收未裁决的应用路径。
 use super::{BackendPath, RedirectPolicy};
 use crate::platform::errno::last as last_errno;
 use std::fs::{self, File, Metadata, OpenOptions};

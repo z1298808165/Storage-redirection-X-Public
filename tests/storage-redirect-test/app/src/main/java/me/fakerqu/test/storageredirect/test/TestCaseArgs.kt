@@ -23,6 +23,7 @@ data class TestCaseArgs(
     // 映射形态下下载代写落点在映射目标，请求路径的应用视图可能不可见；
     // 场景断言由脚本对映射目标与零穿透负责，用例仅校验下载状态。
     val requireDestinationVisible: Boolean = true,
+    val publicFuseView: Boolean = false,
 ) {
   fun payloadOr(default: ByteArray): ByteArray = payload ?: default
 
@@ -45,6 +46,7 @@ data class TestCaseArgs(
     const val EXTRA_EXERCISE_SIDECARS = "exercise_sidecars"
     const val EXTRA_URL = "url"
     const val EXTRA_REQUIRE_DESTINATION_VISIBLE = "require_destination_visible"
+    const val EXTRA_PUBLIC_FUSE_VIEW = "public_fuse_view"
 
     fun fromIntent(intent: Intent?): TestCaseArgs {
       if (intent == null) return TestCaseArgs()
@@ -78,6 +80,10 @@ data class TestCaseArgs(
               intent.getStringExtra(EXTRA_REQUIRE_DESTINATION_VISIBLE)?.lowercase()?.let {
                 it != "0" && it != "false" && it != "no"
               } ?: true,
+          publicFuseView =
+              intent.getStringExtra(EXTRA_PUBLIC_FUSE_VIEW)?.lowercase()?.let {
+                it == "1" || it == "true" || it == "yes"
+              } ?: false,
       )
     }
 
@@ -103,6 +109,7 @@ data class TestCaseArgs(
               EXTRA_EXERCISE_SIDECARS,
               EXTRA_URL,
               EXTRA_REQUIRE_DESTINATION_VISIBLE,
+              EXTRA_PUBLIC_FUSE_VIEW,
               me.fakerqu.test.storageredirect.receiver.TestCaseReceiver.EXTRA_TEST_CASE,
               me.fakerqu.test.storageredirect.receiver.TestCaseReceiver.EXTRA_RESULT_TOKEN,
           )

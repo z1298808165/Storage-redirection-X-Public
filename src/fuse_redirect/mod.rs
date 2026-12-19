@@ -1221,7 +1221,10 @@ impl FuseRedirectFs {
         }
     }
 
-    // 读写均已完成策略裁决。公共文件由系统创建并维护缓存，不混用不同层的 backing。
+    // 读写均已完成策略裁决。公共路径的读、写、创建必须共享同一系统 MediaProvider
+    // FUSE 视图 inode：写入与页缓存都由系统视图维护，只读 open 若直读后端 f2fs，
+    // 系统视图 writeback 页缓存尚未回写时同进程会读到旧内容，fd 级元数据操作也会
+    // 落到另一层。O_PATH 仅用于路径定位，不读写数据与属性，保持在已裁决后端。
     fn open_routed_file(
         policy: &RedirectPolicy,
         backend: &BackendPath,
@@ -1230,10 +1233,7 @@ impl FuseRedirectFs {
         create: Option<metadata::CreateMetadata>,
     ) -> Result<(File, bool), Errno> {
         let public = policy.uses_public_view(backend);
-        let file = if public
-            && (create.is_some() || helpers::open_flags_write(flags))
-            && flags & libc::O_PATH == 0
-        {
+        let file = if public && flags & libc::O_PATH == 0 {
             public_view::open(policy, backend, flags, mode).map_err(errno_from_io)?
         } else if let Some(metadata) = create {
             Self::open_backend_file_for_create(&backend.path, flags, mode, metadata)?

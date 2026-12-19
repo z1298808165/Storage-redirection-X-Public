@@ -191,11 +191,17 @@ run_service_case() {
       ;;
     file_chmod|file_fchmod)
       path=$(physical_path "${extra[file_path]}")
-      mode=$((8#${extra[mode]}))
-      owner_bits=$(((mode & 0700) >> 3))
-      mode=$(((mode | owner_bits) & ~7))
-      printf -v public_mode '%o' "$mode"
-      chmod "$public_mode" "$path"
+      # Allowed 命中 allowed_real_paths 经系统 MediaProvider FUSE 视图，原生
+      # chmod/chown 为成功 no-op；其余路线模块直写后端并做权限位镜像。
+      if [[ $label == mutation-Allowed-* ]]; then
+        :
+      else
+        mode=$((8#${extra[mode]}))
+        owner_bits=$(((mode & 0700) >> 3))
+        mode=$(((mode | owner_bits) & ~7))
+        printf -v public_mode '%o' "$mode"
+        chmod "$public_mode" "$path"
+      fi
       ;;
     file_symlink)
       target=$(physical_path "${extra[target_file_path]}")

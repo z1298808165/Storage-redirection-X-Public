@@ -4464,7 +4464,14 @@ run_file_mutation_lifecycle_scenario() {
       Request) expected="${BACKEND_ROOT}/Download/SrtMutationMapped"; shadow="${BACKEND_PRIVATE_ROOT}/Download/SrtMutationRequest" ;;
       *) expected="${BACKEND_PRIVATE_ROOT}/Download/SrtMutation${kind}"; shadow="${BACKEND_ROOT}/Download/SrtMutation${kind}" ;;
     esac
-    run_service_case "$scenario" "mutation-${kind}" file_mutation_lifecycle '^PASS \[file_mutation_lifecycle\]' --es file_dir "$request" || return 1
+    local -a case_args=(--es file_dir "$request")
+    if [ "$kind" = Allowed ]; then
+      # Allowed 命中 allowed_real_paths，公共文件经系统 MediaProvider FUSE 视图读写：
+      # 其 pf_setattr 带 fd 截断后仍按路径回填属性，旧描述符 length() 与原生一致会
+      # 回报替换路径的新文件尺寸；用例按该原生语义只校验旧 inode 数据读写。
+      case_args+=(--es public_fuse_view 1)
+    fi
+    run_service_case "$scenario" "mutation-${kind}" file_mutation_lifecycle '^PASS \[file_mutation_lifecycle\]' "${case_args[@]}" || return 1
     adb_su "test \"\$(ls -A '${expected}')\" = complete.txt && test \"\$(cat '${expected}/complete.txt')\" = srx-mutation-lifecycle-v1 && test \"\$(wc -c < '${expected}/complete.txt')\" -eq 25" || return 1
     adb_su "test ! -L '${shadow}' && { test ! -e '${shadow}' || { test -d '${shadow}' && entries=\$(ls -A '${shadow}') && test -z \"\$entries\"; }; }" || return 1
   done
@@ -4514,7 +4521,7 @@ run_file_link_control() {
 
 run_file_mutation_metadata_scenario() {
   local scenario="$1"
-  local kind request expected shadow file link_target link hardlink result_file entries expected_entries hardlink_created symlink_created result
+  local kind request expected shadow file link_target link hardlink result_file entries expected_entries hardlink_created symlink_created result initial_mode
   local chmod_mode=440 fchmod_mode=220
   local -a symlink_denied_routes=() hardlink_denied_routes=() link_results=()
   for kind in Sandbox Allowed Request RequestSibling; do
@@ -4530,6 +4537,19 @@ run_file_mutation_metadata_scenario() {
     hardlink="${request}/hard-link"
     hardlink_created=0
     run_service_case "$scenario" "mutation-${kind}-metadata-create" file_create '^PASS \[file_create\]' --es file_path "$file" --es payload "$PAYLOAD" || return 1
+    chmod_mode=440
+    fchmod_mode=220
+    if [ "$kind" = Allowed ]; then
+      # Allowed 经系统 MediaProvider FUSE 视图：其 pf_setattr 原生不实现 chmod/chown
+      # （成功但保持原属性），物理 mode 必须等于调用前值。
+      initial_mode="$(adb_su "stat -c %a '${expected}/metadata.txt'")" || return 1
+      if ! [[ "$initial_mode" =~ ^[0-7]{3,4}$ ]]; then
+        echo "mutation_metadata_initial_mode_unavailable scenario=${scenario} kind=${kind} actual=${initial_mode}" >&2
+        return 1
+      fi
+      chmod_mode="$initial_mode"
+      fchmod_mode="$initial_mode"
+    fi
     run_service_case "$scenario" "mutation-${kind}-chmod" file_chmod '^PASS \[file_chmod\]' --es file_path "$file" --es mode 0400 || return 1
     if ! adb_su "test \"\$(stat -c %a '${expected}/metadata.txt')\" = '${chmod_mode}'"; then
       echo "mutation_metadata_mode_mismatch scenario=${scenario} kind=${kind} operation=chmod expected=${chmod_mode}" >&2
