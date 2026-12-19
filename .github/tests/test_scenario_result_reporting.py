@@ -1018,13 +1018,22 @@ $BackendRoot = '/data/media/0'
 $BackendPrivateRoot = '/data/media/0/private'
 $Payload = 'payload'
 $script:Failures = [System.Collections.Generic.List[string]]::new()
+$script:Mode = '660'
+$script:ModeOp = ''
 $script:NativeSymlinkResult = if ($env:SRX_REPORT_CASE -eq 'native-mismatch') { 'created' } else { 'EACCES' }
 $script:NativeHardlinkResult = 'EPERM'
 function Invoke-ServiceCase {
     param($Scenario, $Label, $TestCase, $Extras, $PassRegex)
     if ($env:SRX_REPORT_CASE -eq 'mount-failure') { $script:Failures.Add('mount not confirmed') }
-    if ($TestCase -eq 'file_chmod') { $script:Mode = '440' }
-    if ($TestCase -eq 'file_fchmod') { $script:Mode = '220' }
+    if ($TestCase -eq 'file_create') { $script:Mode = '660'; $script:ModeOp = 'file_create' }
+    if ($TestCase -eq 'file_chmod') {
+        if ($kind -ne 'Allowed') { $script:Mode = '440' }
+        $script:ModeOp = 'file_chmod'
+    }
+    if ($TestCase -eq 'file_fchmod') {
+        if ($kind -ne 'Allowed') { $script:Mode = '220' }
+        $script:ModeOp = 'file_fchmod'
+    }
     if ($TestCase -eq 'file_symlink') {
         if ($env:SRX_REPORT_CASE -eq 'timeout') { return [pscustomobject]@{ Ok = $false; Text = 'timeout' } }
         $created = $env:SRX_REPORT_ROUTE -or $env:SRX_REPORT_CASE -eq 'created' -or ($env:SRX_REPORT_CASE -eq 'control-mismatch' -and $kind -eq 'Allowed')
@@ -1043,7 +1052,10 @@ function Invoke-Su {
     $fault = $kind -eq $env:SRX_REPORT_ROUTE
     if ($Command.StartsWith('stat ')) {
         if ($fault -and $env:SRX_REPORT_CASE -eq 'stat-error') { $global:LASTEXITCODE=7 }
-        if ($fault -and (($env:SRX_REPORT_CASE -eq 'chmod' -and $script:Mode -eq '440') -or ($env:SRX_REPORT_CASE -eq 'fchmod' -and $script:Mode -eq '220'))) { return '777' }
+        if ($fault -and (
+            ($env:SRX_REPORT_CASE -eq 'chmod' -and $script:ModeOp -eq 'file_chmod') -or
+            ($env:SRX_REPORT_CASE -eq 'fchmod' -and $script:ModeOp -eq 'file_fchmod')
+        )) { return '777' }
         return $script:Mode
     }
     if ($Command.StartsWith('readlink ')) {

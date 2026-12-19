@@ -1044,6 +1044,7 @@ pub fn mount_host_fuse(
         send_ready_result(ready_sock, HOST_READY_STABILITY_FAILED);
         return false;
     };
+    super::public_view::register_host_device(&identity.dev);
     crate::fuse_host::host_stage("stable_ok");
     // 与 scoped 会话同口径：宿主连接的 BDI 脏页配额同样默认被限为 1%。
     set_bdi_max_ratio(host_mount_point, &identity);

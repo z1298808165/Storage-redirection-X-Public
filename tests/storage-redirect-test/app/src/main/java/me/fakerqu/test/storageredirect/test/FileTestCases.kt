@@ -2,7 +2,9 @@ package me.fakerqu.test.storageredirect.test
 
 import android.app.DownloadManager
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
@@ -11,6 +13,10 @@ import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import me.fakerqu.mediafileapi.AndroidFileApi
 
 class FileTestCases(
@@ -125,6 +131,89 @@ class FileTestCases(
             metadata = pathMetadata(targetPath) + mapOf("bytesRead" to readBack.size.toString()),
         )
       }
+
+  fun mediaProviderRead(args: TestCaseArgs): TestResult =
+      TestCase.FILE_MEDIA_PROVIDER_READ.measure {
+        val targetPath =
+            args.requireFilePath(TestCase.FILE_MEDIA_PROVIDER_READ)
+                ?: return@measure args.missingPathResult(TestCase.FILE_MEDIA_PROVIDER_READ)
+        val expected = args.expectedPayload
+        val viewRead = readThroughMediaProvider(targetPath)
+        val metadata =
+            pathMetadata(targetPath) +
+                mapOf(
+                    "uri" to viewRead.uri,
+                    "provider" to viewRead.provider,
+                    "bytesRead" to viewRead.bytes.size.toString(),
+                    "sha256" to sha256Hex(viewRead.bytes),
+                    "mediaViewDev" to viewRead.mediaViewDev,
+                )
+        if (expected != null && !viewRead.bytes.contentEquals(expected)) {
+          return@measure TestCase.FILE_MEDIA_PROVIDER_READ.fail(
+              message = "MediaProvider read content mismatch",
+              metadata = metadata,
+          )
+        }
+        TestCase.FILE_MEDIA_PROVIDER_READ.pass(
+            message =
+                if (expected != null) "MediaProvider view read matched expected payload"
+                else "MediaProvider view read completed",
+            metadata = metadata,
+        )
+      }
+
+  // 由真实系统调用方回读：媒体文件经 MediaScannerConnection 扫描并打开 MediaStore URI。
+  // 以点开头的隐藏文件不会被目录扫描收录，但显式 scanFile 仍由 MediaProvider 写入
+  // Files 表并返回 content://media/... URI，因此同样经 MediaProvider 打开。
+  // 返回 fd 的 st_dev 与内容代表系统视图，而不是应用进程的模块 FUSE 视图。
+  private fun readThroughMediaProvider(targetPath: String): MediaProviderViewRead {
+    val uri =
+        checkNotNull(scanForMediaUri(targetPath)) {
+          "MediaProvider scan returned no uri for $targetPath"
+        }
+    val descriptor =
+        checkNotNull(context.contentResolver.openFileDescriptor(uri, "r")) {
+          "MediaProvider open returned no descriptor for $uri"
+        }
+    ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { stream ->
+      val mediaViewDev = Os.fstat(stream.fd).st_dev.toString()
+      val bytes = stream.readBytes()
+      return MediaProviderViewRead(bytes, mediaViewDev, uri.toString(), "mediastore")
+    }
+  }
+
+  private fun scanForMediaUri(targetPath: String): Uri? {
+    val scanLatch = CountDownLatch(1)
+    val scannedUri = AtomicReference<Uri?>()
+    MediaScannerConnection.scanFile(
+        context,
+        arrayOf(targetPath),
+        arrayOf(mediaMimeType(targetPath)),
+    ) { _, uri ->
+      scannedUri.set(uri)
+      scanLatch.countDown()
+    }
+    check(scanLatch.await(30, TimeUnit.SECONDS)) { "MediaProvider scan timed out" }
+    return scannedUri.get()
+  }
+
+  private fun mediaMimeType(path: String): String =
+      when {
+        path.endsWith(".jpg", ignoreCase = true) || path.endsWith(".jpeg", ignoreCase = true) ->
+            "image/jpeg"
+        path.endsWith(".png", ignoreCase = true) -> "image/png"
+        else -> "application/octet-stream"
+      }
+
+  private class MediaProviderViewRead(
+      val bytes: ByteArray,
+      val mediaViewDev: String,
+      val uri: String,
+      val provider: String,
+  )
+
+  private fun sha256Hex(bytes: ByteArray): String =
+      MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
   fun write(args: TestCaseArgs): TestResult =
       TestCase.FILE_WRITE.measure {
@@ -491,7 +580,7 @@ class FileTestCases(
         val root =
             args.requireFileDirOrPath(TestCase.FILE_MUTATION_LIFECYCLE)
                 ?: return@measure args.missingDirOrPathResult(TestCase.FILE_MUTATION_LIFECYCLE)
-        runFileMutationLifecycle(File(root))
+        runFileMutationLifecycle(File(root), publicFuseView = args.publicFuseView)
         TestCase.FILE_MUTATION_LIFECYCLE.pass(
             message = "mutation lifecycle completed",
             metadata = pathMetadata(root),
@@ -533,6 +622,62 @@ class FileTestCases(
         )
       }
 
+  // 由脚本在每次操作间通过系统视图预读、比较完整文件。每一次覆盖改变等长 XMP 字段，
+  // 使同尺寸旧页也能检出。视频载荷沿用仓库实况样本中的完整 MP4。
+  fun motionPublish(args: TestCaseArgs): TestResult =
+      TestCase.FILE_MOTION_PUBLISH.measure {
+        val destination = File(checkNotNull(args.filePath))
+        val source = File(checkNotNull(args.targetFilePath))
+        val operation = checkNotNull(args.fileName)
+        val sample = context.assets.open("media-regression/motion.jpg").use { it.readBytes() }
+        val marker = "MicroVideoPresentationTimestampUs=\"0\""
+        val position = sample.toString(Charsets.ISO_8859_1).indexOf(marker)
+        check(position >= 0)
+        val digit = position + marker.length - 2
+        val revision = operation.toIntOrNull()
+        when (operation) {
+          "seed" -> {
+            destination.writeBytes("still".toByteArray())
+            source.writeBytes(sample.copyOf(64))
+          }
+          "publish" -> {
+            source.appendBytes(sample.copyOfRange(64, sample.size))
+            Os.rename(source.path, destination.path)
+            check(destination.readBytes().contentEquals(sample))
+          }
+          "recreate" -> {
+            destination.inputStream().use { previous ->
+              check(destination.delete()) { "旧文件删除失败" }
+              destination.writeBytes(sample)
+              check(previous.readBytes().contentEquals("still".toByteArray()))
+            }
+          }
+          "truncate",
+          "reset" -> destination.writeBytes("still".toByteArray())
+          "append" -> destination.appendText("-video")
+          else -> {
+            require(revision != null && revision in 1..3)
+            sample[digit] = ('0'.code + revision - 1).toByte()
+            destination.inputStream().use { previous ->
+              val next = destination.readBytes()
+              check(next.contentEquals(sample))
+              next[digit] = ('0'.code + revision).toByte()
+              source.writeBytes(next)
+              Os.rename(source.path, destination.path)
+              check(previous.readBytes().contentEquals(sample))
+              check(destination.readBytes().contentEquals(next))
+            }
+          }
+        }
+        TestCase.FILE_MOTION_PUBLISH.pass(
+            "实况文件操作完成",
+            mapOf(
+                "operation" to operation,
+                "viewDev" to Os.stat(destination.path).st_dev.toString(),
+            ),
+        )
+      }
+
   fun rename(args: TestCaseArgs): TestResult =
       TestCase.FILE_RENAME.measure {
         val fromPath =
@@ -550,17 +695,39 @@ class FileTestCases(
           )
         }
         target.parentFile?.mkdirs()
-        if (target.exists()) target.deleteRecursively()
-        val renamed = api.renameFile(fromPath, toPath)
+        // 覆盖必须由一次改名完成，预删会掩盖旧节点未失效，还可能误删非空目录。
+        val renamed =
+            if (args.expectedPayload == null) {
+              api.renameFile(fromPath, toPath)
+            } else {
+              // 只读预期长度加一字节，既能查截断和多余尾部，也不会把任意目标读入内存。
+              target.inputStream().use { previous ->
+                val expected = args.expectedPayload
+                check(previous.channel.size() == expected.size.toLong()) { "覆盖前长度不符" }
+                val result = api.renameFile(fromPath, toPath)
+                val bytes = ByteArray(expected.size)
+                java.io.DataInputStream(previous).readFully(bytes)
+                check(bytes.contentEquals(expected) && previous.read() == -1) { "旧句柄内容漂移" }
+                result
+              }
+            }
         if (!renamed || source.exists() || !target.exists()) {
           return@measure TestCase.FILE_RENAME.fail(
               message = "rename failed",
               metadata = renameMetadata(fromPath, toPath),
           )
         }
+        val details = renameMetadata(fromPath, toPath)
         TestCase.FILE_RENAME.pass(
             message = "rename succeeded",
-            metadata = renameMetadata(fromPath, toPath),
+            metadata =
+                if (args.expectedPayload == null) details
+                else
+                    details +
+                        mapOf(
+                            "oldFdVerified" to "true",
+                            "viewDev" to Os.stat(toPath).st_dev.toString(),
+                        ),
         )
       }
 

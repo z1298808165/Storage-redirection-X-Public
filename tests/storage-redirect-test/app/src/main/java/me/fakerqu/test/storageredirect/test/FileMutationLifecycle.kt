@@ -8,7 +8,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
 /** 在空夹具目录中校验文件变更与打开描述符的语义，保留完成标记供 root 校验物理落点。 */
-internal fun runFileMutationLifecycle(root: File) {
+internal fun runFileMutationLifecycle(root: File, publicFuseView: Boolean = false) {
   check(root.isDirectory && root.list()?.isEmpty() == true) { "fixture directory must be empty" }
   val original = File(root, "original 空格.txt")
   val payload = "srx-文件-content".toByteArray(Charsets.UTF_8) + byteArrayOf(0, 1, -1)
@@ -61,7 +61,12 @@ internal fun runFileMutationLifecycle(root: File) {
     old.setLength(3)
     old.seek(0)
     old.write(byteArrayOf(7, 8, 9))
-    check(old.length() == 3L) { "detached descriptor truncate/write failed" }
+    if (!publicFuseView) {
+      // 系统 MediaProvider FUSE 的 pf_setattr 在带 fd 截断后仍按路径 lstat 回复属性，
+      // 路径已被原子替换成新文件，旧 fd 的 length() 会回报新文件尺寸；原生无重定向
+      // 应用行为相同，因此系统视图路线只校验旧 inode 的数据读写，长度断言留给直写路线。
+      check(old.length() == 3L) { "detached descriptor truncate/write failed" }
+    }
     old.seek(0)
     val written = ByteArray(3)
     old.readFully(written)
