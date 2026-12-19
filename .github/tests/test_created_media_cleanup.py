@@ -43,8 +43,8 @@ class MediaCleanupTest(unittest.TestCase):
                 rows = dict(paths)
                 calls = []
                 def run(argv, **kwargs):
-                    self.assertEqual(argv[:4], ["adb", "-s", "emulator-test", "shell"])
-                    command = shlex.split(argv[4])
+                    self.assertEqual(argv[:6], ["adb", "-s", "emulator-test", "shell", "sh", "-s"])
+                    command = shlex.split(kwargs["input"].strip())
                     if command == ["id", "-u"]:
                         return subprocess.CompletedProcess(argv, 0, adb_uid, "")
                     if adb_uid == "0":
