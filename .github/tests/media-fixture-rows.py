@@ -18,10 +18,17 @@ def created_uris(lines):
 
 
 def device_shell(adb, args):
-    result = subprocess.run(
-        [*adb, "shell", shlex.join(args)], capture_output=True, text=True,
-        encoding="utf-8", errors="replace", timeout=30,
-    )
+    # 通过 stdin 交给设备端 sh，避免把整条 content 命令拼进 adb shell 的
+    # Windows 参数通道。该通道在模拟器/Windows 组合上可能卡在命令结束阶段，
+    # 因此保留有界超时并把超时上下文转成可定位的错误。
+    command = shlex.join(args)
+    try:
+        result = subprocess.run(
+            [*adb, "shell", "sh", "-s"], input=command + "\n",
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"ADB 命令超时（30 秒）：{command}") from error
     if result.returncode or result.stderr.strip():
         raise RuntimeError(f"ADB 退出码 {result.returncode}：{result.stderr.strip()} {result.stdout.strip()}")
     return result.stdout.strip()
