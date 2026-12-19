@@ -33,6 +33,7 @@ class OriginalFdFallbackTest(unittest.TestCase):
         self.assertIn("Failed to fetch original file descriptor", fallback)
         self.assertIn("isOriginalFileDescriptorRequest", fallback)
         self.assertIn("logOpenFallbackGuard", fallback)
+        self.assertIn("isReadOnlyMediaSource(captured.pfd)", fallback)
         dup = method(self.source, "private static ParcelFileDescriptor dupOriginalFileDescriptor(")
         self.assertIn("ParcelFileDescriptor.dup", dup)
         request = method(self.source, "private static boolean isOriginalFileDescriptorRequest(")
@@ -45,11 +46,14 @@ class OriginalFdFallbackTest(unittest.TestCase):
         self.assertIn("dupOriginalFileDescriptor(source)", capture)
         self.assertNotIn("String.valueOf(actualArgs[0])", capture)
         self.assertNotIn("isOriginalFileDescriptorPath", self.source)
+
     def test_java_fallback_behavior(self):
         signatures = [
+            "private static final class LogWindow",
             "public Object providerOpenCallback(",
             "private static boolean mayFallbackOriginalFileDescriptor(",
             "private static Object fallbackOriginalFileDescriptor(",
+            "private static boolean isReadOnlyMediaSource(",
             "private static boolean isOriginalFileDescriptorRequest(",
             "private static boolean hasOriginalFileDescriptorArgument(",
             "private static ParcelFileDescriptor originalFileDescriptorArgument(",
@@ -113,6 +117,7 @@ public class OriginalFdFixture {
     boolean hasMediaStoreUriArg(Object[] args) { return true; }
     boolean redirectEnabled = true;
     boolean autoCapture = false;
+    String capturePath = "/storage/emulated/0/DCIM/Camera/IMG.jpg";
     int captureCalls;
     boolean isRedirectEnabledForCallerUid(int uid) { return redirectEnabled; }
     void logOpenArgs(Object hooker, Object[] args, int uid, int pid, boolean enabled) {}
@@ -137,7 +142,7 @@ public class OriginalFdFixture {
       captureCalls++;
       if (autoCapture && capturedSource == null) {
         capturedSource = new OriginalFdFixture.SourceFdCapture(
-            new Pfd("/storage/emulated/0/DCIM/Camera/IMG.jpg", 77), "/proc/5570/fd/206", 1, 0);
+            new Pfd(capturePath, 77), capturePath, 1, 0);
       }
     }
     Object tryOpenMappedMediaFile(Object[] args, int uid, int pid) { return null; }
@@ -176,6 +181,12 @@ public class OriginalFdFixture {
   }
 
   public static void main(String[] args) throws Throwable {
+    HookerFixture.LogWindow requests = new HookerFixture.LogWindow();
+    HookerFixture.LogWindow delegates = new HookerFixture.LogWindow();
+    for (int n = 1; n <= 96; n++) check(requests.next(100000) == n, "原图采样计数异常");
+    check(requests.next(159999) == 0, "额度用完后仍记录");
+    check(delegates.next(159999) == 1, "委托额度被原图请求占用");
+    check(requests.next(160000) == 1, "下一窗口没有恢复采样");
     HookerFixture hooker = new HookerFixture();
     hooker.target = OriginalFdFixture.class.getMethod("openTypedAssetFile", Uri.class, String.class, Bundle.class);
     hooker.backupFailure = new FileNotFoundException("Failed to fetch original file descriptor");
@@ -227,8 +238,40 @@ public class OriginalFdFixture {
     } catch (FileNotFoundException expected) {
     }
 
-    hooker.capturedSource = null;
-    hooker.capturedSource = null;
+    // 两条入口都要保留可写 fd 的系统异常，也不能把仅路径句柄当作只读文件。
+    hooker.autoCapture = true;
+    for (boolean enabled : new boolean[] {true, false}) {
+      hooker.redirectEnabled = enabled;
+      for (int flags : new int[] {1, 2, 3, 0x402, 0x200000, -1, -2}) {
+        android.system.Os.flags = flags;
+        try {
+          hooker.providerOpenCallback(openArgs);
+          throw new AssertionError("错误地补偿了不可读或可写句柄: " + flags);
+        } catch (FileNotFoundException expected) {
+          check(expected == hooker.backupFailure, "必须保留系统原始异常");
+        }
+        check(hooker.capturedSource == null, "异常分支未取走临时副本");
+      }
+      for (String path : new String[] {null, "/some/image", "/other/data.unknown", "/proc/5570/fd/206"}) {
+        hooker.capturePath = path;
+        android.system.Os.flags = 0x8000;
+        check(isAfd(hooker.providerOpenCallback(openArgs)), "只读兜底不能依赖扩展名或路径");
+        android.system.Os.flags = 2;
+        try {
+          hooker.providerOpenCallback(openArgs);
+          throw new AssertionError("无已知格式时也不能改变可写句柄的转换结果");
+        } catch (FileNotFoundException expected) {
+          check(expected == hooker.backupFailure, "保留可写句柄的原始异常");
+        }
+      }
+      android.system.Os.flags = 2;
+      Throwable saved = hooker.backupFailure;
+      hooker.backupFailure = null;
+      check(hooker.providerOpenCallback(openArgs) == hooker.backupResult, "可写原生成功不能改写");
+      hooker.backupFailure = saved;
+      hooker.capturedSource = null;
+    }
+    android.system.Os.flags = 0;
     hooker.redirectEnabled = false;
     hooker.autoCapture = true;
     hooker.captureCalls = 0;
@@ -260,10 +303,32 @@ public class OriginalFdFixture {
         with tempfile.TemporaryDirectory(prefix="original-fd-") as directory:
             root = Path(directory)
             android = root / "android"
-            for package in ("content/res", "net", "os", "util"):
+            for package in ("content/res", "net", "os", "system", "util"):
                 (android / package).mkdir(parents=True, exist_ok=True)
             def write(relative, body):
                 (android / relative).write_text(body, encoding="utf-8")
+            write("system/OsConstants.java", """
+package android.system;
+public class OsConstants {
+  public static final int F_GETFL = 3, O_ACCMODE = 3, O_RDONLY = 0;
+}
+""")
+            write("system/ErrnoException.java", """
+package android.system;
+public class ErrnoException extends Exception {}
+""")
+            write("system/Os.java", """
+package android.system;
+public class Os {
+  public static int flags;
+  public static int fcntlInt(java.io.FileDescriptor fd, int cmd, int arg) throws ErrnoException {
+    if (cmd != OsConstants.F_GETFL || fd == null) throw new AssertionError();
+    if (flags == -1) throw new ErrnoException();
+    if (flags == -2) throw new IllegalStateException();
+    return flags;
+  }
+}
+""")
             write("net/Uri.java", """
 package android.net;
 public class Uri {

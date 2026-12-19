@@ -90,6 +90,23 @@ public class Hooker {
   private static int QUERY_LOG_COUNT;
   private static int QUERY_NULL_EMPTY_LOG_COUNT;
   private static int OPEN_LOG_COUNT;
+  // 原图请求和集合委托需要成对追踪，不能被普通 open 耗尽进程终身的采样额度。
+  private static final LogWindow ORIGINAL_REQUEST_LOG = new LogWindow();
+  private static final LogWindow COLLECTION_DELEGATE_LOG = new LogWindow();
+
+  private static final class LogWindow {
+    private long startMs;
+    private int count;
+
+    synchronized int next(long nowMs) {
+      if (nowMs - startMs >= 60000L) {
+        startMs = nowMs;
+        count = 0;
+      }
+      return count < 96 ? ++count : 0;
+    }
+  }
+
   private static int MUTATION_LOG_COUNT;
   private static int CURSOR_LOG_COUNT;
   private static int FILTER_LOG_COUNT;
@@ -3327,8 +3344,7 @@ public class Hooker {
 
   /**
    * Issue #26：MediaProvider.getOriginalMediaFormatFileDescriptor() 把应用传入的 file_descriptor 连同集合 URI
-   * 交给 openTypedAssetFile。当 fd 来自 srx_fuse_host 时， MediaProvider 用自身 FUSE 挂载的 st_dev 校验失败并抛出
-   * FileNotFoundException。 只在错误文案、方法名与集合 URI 均匹配时才允许消费已捕获 fd，避免把普通文件不存在 或其它异常静默吞掉。
+   * 交给 openTypedAssetFile。文件已经是原图、无法识别挂载等情况可能被包装成同一异常。 用异常、方法和集合 URI 筛选请求，再检查捕获的 fd，不能仅凭异常认定需要返回副本。
    */
   private static boolean mayFallbackOriginalFileDescriptor(
       Method method, Object[] args, Throwable failure) {
@@ -3360,12 +3376,32 @@ public class Hooker {
       logOpenFallbackGuard("reject_captured_fd", method, args, failure, message);
       return null;
     }
+    // 平台 ExifInterface 将非空转换结果视为不可原地写回。只对只读原图补偿，
+    // 可写或模式未知时保留系统异常，让调用方继续使用原来的可写 fd。
+    if (!isReadOnlyMediaSource(captured.pfd)) {
+      logOpenFallbackGuard("reject_source_mode", method, args, failure, message);
+      return null;
+    }
     ParcelFileDescriptor duplicate = dupOriginalFileDescriptor(captured.pfd);
     if (duplicate == null) {
       logOpenFallbackGuard("reject_dup", method, args, failure, message);
       return null;
     }
     return wrapOpenResult(duplicate);
+  }
+
+  private static boolean isReadOnlyMediaSource(ParcelFileDescriptor source) {
+    // Android SDK 未公开 Linux O_PATH。仅路径句柄的访问位也是零，但不能读数据。
+    final int oPath = 0x200000;
+    try {
+      int flags =
+          android.system.Os.fcntlInt(
+              source.getFileDescriptor(), android.system.OsConstants.F_GETFL, 0);
+      return (flags & (android.system.OsConstants.O_ACCMODE | oPath))
+          == android.system.OsConstants.O_RDONLY;
+    } catch (android.system.ErrnoException | RuntimeException ignored) {
+      return false;
+    }
   }
 
   private static boolean isOriginalFileDescriptorRequest(Method method, Object[] args) {
@@ -5593,13 +5629,18 @@ public class Hooker {
   private static void logOpenArgs(
       Hooker hooker, Object[] args, int callerUid, int callerPid, boolean redirectEnabled) {
     if (!shouldLog()) return;
-    if (OPEN_LOG_COUNT >= 96) return;
-    OPEN_LOG_COUNT++;
     try {
-      String targetSig =
-          hooker != null && hooker.target instanceof Method
-              ? describeMethod((Method) hooker.target)
-              : "unknown";
+      Method method =
+          hooker != null && hooker.target instanceof Method ? (Method) hooker.target : null;
+      boolean original = isOriginalFileDescriptorRequest(method, args);
+      if (original) {
+        if (ORIGINAL_REQUEST_LOG.next(android.os.SystemClock.elapsedRealtime()) == 0) return;
+      } else if (OPEN_LOG_COUNT >= 96) {
+        return;
+      } else {
+        OPEN_LOG_COUNT++;
+      }
+      String targetSig = method != null ? describeMethod(method) : "unknown";
       android.util.Log.i(
           "SRX",
           "java open target="
@@ -5611,7 +5652,7 @@ public class Hooker {
               + " redirect_enabled="
               + redirectEnabled
               + " args="
-              + describeQueryArgs(args));
+              + (original ? "[uri=" + args[0] + ", ...]" : describeQueryArgs(args)));
     } catch (Throwable ignored) {
     }
   }
@@ -5702,9 +5743,15 @@ public class Hooker {
 
   private static void logOpenDelegate(String reason, String path, String mappedPath) {
     if (!shouldLog()) return;
-    if (OPEN_DELEGATE_LOG_COUNT >= 96) return;
-    OPEN_DELEGATE_LOG_COUNT++;
     try {
+      int count;
+      if ("collection_uri_passthrough".equals(reason)) {
+        count = COLLECTION_DELEGATE_LOG.next(android.os.SystemClock.elapsedRealtime());
+        if (count == 0) return;
+      } else {
+        if (OPEN_DELEGATE_LOG_COUNT >= 96) return;
+        count = ++OPEN_DELEGATE_LOG_COUNT;
+      }
       android.util.Log.i(
           "SRX",
           "java open delegate reason="
@@ -5714,7 +5761,7 @@ public class Hooker {
               + " to="
               + mappedPath
               + " n="
-              + OPEN_DELEGATE_LOG_COUNT);
+              + count);
     } catch (Throwable ignored) {
     }
   }
