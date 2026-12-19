@@ -556,6 +556,8 @@ apply_config() {
     46)
       # Issue #26/#28 双视图尺寸一致性与大读回一致性：映射路径经模块 FUSE 视图写入，后端由 root 经
       # /data/media 直写增长，视图立即 stat/read 最新尺寸。
+      # 标准公共目录由策略统一判定为真实公共 backend；场景不再通过
+      # allowed_real_paths 逐目录补丁，避免只修 Documents 又漏其它目录。
       write_config '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe26":"Download/Test26"}}}}'
       ;;
     3)
@@ -2080,6 +2082,24 @@ run_write_case() {
       sleep_ms "$SRT_RESULT_POLL_MS"
     fi
   done
+}
+
+run_system_provider_read_case() {
+  local scenario="$1"
+  local label="$2"
+  local path="$3"
+  local expected="${4-}"
+  if [ -n "$expected" ]; then
+    run_service_case "$scenario" "$label" file_media_provider_read '^PASS \[file_media_provider_read\]' --es file_path "$path" --es expected_payload "$expected"
+  else
+    run_service_case "$scenario" "$label" file_media_provider_read '^PASS \[file_media_provider_read\]' --es file_path "$path"
+  fi
+}
+
+result_metadata_value() {
+  local result_file="$1"
+  local field="$2"
+  sed -n "s/.*[ ,]${field}=\\([^ ,]*\\).*/\\1/p" "$result_file" | head -1
 }
 
 run_create_case() {
@@ -4930,6 +4950,99 @@ run_fuse_dual_view_size_scenario() {
     return 1
   fi
 
+  # 反向验证：系统先缓存静态图，应用移走旧图并发布带视频尾段的新文件。
+  local photo="$REAL_ROOT/DCIM/SrtProbe26/live.jpg" disk="$BACKEND_ROOT/DCIM/SrtProbe26/live.jpg"
+  local fixture="$BACKEND_ROOT/DCIM/SrtProbe26" tmp="$REAL_ROOT/DCIM/SrtProbe26/.RENAME_TMP"
+  # 公共视图写入遵循正常文件语义：临时父目录先在真实公共视图存在；隐藏临时目录
+  # 本身由应用经 FUSE 公共视图创建，不能只在 /data/media backend 预置。
+  adb_su "mkdir -p '$fixture' && chmod 2770 '$fixture'" >/dev/null || return 1
+  run_write_case "$scenario" "dual-view-seed" "$photo" still || return 1
+  run_system_provider_read_case "$scenario" "dual-view-seed-system" "$photo" still || return 1
+  run_service_case "$scenario" "dual-view-tmp-mkdir" file_mkdir '^PASS \[file_mkdir\]' --es file_path "$tmp" || return 1
+  run_write_case "$scenario" "dual-view-compose" "$tmp/.lp_cache.jpg" live-video || return 1
+  run_service_case "$scenario" "dual-view-backup" file_rename '^PASS \[file_rename\]' --es file_path "$photo" --es target_file_path "$photo.bak" || return 1
+  run_service_case "$scenario" "dual-view-publish" file_rename '^PASS \[file_rename\]' --es file_path "$tmp/.lp_cache.jpg" --es target_file_path "$photo" || return 1
+  run_system_provider_read_case "$scenario" "dual-view-publish-system" "$photo" live-video || return 1
+  local publish_view_file="${SRT_ARTIFACT_DIR}/scenario-${scenario}-dual-view-publish-system-result.txt"
+  local published_bytes published_backend
+  published_bytes="$(result_metadata_value "$publish_view_file" bytesRead)"
+  published_backend="$(adb_su "cat '$disk' '$disk.bak'" | tr -d '\r')" || return 1
+  if [ "$published_bytes" != 10 ] || [ "$published_backend" != live-videostill ]; then
+    echo "场景 46 系统首次回读或后端内容不符：bytes=${published_bytes:-missing} backend=$published_backend" >&2
+    return 1
+  fi
+  # 由系统提供器回读确认尾段，复用隐藏临时名，逐次检查等长覆盖后的首次回读和已打开的旧句柄。
+  local previous=live-video round expected payload actual sys_dev sys_bytes backend
+  local result_file app_dev replace_view_file
+  for round in 1 2 3; do
+    expected="rev${round}-video"
+    run_system_provider_read_case "$scenario" "dual-view-readback-$round" "$photo" "$previous" || return 1
+    payload="rev${round}${previous:4}"
+    run_service_case "$scenario" "dual-view-write-$round" "file_write" '^PASS \[file_write\]' --es file_path "$tmp/.IMG" --es payload "$payload" --es expected_payload "$payload" || return 1
+    run_service_case "$scenario" "dual-view-replace-$round" "file_rename" '^PASS \[file_rename\].*oldFdVerified=true([, ]|$)' --es file_path "$tmp/.IMG" --es target_file_path "$photo" --es expected_payload "$previous" || return 1
+    result_file="${SRT_ARTIFACT_DIR}/scenario-${scenario}-dual-view-replace-${round}-result.txt"
+    app_dev="$(result_metadata_value "$result_file" viewDev)"
+    run_system_provider_read_case "$scenario" "dual-view-replace-view-$round" "$photo" "$expected" || return 1
+    replace_view_file="${SRT_ARTIFACT_DIR}/scenario-${scenario}-dual-view-replace-view-${round}-result.txt"
+    sys_dev="$(result_metadata_value "$replace_view_file" mediaViewDev)"
+    sys_bytes="$(result_metadata_value "$replace_view_file" bytesRead)"
+    if ! [[ "$app_dev" =~ ^[0-9]+$ && "$sys_dev" =~ ^[0-9]+$ && "$app_dev" != "$sys_dev" ]]; then
+      echo "场景 46 缺少独立视图：app_dev=$app_dev sys_dev=$sys_dev" >&2
+      return 1
+    fi
+    echo "  dual-view-replace-$round app_dev=$app_dev sys_dev=$sys_dev"
+    backend="$(adb_su "cat '$disk' '$disk.bak'" | tr -d '\r')" || return 1
+    if [ "$sys_bytes" != "${#expected}" ] || [ "$backend" != "${expected}still" ]; then
+      echo "场景 46 第 $round 次原子替换后首次读取、后端或备份不符：bytes=${sys_bytes:-missing} backend=$backend" >&2
+      return 1
+    fi
+    previous="$expected"
+  done
+  local dir_root="$REAL_ROOT/Documents/SrtPublicDir26" dir_file="$REAL_ROOT/Documents/SrtPublicDir26/source.bin" dir_target="$REAL_ROOT/Documents/SrtPublicDir26/renamed.bin"
+  local dir_backend="$BACKEND_ROOT/Documents/SrtPublicDir26" dir_observed
+  adb_su "rm -rf '$dir_backend' && mkdir -p '$BACKEND_ROOT/Documents' && chmod 2771 '$BACKEND_ROOT/Documents'" || return 1
+  run_service_case "$scenario" "public-dir-mkdir" file_mkdir '^PASS \[file_mkdir\]' --es file_path "$dir_root" || return 1
+  check_public_directory_owner "scenario-${scenario}-public-dir-owner" "$dir_backend" || return 1
+  dir_observed="$(adb_su "stat -c '%a' '$dir_backend'" | tr -d '\r')" || return 1
+  [ "$dir_observed" = "2770" ] || { echo "公共目录权限不符 expected=2770 actual=${dir_observed:-missing}" >&2; return 1; }
+  run_service_case "$scenario" "public-dir-create" file_create '^PASS \[file_create\]' --es file_path "$dir_file" || return 1
+  check_public_directory_owner "scenario-${scenario}-public-file-owner" "$dir_file" || return 1
+  dir_observed="$(adb_su "stat -c '%a' '$dir_file'" | tr -d '\r')" || return 1
+  [ "$dir_observed" = "660" ] || { echo "公共文件权限不符 expected=660 actual=${dir_observed:-missing}" >&2; return 1; }
+  run_service_case "$scenario" "public-dir-write" file_write '^PASS \[file_write\]' --es file_path "$dir_file" --es payload public-dir-data --es expected_payload public-dir-data || return 1
+  run_service_case "$scenario" "public-dir-truncate" file_truncate '^PASS \[file_truncate\]' --es file_path "$dir_file" --es length 4 || return 1
+  run_service_case "$scenario" "public-dir-chmod" file_chmod '^PASS \[file_chmod\]' --es file_path "$dir_file" --es mode 0640 || return 1
+  run_service_case "$scenario" "public-dir-rename" file_rename '^PASS \[file_rename\]' --es file_path "$dir_file" --es target_file_path "$dir_target" || return 1
+  dir_observed="$(adb_su "test -f '$dir_target' && test ! -e '$dir_file' && test -f '$BACKEND_ROOT/Documents/SrtPublicDir26/renamed.bin' && echo ok" | tr -d '\r')" || return 1
+  [ "$dir_observed" = ok ] || { echo "公共目录生命周期校验失败：$dir_observed" >&2; return 1; }
+  adb_su "rm -f '$dir_target' && rmdir '$dir_root'" || return 1
+
+  local motion="$REAL_ROOT/DCIM/SrtProbe26/motion.jpg" source="$REAL_ROOT/Download/SrtMotion26/.lp_cache"
+  local checks operation expected_hash rel result_file app_dev sys_dev sys_hash backend_hash
+  local -a steps
+  adb_su "mkdir -p '$BACKEND_ROOT/Download/SrtMotion26' && chmod 2770 '$BACKEND_ROOT/Download/SrtMotion26'" || return 1
+  checks="$(host_python "$(dirname "$SRT_MEDIA_PROVIDER_PID_SCRIPT")/motion-publication.py")" || return 1
+  mapfile -t steps <<< "${checks//$'\r'/}"
+  [ "${#steps[@]}" -eq 9 ] || return 1
+  for check in "${steps[@]}"; do
+    read -r operation expected_hash <<< "$check"
+    run_service_case "$scenario" "motion-$operation" file_motion_publish "^PASS \\[file_motion_publish\\].*operation=$operation, viewDev=[0-9]+" --es file_path "$motion" --es target_file_path "$source" --es file_name "$operation" || return 1
+    result_file="$SRT_ARTIFACT_DIR/scenario-$scenario-motion-$operation-result.txt"
+    app_dev="$(sed -n 's/^PASS \[file_motion_publish\] .*viewDev=\([0-9][0-9]*\).*/\1/p' "$result_file")" || return 1
+    rel=DCIM/SrtProbe26/motion.jpg
+    if [ "$operation" = seed ]; then rel=Download/SrtMotion26/.lp_cache; fi
+    run_system_provider_read_case "$scenario" "motion-$operation-system" "$REAL_ROOT/$rel" || return 1
+    result_file="$SRT_ARTIFACT_DIR/scenario-$scenario-motion-$operation-system-result.txt"
+    sys_dev="$(result_metadata_value "$result_file" mediaViewDev)"
+    sys_hash="$(result_metadata_value "$result_file" sha256)"
+    backend_hash="$(adb_su "sha256sum '$BACKEND_ROOT/$rel'" | tr -d '\r')" || return 1
+    backend_hash="${backend_hash%% *}"
+    if ! [[ "$app_dev" =~ ^[0-9]+$ && "$sys_dev" =~ ^[0-9]+$ && "$sys_dev" != "$app_dev" && "$sys_hash" =~ ^[0-9a-f]{64}$ && "$sys_hash" = "$expected_hash" && "$backend_hash" = "$expected_hash" ]]; then
+      echo "实况跨视图校验失败 operation=$operation app=$app_dev sys_dev=$sys_dev expected=$expected_hash sys=$sys_hash backend=$backend_hash" >&2
+      return 1
+    fi
+    echo "motion-$operation app_dev=$app_dev sys_dev=$sys_dev sha256=$expected_hash"
+  done
   return 0
 }
 
@@ -4957,6 +5070,14 @@ run_nested_mapping_chain_scenario() {
     check_file_exists "scenario-${scenario}-nested-mapping-target" "$target" &&
     check_file_missing "scenario-${scenario}-nested-mapping-request" "$file"
 }
+
+check_published_media() {
+  local scenario="$1" expected_pid="${2:-[1-9][0-9]*}"
+  local samples='still.jpg/still.png/lossy.webp/lossless.webp/animated.webp/motion.jpg/animated.gif/still.heic/still.avif'
+  run_service_case "$scenario" "save-exif" "mediastore_save_exif" \
+    "^PASS \\[mediastore_save_exif\\].*verified=${samples//./[.]}, pid=${expected_pid}([, ]|$)"
+}
+export -f check_published_media
 
 run_mediastore_open_typed_collection_disabled_scenario() {
   local scenario="$1" media_pid evidence="$SRT_ARTIFACT_DIR/scenario-$1-typed-collection-disabled-provider.log"
@@ -5561,7 +5682,7 @@ run_monitor_capture_root_view_scenario() {
   # 触发「全量」reconcile：只写某个应用的配置走的是增量路径（计划被过滤到那个包，
   # 目标应用不在里面就是 planned=0），全量必须由全局配置变化触发。
   write_global_config "$(test_global_config auto 1)"
-  if ! assert_storage_root_view_parity "${label}-captured"; then
+  if ! assert_storage_root_view_parity "${label}-captured" || ! check_published_media "$scenario" "$pid"; then
     clear_monitor_trigger_config
     return 1
   fi
@@ -5759,7 +5880,8 @@ run_scenario() {
       ;;
     30)
       echo "step 5/7: 验证 MediaProvider 集合 URI 不执行媒体行重映射"
-      run_mediastore_open_typed_collection_scenario "$scenario"
+      run_mediastore_open_typed_collection_scenario "$scenario" &&
+        check_published_media "$scenario"
       ;;
     31)
       echo "step 5/7: 验证关闭重定向时缩略图与原图均可读取"
@@ -5767,7 +5889,8 @@ run_scenario() {
         run_service_case "$scenario" "disabled-redirect-image-read" "mediastore_read_thumbnail_image" '^PASS \[mediastore_read_thumbnail_image\]' --es file_name "$READ_ONLY_IMAGE_FILE" --es expected_path "$READ_ONLY_MEDIA_ROOT/$READ_ONLY_IMAGE_FILE" &&
         check_file_exists "disabled-redirect-image-real" "$READ_ONLY_MEDIA_ROOT/$READ_ONLY_IMAGE_FILE" &&
         check_file_missing "disabled-redirect-image-private" "$PRIVATE_READ_ONLY_MEDIA_ROOT/$READ_ONLY_IMAGE_FILE" &&
-        run_mediastore_open_typed_collection_disabled_scenario "$scenario"
+        run_mediastore_open_typed_collection_disabled_scenario "$scenario" &&
+        check_published_media "$scenario"
       ;;
     32)
       echo "step 5/7: 验证应用重启后真实后端可恢复且 MediaProvider PID 不变"
@@ -6068,6 +6191,7 @@ export -f wait_download_provider_ready
 export -f run_file_mutation_lifecycle_scenario
 export -f run_sqlite_sidecar_ghost_scenario
 export -f run_fuse_dual_view_size_scenario
+export -f run_system_provider_read_case result_metadata_value
 export -f run_file_link_control
 export -f run_file_mutation_metadata_scenario
 export UID_ATTRIB_REL UID_ATTRIB_PROBE_REL

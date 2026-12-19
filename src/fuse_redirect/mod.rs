@@ -8,6 +8,7 @@ pub(crate) mod media_view;
 mod metadata;
 mod perf;
 mod policy;
+mod public_view;
 mod rules;
 pub(crate) mod scoped_mount;
 pub(crate) mod slow_probe;
@@ -1220,6 +1221,28 @@ impl FuseRedirectFs {
         }
     }
 
+    // 读写均已完成策略裁决。公共文件由系统创建并维护缓存，不混用不同层的 backing。
+    fn open_routed_file(
+        policy: &RedirectPolicy,
+        backend: &BackendPath,
+        flags: i32,
+        mode: u32,
+        create: Option<metadata::CreateMetadata>,
+    ) -> Result<(File, bool), Errno> {
+        let public = policy.uses_public_view(backend);
+        let file = if public
+            && (create.is_some() || helpers::open_flags_write(flags))
+            && flags & libc::O_PATH == 0
+        {
+            public_view::open(policy, backend, flags, mode).map_err(errno_from_io)?
+        } else if let Some(metadata) = create {
+            Self::open_backend_file_for_create(&backend.path, flags, mode, metadata)?
+        } else {
+            Self::open_backend_file(&backend.path, flags, mode)?
+        };
+        Ok((file, public))
+    }
+
     fn open_backend_file_for_create(
         path: &Path,
         flags: i32,
@@ -1286,7 +1309,9 @@ impl FuseRedirectFs {
             reply.error(Errno::EROFS);
             return;
         }
-        let result = if is_dir {
+        let result = if policy.uses_public_view(&backend) {
+            public_view::unlink(policy, &backend)
+        } else if is_dir {
             std::fs::remove_dir(&backend.path)
         } else {
             std::fs::remove_file(&backend.path)

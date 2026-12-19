@@ -128,13 +128,12 @@ pub(super) struct BackendPath {
     pub(super) is_app_private_backend: bool,
 }
 
-/// 原生 scoped storage 下应用 uid 允许直接写入的公共媒体集合（存储根一级目录）。
+/// 原生 scoped storage 下应用 uid 允许按系统公共视图访问的公共媒体集合（存储根一级目录）。
 ///
 /// MediaProvider 对普通应用的 FUSE 写放行范围是「应用自有私有目录 + 公共媒体集合」；
-/// 宿主会话的数据面直连 f2fs 后端，绕过了这层判定。若不补一道等价门控，
-/// mapping/monitor 形态的应用对存储根下任意路径的创建/写入都会成功
-/// （真机 2026-10-27 实证：支付宝在存储根创建 `alipay/`、微信创建 `tencent/`，
-/// 原生行为下这些请求会被 MP 拒绝——用户感知为「API 行为回退到旧版本」）。
+/// 读路径也必须保持同一真实公共 backend，否则文件刚写入系统视图，后续重新 lookup
+/// 却会切回应用沙盒。宿主会话的数据面直连 f2fs，必须在读写路由两端复用这层判据。
+/// 自定义一级目录（例如 `alipay/`、`tencent/`）仍不属于公共集合，除非显式配置放行。
 const NATIVE_PUBLIC_MEDIA_TOP_DIRS: &[&str] = &[
     "Download",
     "DCIM",
@@ -150,12 +149,12 @@ const NATIVE_PUBLIC_MEDIA_TOP_DIRS: &[&str] = &[
     "Ringtones",
 ];
 
-/// 判断视图路径是否落在原生允许应用写入的公共媒体集合内。
+/// 判断视图路径是否落在原生公共媒体集合内。
 ///
 /// 只认存储根一级目录名（`Download/...`、`DCIM/...` 等）；存储根本身、`Android/`
 /// 与其它自定义一级目录（`alipay/`、`tencent/` 等）不属于公共集合，与原生
 /// MediaProvider 的拒绝范围一致。
-fn is_native_public_media_write_path(storage_path: &str) -> bool {
+fn is_native_public_media_path(storage_path: &str) -> bool {
     let Some(rest) = storage_path.strip_prefix("/storage/emulated/") else {
         return false;
     };
@@ -1199,7 +1198,7 @@ impl RedirectPolicy {
             && own_mapping_target.is_none()
             && !self.is_own_private_storage_path(&resolved_storage_path)
             && !self.matches_any(&self.allowed_real_index, &resolved_storage_path)
-            && !is_native_public_media_write_path(&resolved_storage_path)
+            && !is_native_public_media_path(&resolved_storage_path)
             && !is_shared_media_subtree_write_path(&resolved_storage_path)
             && !is_same_uid_private_write_path(&resolved_storage_path, self.uid)
         {
@@ -1482,6 +1481,10 @@ impl RedirectPolicy {
             || self.matches_any(&self.allowed_real_index, storage_path)
             || self.is_shared_media_subtree_path(storage_path)
             || delegate_foreign_private
+            // backend 路由必须与 Real 写入门控共用同一套原生公共目录判据。
+            // 否则标准公共目录会先被放进 Redirect backend，后续 rename/write
+            // 虽然对应用返回成功，却永远不会进入系统 MediaProvider 视图。
+            || is_native_public_media_path(storage_path)
             || matches!(operation, OperationKind::Read)
                 && (is_read_only || self.has_real_child_rule(storage_path))
         {
@@ -2245,6 +2248,25 @@ impl RedirectPolicy {
         } else {
             paths::join(&self.mount_rel, rel)
         }
+    }
+
+    // 使用已裁决的真实落点，不按扩展名或厂商猜测。映射、覆盖挂载和私有树不能
+    // 在系统视图中按请求名重新解释。系统代写也不能再进入自己的 FUSE。
+    pub(super) fn uses_public_view(&self, backend: &BackendPath) -> bool {
+        if !self.view_lifted
+            || !backend.is_shared_public_backend
+            || self.is_system_fallback
+            || is_system_write_delegate_session(&self.package_name)
+        {
+            return false;
+        }
+        let rel = backend.rel.as_str();
+        // 这里不能按 DCIM/Download/Documents 等目录名列白名单：公共存储根下的
+        // 自定义目录同样可能被应用用于临时文件和发布。真正的安全边界是后端已经
+        // 完成真实共享根裁决、不是 Android 私有树/映射后端，并且当前 MediaProvider
+        // FUSE 视图与该真实文件属于同一用户和同一代宿主。
+        backend.path.strip_prefix(&self.real_root).ok() == Some(Path::new(rel))
+            && self.is_real_backend_path_for_storage_rel(rel, &backend.path)
     }
 
     pub(super) fn is_shared_public_backend_path(&self, path: &Path) -> bool {

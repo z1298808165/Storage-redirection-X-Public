@@ -4,7 +4,7 @@
 // readdir/readdirplus 的目录项收集。Fs 自身的状态、句柄与策略解析留在 mod.rs，
 // 回调改动不会碰到状态结构。
 
-use super::attrs::file_type_from_std;
+use super::attrs::{file_attr_from_metadata, file_type_from_std};
 use super::helpers::{
     elapsed_ns, fuse_open_operation_name, fuse_setattr_operation_name, open_flags_create,
     open_flags_write, paths_eq,
@@ -946,14 +946,15 @@ impl Filesystem for FuseRedirectFs {
         }
         let mut open_flags = flags.0 | libc::O_CLOEXEC;
         open_flags &= !libc::O_CREAT;
-        let file = match Self::open_backend_file(&backend.path, open_flags, 0) {
-            Ok(file) => file,
-            Err(errno) => {
-                Self::log_unexpected_open_errno(&policy, &backend.rel, errno);
-                reply.error(errno);
-                return;
-            }
-        };
+        let (file, public_view) =
+            match Self::open_routed_file(&policy, &backend, open_flags, 0, None) {
+                Ok(file) => file,
+                Err(errno) => {
+                    Self::log_unexpected_open_errno(&policy, &backend.rel, errno);
+                    reply.error(errno);
+                    return;
+                }
+            };
         let file = Arc::new(file);
         let fh = {
             let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
@@ -983,7 +984,8 @@ impl Filesystem for FuseRedirectFs {
         // SQLite 家族禁止 passthrough：passthrough backing fd 上的 write/ftruncate
         // 绕过宿主直落 f2fs，不更新 FUSE inode 的 size；只排 `-shm` 会让 `.db`/`-wal`
         // 与另一条通道各持一代缓存，SQLite 读到旧 size 后判损坏并删库。
-        let passthrough_excluded = media_sqlite_userspace_only
+        let passthrough_excluded = public_view
+            || media_sqlite_userspace_only
             || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
         // 直通 backing 按 (dev, ino) 复用：内核 passthrough 要求同一 FUSE inode
         // 的所有 open 回复复用同一 backing_id，按读写分桶注册第二个 backing 会让
@@ -1631,11 +1633,12 @@ impl Filesystem for FuseRedirectFs {
             }
             warn_host_fuse_media_sqlite(policy.as_ref(), &backend.rel, "create");
         }
-        let file = match Self::open_backend_file_for_create(
-            &backend.path,
+        let (file, public_view) = match Self::open_routed_file(
+            &policy,
+            &backend,
             flags | libc::O_CREAT | libc::O_CLOEXEC,
             create_mode,
-            metadata,
+            Some(metadata),
         ) {
             Ok(file) => file,
             Err(errno) => {
@@ -1676,7 +1679,23 @@ impl Filesystem for FuseRedirectFs {
             Self::add_lookup_locked(&mut state, ino);
             ino
         };
-        let attr = match self.attr_for_backend(&policy, ino, &backend) {
+        let attr = match if public_view {
+            super::public_view::metadata(&policy, &backend)
+                .map(|metadata| {
+                    let mut attr = file_attr_from_metadata(ino, metadata);
+                    // 公共后端对外展示属主按策略 uid 归一（与 `attr_for_backend` /
+                    // `OpenFile::attr` 同口径）；create 响应直接取系统视图 metadata，
+                    // 不归一会出现 create 返回 MP uid、后续 stat 返回应用 uid 的分裂。
+                    if backend.is_shared_public_backend {
+                        attr.uid = policy.uid.cast_unsigned();
+                        attr.gid = MEDIA_RW_GID;
+                    }
+                    attr
+                })
+                .map_err(errno_from_io)
+        } else {
+            self.attr_for_backend(&policy, ino, &backend)
+        } {
             Ok(attr) => attr,
             Err(errno) => {
                 let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
@@ -1708,7 +1727,8 @@ impl Filesystem for FuseRedirectFs {
         policy.emit_monitor_create(&backend, self.requester_attribution(req, &policy).as_ref());
         // 与 open 同理：新建的 SQLite 主库/边车也不得给 passthrough backing，否则
         // 首个写操作就把 inode 交回内核直通，另一条通道再次读到旧 size。
-        let passthrough_excluded = media_sqlite_userspace_only
+        let passthrough_excluded = public_view
+            || media_sqlite_userspace_only
             || policy.should_exclude_passthrough_mmap_log_rel(&backend.rel);
         // 与 open 同理：backing 按 (dev, ino) 复用，不能按读写意图分桶注册第二个
         // backing——内核 passthrough 对同一 inode 多 backing 直接回 EIO。
@@ -1780,6 +1800,24 @@ impl Filesystem for FuseRedirectFs {
             }
         };
         let create_mode = mode & !libc::S_IFMT & !umask;
+        if policy.uses_public_view(&backend) {
+            // 同一系统视图语义：普通文件 mknod 也由系统 FUSE 落盘并派生属主/mode。
+            if let Err(error) = super::public_view::open(
+                &policy,
+                &backend,
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                create_mode,
+            ) {
+                let errno = errno_from_io(error);
+                Self::log_unexpected_open_errno(&policy, &backend.rel, errno);
+                reply.error(errno);
+                return;
+            }
+            self.invalidate_dir_candidate_cache();
+            policy.emit_monitor_create(&backend, self.requester_attribution(req, &policy).as_ref());
+            self.reply_entry_for_rel(req.uid(), &policy, &rel, reply);
+            return;
+        }
         let staged = match StagedEntry::new(&backend.path) {
             Ok(staged) => staged,
             Err(errno) => {
@@ -1865,6 +1903,22 @@ impl Filesystem for FuseRedirectFs {
             }
         };
         let mode = mode & !umask;
+        if policy.uses_public_view(&backend) {
+            let public_mode = adjust_metadata_mode(
+                mode,
+                backend.is_shared_public_backend,
+                backend.is_app_private_backend,
+                true,
+            );
+            if let Err(error) = super::public_view::mkdir(&policy, &backend, public_mode) {
+                reply.error(errno_from_io(error));
+                return;
+            }
+            self.invalidate_dir_candidate_cache();
+            policy.emit_monitor_create(&backend, self.requester_attribution(req, &policy).as_ref());
+            self.reply_entry_for_rel(req.uid(), &policy, &rel, reply);
+            return;
+        }
         let staged = match StagedEntry::new(&backend.path) {
             Ok(staged) => staged,
             Err(errno) => {
@@ -2002,21 +2056,34 @@ impl Filesystem for FuseRedirectFs {
         // `rename*`，目标文件本身仍应留下可检索的创建/更新记录；否则下载器常见的
         // “临时文件 -> 最终文件”提交动作会让最终文件在监视页完全消失。
         let destination_existed = std::fs::symlink_metadata(&new_backend.path).is_ok();
-        let result = if rename_flags & rename_noreplace_flag != 0 {
+        let public = policy.uses_public_view(&old_backend) && policy.uses_public_view(&new_backend);
+        let result = if public {
+            super::public_view::rename(
+                &policy,
+                &old_backend,
+                &new_backend,
+                rename_flags & rename_noreplace_flag != 0,
+            )
+            .map_err(errno_from_io)
+        } else if rename_flags & rename_noreplace_flag != 0 {
             rename_noreplace(&old_backend.path, &new_backend.path)
         } else {
             std::fs::rename(&old_backend.path, &new_backend.path).map_err(errno_from_io)
         };
         match result {
             Ok(()) => {
-                fix_existing_path_metadata(
-                    &new_backend.path,
-                    policy.uid,
-                    new_backend.is_shared_public_backend,
-                );
+                // 系统创建的文件必须保留原属主，改成 media_rw 后 MP 截断时无法更新时间戳。
+                if !public {
+                    fix_existing_path_metadata(
+                        &new_backend.path,
+                        policy.uid,
+                        new_backend.is_shared_public_backend,
+                    );
+                }
                 let mut state = self.state.write().unwrap_or_else(|err| err.into_inner());
                 remap_inode_path(&mut state, &old_rel, &new_rel);
                 state.clear_dir_candidate_cache();
+                drop(state);
                 policy.emit_monitor_mutation(
                     if destination_existed {
                         "write"
@@ -2114,6 +2181,7 @@ impl Filesystem for FuseRedirectFs {
             reply.error(Errno::EROFS);
             return;
         }
+        let public_view = policy.uses_public_view(&backend);
 
         // 经 proc fd 跟随已打开的 inode，避免覆盖/删除后误改同名新文件。
         let fd_path = open_file.as_ref().map(|file| {
@@ -2127,7 +2195,16 @@ impl Filesystem for FuseRedirectFs {
                 backend.is_app_private_backend,
                 path.is_dir(),
             );
-            if let Err(errno) = chmod_path(path, mode) {
+            let result = match (public_view, open_file.as_ref()) {
+                (true, Some(open)) => {
+                    super::public_view::chmod_fd(&open.file, mode).map_err(errno_from_io)
+                }
+                (true, None) => {
+                    super::public_view::chmod(&policy, &backend, mode).map_err(errno_from_io)
+                }
+                (false, _) => chmod_path(path, mode),
+            };
+            if let Err(errno) = result {
                 reply.error(errno);
                 return;
             }
@@ -2143,7 +2220,16 @@ impl Filesystem for FuseRedirectFs {
             } else {
                 gid.unwrap_or(u32::MAX)
             };
-            if let Err(errno) = chown_path(path, uid, gid) {
+            let result = match (public_view, open_file.as_ref()) {
+                (true, Some(open)) => {
+                    super::public_view::chown_fd(&open.file, uid, gid).map_err(errno_from_io)
+                }
+                (true, None) => {
+                    super::public_view::chown(&policy, &backend, uid, gid).map_err(errno_from_io)
+                }
+                (false, _) => chown_path(path, uid, gid),
+            };
+            if let Err(errno) = result {
                 reply.error(errno);
                 return;
             }
@@ -2159,17 +2245,34 @@ impl Filesystem for FuseRedirectFs {
                 requested
             }
         });
-        if let Some(size) = size
-            && let Err(errno) = truncate_path(path, size)
-        {
-            reply.error(errno);
-            return;
+        if let Some(size) = size {
+            let truncate_result = match (public_view, open_file.as_ref()) {
+                (true, Some(open)) => {
+                    super::public_view::truncate_fd(&open.file, size).map_err(errno_from_io)
+                }
+                (true, None) => {
+                    super::public_view::truncate(&policy, &backend, size).map_err(errno_from_io)
+                }
+                (false, _) => truncate_path(path, size),
+            };
+            if let Err(errno) = truncate_result {
+                reply.error(errno);
+                return;
+            }
         }
-        if (atime.is_some() || mtime.is_some())
-            && let Err(errno) = utimens_path(path, atime, mtime)
-        {
-            reply.error(errno);
-            return;
+        if atime.is_some() || mtime.is_some() {
+            let result = match (public_view, open_file.as_ref()) {
+                (true, Some(open)) => {
+                    super::public_view::utimens_fd(&open.file, atime, mtime).map_err(errno_from_io)
+                }
+                (true, None) => super::public_view::utimens(&policy, &backend, atime, mtime)
+                    .map_err(errno_from_io),
+                (false, _) => utimens_path(path, atime, mtime),
+            };
+            if let Err(errno) = result {
+                reply.error(errno);
+                return;
+            }
         }
 
         match open_file.as_ref().map_or_else(

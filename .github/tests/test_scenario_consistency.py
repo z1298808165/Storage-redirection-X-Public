@@ -202,6 +202,152 @@ class ScenarioConsistencyTest(unittest.TestCase):
         self.assertIn("|| mapping_hit", decision)
         self.assertIn("self.is_own_private_storage_path(storage_path)", decision)
 
+    def test_public_view_selection_is_backend_based_not_directory_allowlist(self) -> None:
+        policy = read("src/fuse_redirect/policy.rs")
+        uses = section(policy, "pub(super) fn uses_public_view(", "pub(super) fn is_shared_public_backend_path(")
+        self.assertIn("backend.is_shared_public_backend", uses)
+        self.assertIn("is_real_backend_path_for_storage_rel", uses)
+        real_backend = section(
+            policy,
+            "pub(super) fn is_real_backend_path_for_storage_rel(",
+            "pub(super) fn redirect_backend_for_storage_rel(",
+        )
+        self.assertIn("resolve_mapping", real_backend)
+        self.assertNotIn("NATIVE_PUBLIC_MEDIA_TOP_DIRS", uses)
+        self.assertNotIn("split_once('/')", uses)
+
+    def test_public_view_covers_directory_and_metadata_mutations(self) -> None:
+        callbacks = read("src/fuse_redirect/callbacks.rs")
+        mod = read("src/fuse_redirect/mod.rs")
+        public = read("src/fuse_redirect/public_view.rs")
+        for symbol in ("public_view::mkdir", "public_view::chmod", "public_view::chown", "public_view::utimens"):
+            self.assertIn(symbol, callbacks)
+        self.assertIn("public_view::unlink", mod)
+        self.assertIn("pub(super) fn mkdir", public)
+        self.assertIn("pub(super) fn unlink", public)
+        self.assertIn("pub(super) fn utimens", public)
+        self.assertIn("view.check_entry", public)
+        self.assertIn("view.check_file", public)
+        self.assertIn("fn check_visible(", public)
+        self.assertIn("fn check_visible_file(", public)
+        self.assertNotIn("check_entry(&visible, &visible)", public)
+        setattr = section(callbacks, "fn setattr(", "fn access(")
+        for symbol in (
+            "public_view::chmod_fd",
+            "public_view::chown_fd",
+            "public_view::truncate_fd",
+            "public_view::utimens_fd",
+        ):
+            self.assertIn(symbol, setattr)
+        self.assertIn("open_file.as_ref()", setattr)
+        for symbol, call in (
+            ("pub(super) fn chmod_fd", "libc::fchmod"),
+            ("pub(super) fn chown_fd", "libc::fchown"),
+            ("pub(super) fn truncate_fd", "libc::ftruncate"),
+            ("pub(super) fn utimens_fd", "libc::futimens"),
+        ):
+            helper = section(public, symbol, "\n}\n")
+            self.assertIn(call, helper)
+        # 公共视图新条目由系统 MediaProvider FUSE 创建并派生原生属主/mode，模块不得
+        # 在系统视图上再覆写属主或 mode；但 create 应答展示属性必须与后续 lookup/
+        # getattr 一样归一到策略 uid，mknod 普通文件也必须走同一系统视图链。
+        open_routed = section(mod, "fn open_routed_file(", "fn open_backend_file_for_create(")
+        self.assertIn("public_view::open(policy, backend, flags, mode)", open_routed)
+        create_fn = section(callbacks, "fn create(", "fn mknod(")
+        self.assertIn("Some(metadata)", create_fn)
+        self.assertIn("attr.uid = policy.uid.cast_unsigned()", create_fn)
+        self.assertIn("attr.gid = MEDIA_RW_GID", create_fn)
+        mknod = section(callbacks, "fn mknod(", "fn mkdir(")
+        self.assertIn("public_view::open", mknod)
+        mkdir = section(callbacks, "fn mkdir(", "fn unlink(")
+        self.assertIn("public_view::mkdir(&policy, &backend, public_mode)", mkdir)
+        self.assertNotIn("apply_fd_metadata", public)
+
+    def test_public_view_scenario_config_does_not_use_directory_allowlist(self) -> None:
+        # 公共视图必须由后端与真实路径策略判定，场景 46 不得再用逐目录白名单
+        # 把本该统一生效的公共目录修成"只对列出的目录可用"。
+        bash_config = section(self.bash, "apply_config()", "target_path()")
+        ps_config = section(self.powershell, "function Apply-ScenarioConfig", "function Clear-Results")
+        bash_block = re.search(r"(?ms)^    46\)\n(.*?)(?=^    [0-9|]+\))", bash_config)
+        ps_block = re.search(
+            r"(?ms)^        46 \{(.*?)(?=^        (?:[0-9|]+|default) \{)", ps_config
+        )
+        self.assertIsNotNone(bash_block)
+        self.assertIsNotNone(ps_block)
+        for block in (bash_block.group(1), ps_block.group(1)):
+            self.assertNotIn('"allowed_real_paths"', block)
+            self.assertIn("Download/SrtProbe26", block)
+            self.assertIn("Download/Test26", block)
+
+    def test_media_formats_preserve_original_bytes_and_motion_payload(self) -> None:
+        app = ROOT / "tests/storage-redirect-test/app/src"
+        directory = app / "main/assets/media-regression"
+        samples = "still.jpg/still.png/lossy.webp/lossless.webp/animated.webp/motion.jpg/animated.gif/still.heic/still.avif"
+        files = {name: (directory / name).read_bytes() for name in samples.split("/")}
+        self.assertTrue(files["still.jpg"].startswith(b"\xff\xd8"))
+        self.assertTrue(files["still.png"].startswith(b"\x89PNG"))
+        self.assertEqual(files["lossy.webp"][12:16], b"VP8 ")
+        self.assertEqual(files["lossless.webp"][12:16], b"VP8L")
+        self.assertEqual(files["animated.webp"].count(b"ANMF"), 2)
+        self.assertEqual(files["animated.gif"].count(b"\x21\xf9\x04"), 2)
+        for ext in ("avif", "heic"):
+            self.assertEqual(files[f"still.{ext}"][4:12], b"ftyp" + ext.encode())
+        video = (app / "androidTest/assets/preview-red.mp4").read_bytes()
+        self.assertTrue(files["motion.jpg"].endswith(video))
+        self.assertIn(f'MicroVideoOffset="{len(video)}"'.encode(), files["motion.jpg"])
+        for runner in (self.bash, self.powershell):
+            self.assertIn(samples, runner)
+            self.assertIn("mediastore_save_exif", runner)
+        self.assertIn('check_published_media "$scenario" "$pid"', self.bash)
+        self.assertIn("Test-PublishedMedia $Scenario $appPid", self.powershell)
+
+    def test_media_publish_replaces_existing_target_without_predelete(self) -> None:
+        cases = read("tests/storage-redirect-test/app/src/main/java/me/fakerqu/test/storageredirect/test/FileTestCases.kt")
+        rename = section(cases, "fun rename(args:", "fun renameDenied(args:")
+        self.assertNotIn("target.delete", rename)
+        self.assertIn("previous.read() == -1", rename)
+        self.assertIn("oldFdVerified", rename)
+        for runner in (self.bash, self.powershell):
+            self.assertIn("dual-view-compose", runner)
+            self.assertIn("dual-view-replace-$round", runner)
+            self.assertIn("oldFdVerified=true", runner)
+            self.assertIn("viewDev=", runner)
+            self.assertIn("file_media_provider_read", runner)
+            self.assertIn("mediaViewDev", runner)
+            self.assertIn("sha256", runner)
+            self.assertIn("${expected}still", runner)
+        # 系统视图必须由真实系统提供器（MediaProvider）回读，
+        # 不能再以 root shell 的 /mnt/user 路径近似，避免探针所见与原生调用语义不一致。
+        ps_scenario = section(
+            self.powershell,
+            "function Invoke-FuseDualViewSizeScenario {",
+            "function Invoke-CreateCase {",
+        )
+        bash_scenario = section(
+            self.bash,
+            "run_fuse_dual_view_size_scenario() {",
+            "run_nested_mapping_chain_scenario() {",
+        )
+        for scenario, helper in (
+            (ps_scenario, "Invoke-SystemProviderReadCase"),
+            (bash_scenario, "run_system_provider_read_case"),
+        ):
+            self.assertNotIn("/mnt/user/", scenario)
+            self.assertIn(helper, scenario)
+            self.assertIn("mediaViewDev", scenario)
+            self.assertIn("sha256", scenario)
+        cases = read(
+            "tests/storage-redirect-test/app/src/main/java/me/fakerqu/test/storageredirect/test/FileTestCases.kt"
+        )
+        provider_read = section(cases, "fun mediaProviderRead(", "fun write(args:")
+        self.assertIn("MediaScannerConnection.scanFile", provider_read)
+        self.assertIn("openFileDescriptor", provider_read)
+        self.assertIn("Os.fstat", provider_read)
+        self.assertIn("mediaViewDev", provider_read)
+        self.assertIn("sha256", provider_read)
+        self.assertIn("scanForMediaUri", provider_read)
+        self.assertNotIn('startsWith(".")', provider_read)
+
     def test_media_view_never_outlives_the_deletion(self) -> None:
         # 宿主对 MediaProvider 视图的唯一用途是「毒化 -shm 自愈时经 MP 删一遍文件」。
         # 历史实现把它做成宿主命名空间里的长期绑定，由此生出两个根问题：①MP 重启 /

@@ -245,13 +245,19 @@ $script:FailFast = $env:SRT_FAIL_FAST -match '^(1|true|TRUE|yes|YES)$'
 # 会话状态不可信（残留标记会让后续输出错位），直接销毁重建。二进制/一次性通道
 # （push、pull、exec-out、logcat 跟随）仍走进程调用。
 # 设 SRT_ONESHOT_ADB=1 可整体退回一次性调用，用于排查会话层自身的问题。
-$script:UsePersistentAdb = -not ($env:SRT_ONESHOT_ADB -match '^(1|true|TRUE|yes|YES)$')
+# 交互式 adb shell 在部分 Windows/模拟器组合上不会可靠返回命令结束标记，因此默认
+# 关闭共享会话、逐条走一次性调用；一次性路径的长命令经 `adb shell sh -s` stdin
+# 脚本流（Invoke-AdbScriptWithTimeout）送入，避开 Windows 命令行长度与结束标记问题。
+# 设 SRT_PERSISTENT_ADB=1 启用共享会话；SRT_ONESHOT_ADB=1 仍作为兼容开关强制关闭。
+$script:UsePersistentAdb = ($env:SRT_PERSISTENT_ADB -match '^(1|true|TRUE|yes|YES)$') -and -not ($env:SRT_ONESHOT_ADB -match '^(1|true|TRUE|yes|YES)$')
 $script:AdbSessionProcess = $null
 
 function Start-AdbSessionProcess {
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
     $startInfo.FileName = $script:AdbPath
-    foreach ($argument in @("-s", $Serial, "shell")) { [void]$startInfo.ArgumentList.Add($argument) }
+    # 显式指定设备端 shell，避免不同 adb/模拟器组合把 `adb shell` 当成一次性
+    # raw exec，stdin 中的结束标记无法被解释器消费。
+    foreach ($argument in @("-s", $Serial, "shell", "sh")) { [void]$startInfo.ArgumentList.Add($argument) }
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardInput = $true
@@ -381,7 +387,6 @@ function Invoke-AdbWithTimeout {
     foreach ($argument in (@("-s", $Serial) + $Arguments)) {
         [void]$startInfo.ArgumentList.Add([string]$argument)
     }
-
     $process = [System.Diagnostics.Process]::new()
     $process.StartInfo = $startInfo
     try {
@@ -390,19 +395,35 @@ function Invoke-AdbWithTimeout {
         $stderr = $process.StandardError.ReadToEndAsync()
         $timedOut = -not $process.WaitForExit($TimeoutSeconds * 1000)
         if ($timedOut) {
-            try { $process.Kill($true) } catch {
-                if (-not $process.HasExited) { $process.Kill() }
-            }
+            try { $process.Kill($true) } catch { if (-not $process.HasExited) { $process.Kill() } }
             $process.WaitForExit()
         }
         $output = @($stdout.GetAwaiter().GetResult(), $stderr.GetAwaiter().GetResult()) -join "`n"
-        [pscustomobject]@{
-            ExitCode = if ($timedOut) { 124 } else { $process.ExitCode }
-            Output = $output.Replace("`r", "").TrimEnd()
-        }
-    } finally {
-        $process.Dispose()
-    }
+        [pscustomobject]@{ ExitCode = if ($timedOut) { 124 } else { $process.ExitCode }; Output = $output.Replace("`r", "").TrimEnd() }
+    } finally { $process.Dispose() }
+}
+
+function Invoke-AdbScriptWithTimeout {
+    param([string]$Script, [int]$TimeoutSeconds)
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = $script:AdbPath
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.CreateNoWindow = $true
+    foreach ($argument in @("-s", $Serial, "shell", "sh", "-s")) { [void]$startInfo.ArgumentList.Add($argument) }
+    $startInfo.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+    $process = [Diagnostics.Process]::new(); $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) { throw "无法启动 adb。" }
+        $process.StandardInput.WriteLine($Script); $process.StandardInput.Close()
+        $stdout = $process.StandardOutput.ReadToEndAsync(); $stderr = $process.StandardError.ReadToEndAsync()
+        $timedOut = -not $process.WaitForExit($TimeoutSeconds * 1000)
+        if ($timedOut) { try { $process.Kill($true) } catch { if (-not $process.HasExited) { $process.Kill() } }; $process.WaitForExit() }
+        $output = @($stdout.GetAwaiter().GetResult(), $stderr.GetAwaiter().GetResult()) -join "`n"
+        [pscustomobject]@{ ExitCode = if ($timedOut) { 124 } else { $process.ExitCode }; Output = $output.Replace("`r", "").TrimEnd() }
+    } finally { $process.Dispose() }
 }
 
 function Start-TestApp {
@@ -426,12 +447,29 @@ function Invoke-Su {
     $normalized = $Command.Replace("`r", "")
     $escaped = $normalized.Replace("'", "'\''")
     if ($script:UsePersistentAdb) {
-        $result = Invoke-AdbShellLine -Command "$script:SuCommand '$escaped'" -TimeoutMs $TimeoutMs
+        # 长命令分块写入设备临时文件，避免 Windows CreateProcess 命令行长度限制。
+        $remote = "/data/local/tmp/srx-cmd-$([guid]::NewGuid().ToString('N'))"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($normalized))
+        $chunks = for ($i = 0; $i -lt $encoded.Length; $i += 4096) {
+            $encoded.Substring($i, [Math]::Min(4096, $encoded.Length - $i))
+        }
+        $result = Invoke-AdbShellLine -Command "$script:SuCommand 'rm -f $remote; touch $remote'" -TimeoutMs $TimeoutMs
+        if ($result.ExitCode -ne 0) { $global:LASTEXITCODE = $result.ExitCode; return @() }
+        foreach ($chunk in $chunks) {
+            $result = Invoke-AdbShellLine -Command "printf %s $chunk >> $remote" -TimeoutMs $TimeoutMs
+            if ($result.ExitCode -ne 0) { $global:LASTEXITCODE = $result.ExitCode; return @() }
+        }
+        $command = "$script:SuCommand 'base64 -d $remote | sh; code=`$?; rm -f $remote; exit `$code'"
+        $result = Invoke-AdbShellLine -Command $command -TimeoutMs $TimeoutMs
         $global:LASTEXITCODE = $result.ExitCode
         if ([string]::IsNullOrEmpty($result.Output)) { return @() }
         return @($result.Output -split "`n")
     }
-    & $script:AdbPath -s $Serial shell "$script:SuCommand '$escaped'" | ForEach-Object { $_ -replace "`r", "" }
+    $scriptText = "$script:SuCommand '$escaped'"
+    $result = Invoke-AdbScriptWithTimeout -Script $scriptText -TimeoutSeconds ([Math]::Max(1, [int]($TimeoutMs / 1000)))
+    $global:LASTEXITCODE = $result.ExitCode
+    if ([string]::IsNullOrEmpty($result.Output)) { return @() }
+    return @($result.Output -split "`n")
 }
 
 function Test-Su {
@@ -831,6 +869,8 @@ function Apply-ScenarioConfig {
         46 {
             # Issue #26/#28 双视图尺寸一致性与大读回一致性：映射路径经模块 FUSE 视图写入，
             # 后端由 root 经 /data/media 直写增长，视图立即 stat/read 最新尺寸。
+            # 标准公共目录由策略统一判定为真实公共 backend；场景不再通过
+            # allowed_real_paths 逐目录补丁，避免只修 Documents 又漏其它目录。
             Write-DeviceConfig '{"users":{"0":{"enabled":true,"path_mappings":{"Download/SrtProbe26":"Download/Test26"}}}}'
         }
         default { throw "未知场景 $Scenario" }
@@ -2717,6 +2757,20 @@ function Invoke-WriteCase {
     Invoke-ServiceCase "scenario-$Scenario" $Label "file_write" @{ file_path = $Path; payload = $Data; expected_payload = $Data } "^PASS \[file_write\]"
 }
 
+function Get-ResultMetadataField {
+    param([string]$Text, [string]$Name)
+    $match = [regex]::Match($Text, "(?:^|[\s,])$([regex]::Escape($Name))=([^\s,]+)")
+    if ($match.Success) { return $match.Groups[1].Value }
+    return ""
+}
+
+function Invoke-SystemProviderReadCase {
+    param([int]$Scenario, [string]$Label, [string]$Path, [string]$ExpectedPayload = "")
+    $extras = @{ file_path = $Path }
+    if (-not [string]::IsNullOrEmpty($ExpectedPayload)) { $extras.expected_payload = $ExpectedPayload }
+    Invoke-ServiceCase "scenario-$Scenario" $Label "file_media_provider_read" $extras '^PASS \[file_media_provider_read\]'
+}
+
 function Invoke-OwnPrivateWriteCase {
     param([int]$Scenario, [string]$Label, [string]$Request, [string]$VisiblePath, [string]$BackendPath, [string]$SandboxPath)
     # 自有私有目录由模块锚点提供，应用可见视图可能短暂落后于真实后端预置。
@@ -2899,7 +2953,121 @@ function Invoke-FuseDualViewSizeScenario {
         }
     }
 
-    $ok
+    if (-not $ok) { return $false }
+
+    # 反向验证：系统先缓存静态图，应用移走旧图并发布带视频尾段的新文件。
+    $photo = "$RealRoot/DCIM/SrtProbe26/live.jpg"
+    $disk = "$BackendRoot/DCIM/SrtProbe26/live.jpg"
+    $fixture = "$BackendRoot/DCIM/SrtProbe26"
+    $tmp = "$RealRoot/DCIM/SrtProbe26/.RENAME_TMP"
+    # 公共视图写入遵循正常文件语义：临时父目录先在真实公共视图存在；隐藏临时目录
+    # 本身由应用经 FUSE 公共视图创建，不能只在 /data/media backend 预置。
+    $seed = Get-SuValue "mkdir -p '$fixture' && chmod 2770 '$fixture'"
+    if ($LASTEXITCODE -ne 0) { throw "场景 46 公共临时目录预置失败：$seed" }
+    $seededPhoto = Invoke-WriteCase $Scenario 'dual-view-seed' $photo 'still'
+    if (-not $seededPhoto.Ok) { return $false }
+    $seedView = Invoke-SystemProviderReadCase $Scenario 'dual-view-seed-system' $photo 'still'
+    if (-not $seedView.Ok) { return $false }
+    $tmpCreated = Invoke-ServiceCase "scenario-$Scenario" "dual-view-tmp-mkdir" "file_mkdir" @{ file_path = $tmp } '^PASS \[file_mkdir\]'
+    if (-not $tmpCreated.Ok) { return $false }
+    if (-not (Invoke-WriteCase $Scenario 'dual-view-compose' "$tmp/.lp_cache.jpg" 'live-video').Ok) { return $false }
+    if (-not (Invoke-ServiceCase "scenario-$Scenario" "dual-view-backup" "file_rename" @{ file_path = $photo; target_file_path = "$photo.bak" } '^PASS \[file_rename\]').Ok) { return $false }
+    if (-not (Invoke-ServiceCase "scenario-$Scenario" "dual-view-publish" "file_rename" @{ file_path = "$tmp/.lp_cache.jpg"; target_file_path = $photo } '^PASS \[file_rename\]').Ok) { return $false }
+    $publishedView = Invoke-SystemProviderReadCase $Scenario 'dual-view-publish-system' $photo 'live-video'
+    if (-not $publishedView.Ok) { return $false }
+    $publishedBytes = Get-ResultMetadataField $publishedView.Text 'bytesRead'
+    $publishedBackend = Get-SuValue "cat '$disk' '$disk.bak'"
+    $publishedBackendCode = $LASTEXITCODE
+    if ($publishedBytes -ne '10' -or $publishedBackendCode -ne 0 -or $publishedBackend -cne 'live-videostill') {
+        $script:Failures.Add("scenario-$Scenario/dual-view-publish 系统首次回读或后端内容不符：bytes=$publishedBytes backend=$publishedBackend")
+        return $false
+    }
+    # 由系统提供器回读确认尾段，复用临时名，核对等长换代与旧句柄。
+    $previous = 'live-video'
+    foreach ($round in 1..3) {
+        $expected = "rev${round}-video"
+        $readView = Invoke-SystemProviderReadCase $Scenario "dual-view-readback-$round" $photo $previous
+        if (-not $readView.Ok) { return $false }
+        $payload = "rev${round}" + $previous.Substring(4)
+        if (-not (Invoke-WriteCase $Scenario "dual-view-write-$round" "$tmp/.IMG" $payload).Ok) { return $false }
+        $extras = @{ file_path = "$tmp/.IMG"; target_file_path = $photo; expected_payload = $previous }
+        $replace = Invoke-ServiceCase "scenario-$Scenario" "dual-view-replace-$round" "file_rename" $extras '^PASS \[file_rename\].*oldFdVerified=true\b'
+        if (-not $replace.Ok) { return $false }
+        $replaceView = Invoke-SystemProviderReadCase $Scenario "dual-view-replace-view-$round" $photo $expected
+        if (-not $replaceView.Ok) { return $false }
+        $appDevice = [regex]::Match($replace.Text, '\bviewDev=(\d+)\b').Groups[1].Value
+        $systemDevice = Get-ResultMetadataField $replaceView.Text 'mediaViewDev'
+        $systemBytes = Get-ResultMetadataField $replaceView.Text 'bytesRead'
+        if (-not $appDevice -or $systemDevice -notmatch '^\d+$' -or $appDevice -eq $systemDevice) {
+            throw "场景 46 缺少独立视图：app_dev=$appDevice sys_dev=$systemDevice"
+        }
+        Write-Host "  dual-view-replace-$round app_dev=$appDevice sys_dev=$systemDevice"
+        $backendContent = Get-SuValue "cat '$disk' '$disk.bak'"
+        $backendCode = $LASTEXITCODE
+        if ($backendCode -ne 0 -or $systemBytes -ne "$($expected.Length)" -or $backendContent -cne "${expected}still") {
+            throw "场景 46 第 $round 次原子替换后首次读取、后端或备份不符：bytes=$systemBytes backend=$backendContent"
+        }
+        $previous = $expected
+    }
+
+    # 公共目录生命周期回归：目录名不依赖 DCIM/Pictures/Movies，验证 Documents
+    # 下的 mkdir、create、truncate、chmod、utimens、rename 和 rmdir 都走公共视图。
+    $dirRoot = "$RealRoot/Documents/SrtPublicDir26"
+    $dirFile = "$dirRoot/source.bin"
+    $dirTarget = "$dirRoot/renamed.bin"
+    $dirBackend = "$BackendRoot/Documents/SrtPublicDir26"
+    Invoke-Su "rm -rf '$dirBackend' && mkdir -p '$BackendRoot/Documents' && chmod 2771 '$BackendRoot/Documents'" | Out-Null
+    $dirCreated = Invoke-ServiceCase "scenario-$Scenario" "public-dir-mkdir" "file_mkdir" @{ file_path = $dirRoot } '^PASS \[file_mkdir\]'
+    if (-not $dirCreated.Ok) { return $false }
+    if (-not (Test-PublicDirectoryOwner "scenario-$Scenario" "public-dir-owner" $dirBackend)) { return $false }
+    $dirMode = Get-SuValue "stat -c '%a' '$dirBackend'"
+    if ($dirMode -cne '2770') { throw "公共目录权限不符 expected=2770 actual=$dirMode" }
+    $fileCreated = Invoke-ServiceCase "scenario-$Scenario" "public-dir-create" "file_create" @{ file_path = $dirFile } '^PASS \[file_create\]'
+    if (-not $fileCreated.Ok) { return $false }
+    if (-not (Test-PublicDirectoryOwner "scenario-$Scenario" "public-file-owner" $dirFile)) { return $false }
+    $dirMode = Get-SuValue "stat -c '%a' '$dirFile'"
+    if ($dirMode -cne '660') { throw "公共文件权限不符 expected=660 actual=$dirMode" }
+    $written = Invoke-ServiceCase "scenario-$Scenario" "public-dir-write" "file_write" @{ file_path = $dirFile; payload = "public-dir-data"; expected_payload = "public-dir-data" } '^PASS \[file_write\]'
+    if (-not $written.Ok) { return $false }
+    $truncated = Invoke-ServiceCase "scenario-$Scenario" "public-dir-truncate" "file_truncate" @{ file_path = $dirFile; length = "4" } '^PASS \[file_truncate\]'
+    if (-not $truncated.Ok) { return $false }
+    $chmod = Invoke-ServiceCase "scenario-$Scenario" "public-dir-chmod" "file_chmod" @{ file_path = $dirFile; mode = "0640" } '^PASS \[file_chmod\]'
+    if (-not $chmod.Ok) { return $false }
+    $renamed = Invoke-ServiceCase "scenario-$Scenario" "public-dir-rename" "file_rename" @{ file_path = $dirFile; target_file_path = $dirTarget } '^PASS \[file_rename\]'
+    if (-not $renamed.Ok) { return $false }
+    $dirObserved = Get-SuValue "test -f '$dirTarget' && test ! -e '$dirFile' && test -f '$BackendRoot/Documents/SrtPublicDir26/renamed.bin' && echo ok"
+    if ($dirObserved -cne 'ok') { throw "公共目录生命周期校验失败：$dirObserved" }
+    $dirRead = Invoke-ServiceCase "scenario-$Scenario" "public-dir-read-after-rename" "file_read" @{ file_path = $dirTarget; expected_payload = "publ" } '^PASS \[file_read\]'
+    if (-not $dirRead.Ok) { return $false }
+    $removed = Invoke-Su "rm -f '$dirTarget' && rmdir '$dirRoot'" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '公共目录 rmdir 清理失败' }
+
+    # 先缓存未完成的源文件。系统和底层均需与独立样本逐代一致。
+    $motion = "$RealRoot/DCIM/SrtProbe26/motion.jpg"
+    $source = "$RealRoot/Download/SrtMotion26/.lp_cache"
+    Invoke-Su "mkdir -p '$BackendRoot/Download/SrtMotion26' && chmod 2770 '$BackendRoot/Download/SrtMotion26'" | Out-Null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $checks = & python "$PSScriptRoot/motion-publication.py"
+    if ($LASTEXITCODE -ne 0 -or $checks.Count -ne 9) { throw '实况样本清单生成失败' }
+    foreach ($check in $checks) {
+        $operation, $expectedHash = $check.Split(' ')
+        $extras = @{ file_path = $motion; target_file_path = $source; file_name = $operation }
+        $result = Invoke-ServiceCase "scenario-$Scenario" "motion-$operation" 'file_motion_publish' $extras "^PASS \[file_motion_publish\].*operation=$operation, viewDev=([0-9]+)"
+        if (-not $result.Ok) { return $false }
+        $appDev = [regex]::Match($result.Text, '\bviewDev=(\d+)').Groups[1].Value
+        $rel = if ($operation -eq 'seed') { 'Download/SrtMotion26/.lp_cache' } else { 'DCIM/SrtProbe26/motion.jpg' }
+        $viewResult = Invoke-SystemProviderReadCase $Scenario "motion-$operation-system" "$RealRoot/$rel"
+        if (-not $viewResult.Ok) { return $false }
+        $sysDev = Get-ResultMetadataField $viewResult.Text 'mediaViewDev'
+        $sysHash = Get-ResultMetadataField $viewResult.Text 'sha256'
+        $backendHashLine = (Invoke-Su "sha256sum '$BackendRoot/$rel'" | Select-Object -Last 1)
+        $backendHash = if ($backendHashLine) { ($backendHashLine.Trim() -split '\s+')[0] } else { '' }
+        if ($appDev -notmatch '^\d+$' -or $sysDev -notmatch '^\d+$' -or $sysDev -eq $appDev -or $sysHash -cne $expectedHash -or $backendHash -cne $expectedHash) {
+            throw "实况跨视图校验失败 operation=$operation app=$appDev sys_dev=$sysDev expected=$expectedHash sys=$sysHash backend=$backendHash"
+        }
+        Write-Host "  motion-$operation app_dev=$appDev sys_dev=$sysDev sha256=$expectedHash"
+    }
+    $true
 }
 
 function Invoke-CreateCase {
@@ -4261,9 +4429,17 @@ function Invoke-MountNamespaceReadOnlyWildcardFallbackScenario {
     $ok
 }
 
+function Test-PublishedMedia {
+    param([int]$Scenario, [string]$ExpectedPid = '[1-9][0-9]*')
+    $samples = 'still.jpg/still.png/lossy.webp/lossless.webp/animated.webp/motion.jpg/animated.gif/still.heic/still.avif'
+    $pattern = '^PASS \[mediastore_save_exif\].*verified=' + [regex]::Escape($samples) + ', pid=' + $ExpectedPid + '\b'
+    (Invoke-ServiceCase "scenario-$Scenario" "save-exif" "mediastore_save_exif" @{} $pattern).Ok
+}
+
 function Invoke-MediaStoreOpenTypedCollectionDisabledScenario {
     param([int]$Scenario)
-    $imagePath = Join-Path $script:ReadOnlyMediaRoot $script:ReadOnlyImageFile
+    # 这是设备端路径，Windows 的 Join-Path 会将分隔符替换为反斜杠。
+    $imagePath = "$ReadOnlyMediaRoot/$ReadOnlyImageFile"
     if (-not (Wait-MediaProviderReady "scenario-$Scenario/typed-collection-disabled" 60)) { return $false }
     if (-not (Wait-MediaProviderHookReady "scenario-$Scenario/typed-collection-disabled" 60)) { return $false }
     $result = Invoke-ServiceCase "scenario-$Scenario" "typed-collection-disabled" "mediastore_open_typed_collection" @{ file_path = $imagePath } "^PASS \[mediastore_open_typed_collection\]"
@@ -4656,6 +4832,7 @@ function Invoke-MonitorCaptureRootViewScenario {
     # 目标应用不在里面就什么也不做），全量必须由全局配置变化触发。
     Write-GlobalConfig (Get-TestGlobalConfig 'auto' $true)
     $ok = Assert-StorageRootViewParity "$label-captured"
+    if ($ok) { $ok = Test-PublishedMedia $Scenario $appPid }
     if ($ok) {
         # 覆盖挂载链路：商店每次下载都会把暂存目录 bind 到应用私有树，视图必须跟着 bind 走。
         $ok = Assert-OverlayBackedViewParity "$label-overlay"
@@ -4732,9 +4909,15 @@ function Invoke-SqliteSidecarGhostScenario {
         return $false
     }
     $viewFile = $pathMatch.Groups[1].Value
-    $viewDir = Split-Path -Parent $viewFile
-    $backendFile = $viewFile -replace "^/storage/emulated/0", "/data/media/0"
-    $backendDir = Split-Path -Parent $backendFile
+    # 后续会删除测试目录，只接受本包本轮生成的数据库路径，并保持 Android 分隔符。
+    $prefix = [regex]::Escape("$RealRoot/Android/media/$AppId/srx-failclosed-")
+    if ($viewFile -cnotmatch "^${prefix}[0-9a-fA-F-]+/data\.db$") {
+        $script:Failures.Add("scenario-$Scenario/media-ghost-unexpected-path")
+        return $false
+    }
+    $viewDir = $viewFile.Substring(0, $viewFile.LastIndexOf('/'))
+    $backendDir = Convert-ToBackendPath $viewDir
+    $backendFile = "$backendDir/data.db"
     $sandboxDir = "/data/media/0/Android/data/$AppId/sdcard" + $viewDir.Substring("/storage/emulated/0".Length)
     if (-not (Test-Su "test -f '$backendFile' && test -f '$backendFile-journal' && test ! -e '$sandboxDir/data.db' && test ! -e '$sandboxDir/data.db-journal'")) {
         $script:Failures.Add("scenario-$Scenario/media-ghost-first-layer")
@@ -4931,8 +5114,15 @@ function Invoke-Scenario {
         27 { Invoke-MediaStoreMonitorScenario $Scenario }
         28 { Invoke-MediaStoreReadOnlyQueryScenario $Scenario }
         29 { Invoke-ConfigHotReloadScenario $Scenario }
-        30 { Invoke-MediaStoreOpenTypedCollectionScenario $Scenario }
-        31 { Invoke-ScenarioChecks $Scenario @({ Invoke-MediaStoreDisabledRedirectImageScenario $Scenario }, { Invoke-MediaStoreOpenTypedCollectionDisabledScenario $Scenario }) }
+        { $_ -in @(30, 31) } {
+            # 先固定只读请求的服务端证据，避免把 EXIF 的可写请求混入同一调用方的校验。
+            $read = if ($Scenario -eq 30) {
+                Invoke-MediaStoreOpenTypedCollectionScenario $Scenario
+            } else {
+                Invoke-ScenarioChecks $Scenario @({ Invoke-MediaStoreDisabledRedirectImageScenario $Scenario }, { Invoke-MediaStoreOpenTypedCollectionDisabledScenario $Scenario })
+            }
+            $read -and (Test-PublishedMedia $Scenario)
+        }
         32 { Invoke-BackendEndpointRecoveryScenario $Scenario }
         33 { Invoke-QuickMediaProviderRestartRecoveryScenario $Scenario }
         34 { Invoke-OwnPrivateDirectoriesScenario $Scenario }

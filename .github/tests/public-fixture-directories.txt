@@ -2,10 +2,12 @@
 .xlDownload
 .xldownload
 DCIM/SrtFuseQQ
+DCIM/SrtProbe26
 DCIM/SrtRuleSibling
 Documents/SrtMediaExistingProbe
 Documents/SrtMediaRoutingProbe
 Documents/SrtSandboxRootProbe
+Documents/SrtPublicDir26
 Download/SrtAllow
 Download/SrtAnyAbsolutePublic
 Download/SrtAnyMediaRequest
@@ -52,6 +54,7 @@ Download/SrtPriority
 Download/SrtPriorityMapped
 Download/SrtProbe
 Download/SrtProbe26
+Download/SrtMotion26
 Download/SrtQMark
 Download/SrtQqAliasMapped
 Download/SrtReadOnly

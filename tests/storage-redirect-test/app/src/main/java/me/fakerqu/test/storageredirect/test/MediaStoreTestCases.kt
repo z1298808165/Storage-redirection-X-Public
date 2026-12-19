@@ -3,6 +3,8 @@ package me.fakerqu.test.storageredirect.test
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
@@ -329,6 +331,100 @@ class MediaStoreTestCases(
           source.close()
         }
       }
+
+  // 平台仅允许 JPEG、PNG、WebP 写回 EXIF。其他格式仍需保证发布和原图读取无损。
+  fun saveExif(): TestResult =
+      TestCase.MEDIASTORE_SAVE_EXIF.measure {
+        val samples =
+            listOf(
+                "still.jpg",
+                "still.png",
+                "lossy.webp",
+                "lossless.webp",
+                "animated.webp",
+                "motion.jpg",
+                "animated.gif",
+                "still.heic",
+                "still.avif",
+            )
+        val failures = mutableListOf<String>()
+        for (sample in samples) {
+          try {
+            verifyPublishedImage(sample)
+          } catch (e: Exception) {
+            failures.add("$sample=${e.message ?: e.javaClass.simpleName}")
+          }
+        }
+        check(failures.isEmpty()) { failures.joinToString() }
+        TestCase.MEDIASTORE_SAVE_EXIF.pass(
+            "图片发布及原图回读通过",
+            mapOf("verified" to samples.joinToString("/"), "pid" to Process.myPid().toString()),
+        )
+      }
+
+  private fun verifyPublishedImage(sample: String) {
+    val resolver = context.contentResolver
+    val input = context.assets.open("media-regression/$sample").use { it.readBytes() }
+    val extension = sample.substringAfterLast('.')
+    val writeExif = extension in setOf("jpg", "png", "webp")
+    val name = "SrtExif-${System.nanoTime()}-$sample"
+    val values =
+        ContentValues().apply {
+          put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+          put(
+              MediaStore.MediaColumns.MIME_TYPE,
+              if (extension == "jpg") "image/jpeg" else "image/$extension",
+          )
+          put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/")
+          put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+    val uri = checkNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values))
+    try {
+      checkNotNull(resolver.openOutputStream(uri, "w")).use { it.write(input) }
+      if (writeExif) {
+        checkNotNull(resolver.openFileDescriptor(uri, "rw")).use { fd ->
+          val exif = ExifInterface(fd.fileDescriptor)
+          exif.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, name)
+          exif.saveAttributes()
+        }
+      }
+      val publish = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+      check(resolver.update(uri, publish, null, null) == 1) { "图片发布失败" }
+      val bytes = checkNotNull(resolver.openInputStream(uri)).use { it.readBytes() }
+      if (writeExif) {
+        val exif = ExifInterface(bytes.inputStream())
+        check(exif.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION) == name) { "EXIF 回读不符" }
+      } else {
+        check(input.contentEquals(bytes)) { "发布改变了文件内容" }
+      }
+      val before = checkNotNull(BitmapFactory.decodeByteArray(input, 0, input.size))
+      val after = checkNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size))
+      check(before.sameAs(after)) { "解码像素发生变化" }
+      verifyMediaPayload(sample, input, bytes)
+      checkNotNull(resolver.openFileDescriptor(uri, "r")).use { fd ->
+        val original = MediaStore.getOriginalMediaFormatFileDescriptor(context, fd)
+        ParcelFileDescriptor.AutoCloseInputStream(original).use {
+          check(bytes.contentEquals(it.readBytes())) { "原图 fd 内容与发布结果不一致" }
+        }
+      }
+    } finally {
+      resolver.delete(uri, null, null)
+    }
+  }
+
+  // 两帧样本的 ANIM 和全部 ANMF 块连续，实况样本采用从文件末尾定位的 MP4。
+  private fun verifyMediaPayload(sample: String, input: ByteArray, bytes: ByteArray) {
+    if (sample != "motion.jpg" && sample != "animated.webp") return
+    val source = input.toString(Charsets.ISO_8859_1)
+    val result = bytes.toString(Charsets.ISO_8859_1)
+    if (sample == "animated.webp") {
+      check(result.contains(source.substring(source.indexOf("ANIM")))) { "动画控制或帧数据变化" }
+    } else {
+      val length = source.length - source.indexOf("ftyp") + 4
+      check(result.contains("MicroVideoOffset=\"$length\"")) { "实况视频偏移丢失" }
+      check(result.endsWith(source.takeLast(length))) { "实况视频尾段变化" }
+    }
+  }
 
   private fun query(
       testCase: TestCase,
